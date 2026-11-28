@@ -8,10 +8,12 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -59,8 +61,19 @@ namespace vcs::anim
             Verify,
             Slices, // the slices against the copies in one piece
         };
+        constexpr uint32_t kEntityUpdateRpHAnim = 0x003C50A8u;
+        constexpr uint32_t kCutsceneStatePtr = 0x0048F820u;
         Mode g_mode = Mode::Parallel;
-        PS2Runtime::RecompiledFunction g_origLoop = nullptr, g_origUpdate = nullptr;
+        PS2Runtime::RecompiledFunction g_origLoop = nullptr, g_origUpdate = nullptr, g_origEntityUpdate = nullptr;
+        struct PrevClumpDt
+        {
+            uint32_t clump = 0;
+            uint32_t ad = 0;
+            float dt = 0.0f;
+        };
+        bool g_stepFixOn = true;
+        thread_local bool t_allowPedStepFix = false;
+        std::array<PrevClumpDt, 2048> g_prevClumpDt{};
         PS2Runtime *g_runtime = nullptr;
 
         uint32_t rd32(const uint8_t *rdram, uint32_t a)
@@ -437,12 +450,80 @@ namespace vcs::anim
             return slices; // how many slices it ran in
         }
 
-        // verify only: the last loop compared before the next clump update begins, then the update as it is
+        // verify only: the last loop compared before the next clump update begins, then the update as it is;
+        // also rescales ped root-motion delta from the clump's previous update dt to dtCurr so step fluctuations do
+        // not amplify ped jump/curb velocity when FUN_001F1D38 divides delta by the current frame's step.
+        // Only runs for CPed ((entity+0x48 & 0xE) == 6) outside cutscenes so CCutsceneObject / cutscene choreography
+        // preserves exact cumulative translation (VCS_ANIM_STEP_FIX=0 disables)
+        PS2_GUEST_CC void entityUpdateAnim(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const bool enter = ctx->pc == kEntityUpdateRpHAnim;
+            bool allow = false;
+            if (enter && g_stepFixOn)
+            {
+                const uint32_t entity = GPR_U32(ctx, 4);
+                if (entity >= 0x00010000u && entity < 0x01FFFF00u &&
+                    (rd32(rdram, entity + 0x48u) & 0xEu) == 6u)
+                {
+                    const uint32_t cs = rd32(rdram, kCutsceneStatePtr);
+                    const bool inCutscene = cs >= 0x00010000u && cs < 0x01FFFF00u && rd32(rdram, cs + 0x1Cu) != 0u;
+                    allow = !inCutscene;
+                }
+            }
+            const bool prevAllow = t_allowPedStepFix;
+            t_allowPedStepFix = allow;
+            g_origEntityUpdate(rdram, ctx, runtime);
+            t_allowPedStepFix = prevAllow;
+        }
+
         PS2_GUEST_CC void clumpUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (ctx->pc == kClumpUpdate)
+            const bool enter = ctx->pc == kClumpUpdate;
+            if (enter && g_mode == Mode::Verify)
                 compare(rdram);
+            const bool fixThis = enter && g_stepFixOn && t_allowPedStepFix;
+            uint32_t clump = 0u, ad = 0u, deltaPtr = 0u;
+            float dtCurr = 0.0f, prevDt = 0.0f;
+            bool hasAssoc = false, applyScale = false;
+            if (fixThis)
+            {
+                clump = GPR_U32(ctx, 4);
+                dtCurr = ctx->f[12];
+                ad = clump ? rd32(rdram, clump + 0x18u) : 0u;
+                const uint32_t firstLink = ad ? rd32(rdram, ad) : 0u;
+                hasAssoc = firstLink && firstLink != ad;
+                deltaPtr = hasAssoc ? rd32(rdram, ad + 0xCu) : 0u;
+                if (deltaPtr && dtCurr >= 1e-4f)
+                {
+                    const PrevClumpDt &slot = g_prevClumpDt[(clump >> 4) & 2047u];
+                    if (slot.clump == clump && slot.ad == ad && slot.dt >= 1e-4f)
+                    {
+                        prevDt = slot.dt;
+                        applyScale = std::fabs(dtCurr - prevDt) > 1e-7f;
+                    }
+                }
+            }
             g_origUpdate(rdram, ctx, runtime);
+            if (fixThis && hasAssoc && dtCurr >= 1e-4f)
+            {
+                if (applyScale && deltaPtr)
+                {
+                    const float scale = dtCurr / prevDt;
+                    for (uint32_t off = 0u; off <= 8u; off += 4u)
+                    {
+                        uint32_t bits = rd32(rdram, deltaPtr + off);
+                        float v = 0.0f;
+                        std::memcpy(&v, &bits, 4);
+                        if (std::isfinite(v) && v != 0.0f)
+                        {
+                            v *= scale;
+                            std::memcpy(&bits, &v, 4);
+                            wr32(rdram, deltaPtr + off, bits);
+                        }
+                    }
+                }
+                g_prevClumpDt[(clump >> 4) & 2047u] = PrevClumpDt{clump, ad, dtCurr};
+            }
         }
 
         PS2_GUEST_CC void nodeLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -553,9 +634,16 @@ namespace vcs::anim
     {
 #if defined(VCS_ANIM_WORKER)
         g_runtime = &runtime;
+        const char *stepEnv = std::getenv("VCS_ANIM_STEP_FIX");
+        g_stepFixOn = !(stepEnv && stepEnv[0] == '0');
         const char *e = std::getenv("VCS_NATIVE_ANIM");
         const std::string mode = e ? e : "";
         g_mode = mode == "0" ? Mode::Off : mode == "serial" ? Mode::Serial : mode == "verify" ? Mode::Verify : mode == "slices" ? Mode::Slices : Mode::Parallel;
+        if (g_stepFixOn && (g_origEntityUpdate = runtime.lookupFunction(kEntityUpdateRpHAnim)))
+            runtime.replaceFunction(kEntityUpdateRpHAnim, &entityUpdateAnim);
+        if ((g_mode == Mode::Verify || (g_stepFixOn && g_origEntityUpdate)) &&
+            (g_origUpdate = runtime.lookupFunction(kClumpUpdate)))
+            runtime.replaceFunction(kClumpUpdate, &clumpUpdate);
         if (g_mode == Mode::Off)
         {
             std::fprintf(stderr, "[anim] the game's node loop (VCS_NATIVE_ANIM=0)\n");
@@ -565,8 +653,6 @@ namespace vcs::anim
         if (!g_origLoop)
             return;
         runtime.replaceFunction(kNodeLoop, &nodeLoop);
-        if (g_mode == Mode::Verify && (g_origUpdate = runtime.lookupFunction(kClumpUpdate)))
-            runtime.replaceFunction(kClumpUpdate, &clumpUpdate);
         unsigned workers = 0;
         if (g_mode != Mode::Serial)
         {
