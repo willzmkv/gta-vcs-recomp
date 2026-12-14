@@ -1,6 +1,7 @@
 #include "runtime/ps2_render_worker.h" // [gta-recomp]
 #include "runtime/ps2_present.h" // [gta-recomp]
 #include "runtime/ps2_iop_native.h" // [gta-recomp]
+#include "runtime/ps2_vu1_untimed.h" // [gta-recomp][sa]
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_gpu.h"
 #include "runtime/gs/gs_hw.h"
@@ -951,6 +952,8 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        if (vu1RuntimeState() == &m_vu1.state()) // [gta-recomp][sa]
+            vu1SetRuntimeState(nullptr);
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -1297,6 +1300,7 @@ bool PS2Runtime::syncCoreSubsystems()
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
+    vu1SetRuntimeState(&m_vu1.state()); // [gta-recomp][sa]
 
     m_boundRdram = rdram;
     m_boundGSVram = gsVram;

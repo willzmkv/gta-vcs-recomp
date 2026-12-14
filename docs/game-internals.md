@@ -985,6 +985,18 @@ checked against the VU's kicks and memory (174,110 packets over the reference sc
 except clipped environment-pass packets (63 in two minutes); clipped 0x02c0 / variant-C packets go through the C++
 clipper read back from VU memory (`vcsclip::clipFromOutput`).
 
+- **Frente 2 VU1 survey & `@untimed` (`2026-12-14`, `PS2X_HLE_SURVEY=1` + `PS2X_HLE_STATS=1`)**: boot/flyover
+  (`t25_survey.log`) and Downtown rain (`t25_rain.log`, `weather 2` at `-748, 88`) already run **100% native** (`0` VU1
+  calls/s; `0.0` `GS-path` draws vs `514..516` native draws + `56..146` packed draws — rain renders via `hle:0x0030` /
+  `path2`). In `fire_check.py`, the only residual VU1 caller (`3` calls/s, `0.7k` verts/s, `0.54 ms/s`, `0.1 GS-path`)
+  is `pc 0x0030` hash `0xd0629d8e`, identified against `SLUS_215.90` as base image `0x2ac130..0x2ae130`
+  (`0x0000..0x2700`) + `0x2f13d0` (`0x2700..0x2bf0`, 158 pairs) + `0x2d08f0` (`0x2bf0..0x2f70`, 112 pairs; compiled as
+  `@untimed_segs vcs_0030_d0629d8e`), alongside `@untimed vcs_setup_2b50` (`0x3abaa0` + `0x3ac2a0`, `0x2b50..0x3720`,
+  378 pairs). `0x2700` / `0x2bf0` normalise light/env vectors with EFU `ERLENG` (`0x73`, latency 24) + `WAITP` (`0x7B`)
+  + `MFP` (`0x64`) + `FMAND` (`0x1A`), so `Vu1Untimed::lower` implements `ERLENG` (`0x73`) and `residentEntry` gates on
+  `c.startPc` falling inside `[vuAddress, vuAddress + bytes)` so setup calls (`0x0148`) never enter a sub-block
+  anchored at `0x2b50`.
+
 ### 6e. GS usage (VCS_GS_STATS, title / intro)
 
 - ~95% triangle strips; also triangles, fans, sprites, points. CT32 colour (some CT16 for effects);

@@ -156,9 +156,17 @@ def recompile(iso, env=None, verbose=False):
     if lines:
         print("  " + lines[-1])
     dest = os.path.join(tc.ROOT, "generated", "vu1", "vu1_compiled.cpp")
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if not os.path.isfile(dest) or not filecmp.cmp(out, dest, shallow=False):
-        shutil.copyfile(out, dest)
+    out_dir = os.path.dirname(out)
+    dest_dir = os.path.dirname(dest)
+    os.makedirs(dest_dir, exist_ok=True)
+    wanted = {f for f in os.listdir(out_dir) if f == "vu1_compiled.h" or f == "vu1_compiled.cpp" or f.startswith("vu1_compiled_part")}
+    for f in wanted:
+        src_f, dst_f = os.path.join(out_dir, f), os.path.join(dest_dir, f)
+        if not os.path.isfile(dst_f) or not filecmp.cmp(src_f, dst_f, shallow=False):
+            shutil.copyfile(src_f, dst_f)
+    for f in os.listdir(dest_dir):
+        if f.startswith("vu1_compiled_part") and f not in wanted:
+            os.remove(os.path.join(dest_dir, f))
     write_stamp()
     step("done")
 

@@ -3,6 +3,7 @@
 // code every other function depends on.
 #include "selftest.h"
 
+#include "game/vcs_hle_untimed.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_syscalls.h"
@@ -30,8 +31,12 @@
 #include "runtime/ps2_host_std.h"
 #include "runtime/ps2_present.h"
 #include "runtime/ps2_render_worker.h"
+#include "runtime/ps2_vu1_compiled.h"
+#include "runtime/ps2_vu1_tap.h"
+#include "runtime/ps2_vu1_untimed.h"
 
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -2235,6 +2240,192 @@ namespace vcs
 #endif
             return fails;
         }
+
+        // VU1 @untimed microprogram execution & macFlags verification (Task 2.5).
+        int checkVu1Untimed(PS2Runtime &runtime)
+        {
+            int fails = 0;
+
+            // 1) vu1v::macFlags per-lane Zero / Sign / Underflow / Overflow bits (bits x=8,y=4,z=2,w=1 shifted by Z=0,S=4,U=8,O=12).
+            const vu1v::V vZero = vu1v::splat(0.0f);
+            const vu1v::V vNegOne = vu1v::splat(-1.0f);
+            const vu1v::V vHuge = vu1v::splat(3.0e38f);
+            const vu1v::V vTiny = vu1v::splat(1.0e-38f);
+            const vu1v::V vHalf = vu1v::splat(0.25f);
+            const uint32_t macZero = vu1v::macFlags<0xFu, vu1v::MacAdd>(vZero, vZero, vZero);
+            const uint32_t macNeg = vu1v::macFlags<0xFu, vu1v::MacSub>(vZero, vu1v::splat(1.0f), vZero);
+            const uint32_t macOvf = vu1v::macFlags<0xFu, vu1v::MacAdd>(vHuge, vHuge, vZero);
+            const uint32_t macUdf = vu1v::macFlags<0x5u, vu1v::MacMul>(vTiny, vHalf, vZero);
+            const uint32_t macMsub = vu1v::macFlags<0xFu, vu1v::MacMsub>(vNegOne, vNegOne, vZero);
+            const bool macFlagsOk = (macZero == 0x000Fu) && (macNeg == 0x00F0u) && ((macOvf & 0xF000u) == 0xF000u) &&
+                                    ((macUdf & 0x0F00u) == 0x0A00u) && (macMsub == 0x00F0u);
+            if (!macFlagsOk)
+            {
+                ++fails;
+                std::fprintf(stderr, "[selftest] FAIL vu1-macflags (z=0x%04x neg=0x%04x ovf=0x%04x udf=0x%04x msub=0x%04x)\n",
+                             macZero, macNeg, macOvf, macUdf, macMsub);
+            }
+
+            // 1b) Vu1Untimed flag queue latency + commitFlags + FMAND lower op.
+            {
+                Vu1UntimedState um;
+                um.s.vi[2] = 0x00FFu;
+                um.t = 10u;
+                Vu1Untimed::queueMac(um, 0x000Fu); // ready at t = 14
+                Vu1Untimed::lower(um, (0x1Au << 25) | (3u << 16) | (2u << 11)); // before ready: mac still 0
+                const bool beforeReadyZero = (um.s.vi[3] == 0);
+                um.t = 14u;
+                Vu1Untimed::lower(um, (0x1Au << 25) | (3u << 16) | (2u << 11)); // after ready: vi3 = 0xF
+                const bool afterReadySet = (um.s.vi[3] == 0x000F);
+                if (!beforeReadyZero || !afterReadySet)
+                {
+                    ++fails;
+                    std::fprintf(stderr, "[selftest] FAIL vu1-untimed flag queue (before=%d after=%d)\n",
+                                 beforeReadyZero ? 1 : 0, afterReadySet ? 1 : 0);
+                }
+            }
+
+            // 2) Registered @untimed / @untimed_segs programs from generated/vu1.
+            const Vu1UntimedProgram *progWorld = vu1FindUntimed("vcs_0030_d0629d8e");
+            const Vu1UntimedProgram *progSetup2b50 = vu1FindUntimed("vcs_setup_2b50");
+            const bool regOk = (progWorld != nullptr) && (progWorld->fn != nullptr) && (progWorld->bytes > 0u) &&
+                               (progSetup2b50 != nullptr) && (progSetup2b50->fn != nullptr) && (progSetup2b50->bytes > 0u) &&
+                               (vu1FindUntimed("nonexistent_vu1_prog") == nullptr) && (vu1RuntimeState() != nullptr);
+            if (!regOk)
+                ++fails;
+
+            // 3) Run compiled untimed programs vs VU1Interpreter on identical VU1 code & data memory.
+            bool equivOk = false;
+            if (progWorld && progWorld->fn && progSetup2b50 && progSetup2b50->fn)
+            {
+                auto runEquiv = [&](const Vu1UntimedProgram &prog, uint32_t startPc, uint32_t top, uint32_t itop,
+                                    const auto &initData) -> bool {
+                    std::vector<uint8_t> vuCode(0x4000u, 0u);
+                    const uint32_t copyBytes = std::min<uint32_t>(prog.bytes, static_cast<uint32_t>(vuCode.size()) - prog.vuAddress);
+                    std::memcpy(vuCode.data() + prog.vuAddress, prog.code, copyBytes);
+
+                    std::vector<uint8_t> dataInterp(0x4000u, 0u);
+                    initData(dataInterp.data());
+                    std::vector<uint8_t> dataUntimed = dataInterp;
+
+                    // Heap-allocate GS and VU1Interpreter so their embedded packet/decode buffers do not overflow stack.
+                    auto gs = std::make_unique<GS>();
+                    std::vector<std::vector<uint8_t>> interpKicks;
+                    ps2vu1tap::g_kicks = &interpKicks;
+                    auto interp = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+                    interp->reset();
+                    interp->state().pc = startPc;
+                    const int prevRound = std::fegetround();
+                    interp->execute(vuCode.data(), static_cast<uint32_t>(vuCode.size()), dataInterp.data(),
+                                    static_cast<uint32_t>(dataInterp.size()), *gs, nullptr, startPc, top, itop, 200000);
+                    ps2vu1tap::g_kicks = nullptr;
+
+                    // Run untimed C++ function with identical starting VF/VI registers and capture kicks.
+                    std::vector<std::vector<uint8_t>> untimedKicks;
+                    Vu1UntimedState u;
+                    u.s.top = top;
+                    u.s.itop = itop;
+                    u.data = dataUntimed.data();
+                    u.kickCtx = &untimedKicks;
+                    u.kick = [](void *ctx, const uint8_t *pkt, uint32_t bytes) {
+                        auto *out = static_cast<std::vector<std::vector<uint8_t>> *>(ctx);
+                        out->emplace_back(pkt, pkt + bytes);
+                    };
+                    std::fesetround(FE_TOWARDZERO);
+                    const Vu1UntimedResult res = prog.fn(u, startPc, 200000u);
+                    std::fesetround(prevRound);
+                    if (res != Vu1UntimedResult::Ended || u.error)
+                    {
+                        std::fprintf(stderr, "[selftest] FAIL vu1-untimed %s start 0x%04x errPc=0x%04x\n", prog.name, startPc, u.errorPc);
+                        return false;
+                    }
+
+                    const bool kicksMatch = (interpKicks == untimedKicks);
+                    const bool memMatch = (std::memcmp(dataInterp.data(), dataUntimed.data(), 0x4000u) == 0);
+                    const bool pcMatch = (u.s.pc == interp->state().pc);
+                    const bool pMatch = (u.s.p == interp->state().p);
+                    const bool qMatch = (u.s.q == interp->state().q);
+                    // Only compare s.mac when FMAC flags match fast mode (nullptr memory leaves m_codeReadsMacStatus=true).
+                    const bool macMatch = (startPc == 0x0148u || startPc == 0x0250u) || (u.s.mac == interp->state().mac);
+                    const bool clipMatch = (u.s.clip == interp->state().clip);
+                    bool viMatch = true, vfMatch = true;
+                    for (int r = 1; viMatch && r < 16; ++r)
+                        viMatch = (u.s.vi[r] == interp->state().vi[r]);
+                    for (int r = 0; vfMatch && r < 32; ++r)
+                        vfMatch = (std::memcmp(u.s.vf[r], interp->state().vf[r], 16) == 0);
+                    const bool match = kicksMatch && memMatch && pcMatch && pMatch && qMatch && macMatch && clipMatch && viMatch && vfMatch;
+                    if (!match)
+                    {
+                        std::fprintf(stderr,
+                                     "[selftest] FAIL vu1-untimed %s start 0x%04x: kicks=%d(%zu/%zu) mem=%d pc=%d(0x%x/0x%x) "
+                                     "p=%d(%.6f/%.6f) q=%d mac=%d(0x%x/0x%x) clip=%d vi=%d vf=%d\n",
+                                     prog.name, startPc, kicksMatch ? 1 : 0, untimedKicks.size(), interpKicks.size(),
+                                     memMatch ? 1 : 0, pcMatch ? 1 : 0, u.s.pc, interp->state().pc,
+                                     pMatch ? 1 : 0, u.s.p, interp->state().p, qMatch ? 1 : 0,
+                                     macMatch ? 1 : 0, u.s.mac, interp->state().mac, clipMatch ? 1 : 0,
+                                     viMatch ? 1 : 0, vfMatch ? 1 : 0);
+                    }
+                    return match;
+                };
+
+                // Setup 0x0148 (clear end tag), 0x0250 (lighting 0x2700 ERLENG/WAITP/MFP + non-empty XGKICK),
+                // and 0x2b50 (bone matrix block copy).
+                const auto initSetup = [](uint8_t *d) {
+                    const uint32_t hdr[4] = {2u, 0u, 0x20u, 0u};
+                    std::memcpy(d + 0x10u * 16u, hdr, 16);
+                    for (uint32_t q = 1; q <= 8u; ++q)
+                    {
+                        const float v[4] = {static_cast<float>(q), static_cast<float>(q) + 0.5f, -1.0f, 1.0f};
+                        std::memcpy(d + (0x10u + q) * 16u, v, 16);
+                    }
+                    const float r0[4] = {3.0f, 4.0f, 0.0f, 0.0f};
+                    const float r1[4] = {0.0f, 5.0f, 12.0f, 0.0f};
+                    const float r2[4] = {-8.0f, 6.0f, 0.0f, 0.0f};
+                    std::memcpy(d + 0u * 16u, r0, 16);
+                    std::memcpy(d + 1u * 16u, r1, 16);
+                    std::memcpy(d + 2u * 16u, r2, 16);
+                    const uint32_t slot0[4] = {0x4E0u, 0x9Cu, 0u, 0u};
+                    const uint32_t slotNop[4] = {0x3Au, 0u, 0u, 0u};
+                    std::memcpy(d + 34u * 16u, slot0, 16);
+                    std::memcpy(d + 35u * 16u, slotNop, 16);
+                    std::memcpy(d + 36u * 16u, slotNop, 16);
+                    std::memcpy(d + 37u * 16u, slotNop, 16);
+                    // Non-empty 1-qword A+D GIF packet at qword 58 writing GS NOP register (0x7F).
+                    const uint64_t gifTag[2] = {1ull | (1ull << 15) | (1ull << 60), 0xEull};
+                    const uint64_t adNop[2] = {0ull, 0x7Full};
+                    std::memcpy(d + 58u * 16u, gifTag, 16);
+                    std::memcpy(d + 59u * 16u, adNop, 16);
+                    for (uint32_t i = 0; i < 3u; ++i)
+                    {
+                        const float l[4] = {0.5f * static_cast<float>(i + 1u), -0.25f, 0.75f, 1.0f};
+                        std::memcpy(d + (0x9Cu + i) * 16u, l, 16);
+                    }
+                };
+                const bool s148Ok = runEquiv(*progWorld, 0x0148u, 0x10u, 0u, initSetup);
+                const bool s250Ok = runEquiv(*progWorld, 0x0250u, 0x10u, 0u, initSetup);
+                const bool s2b50Ok = runEquiv(*progSetup2b50, 0x2b50u, 0x10u, 0u, initSetup);
+
+                // startPc outside [vuAddress, vuAddress + bytes) must be declined (not passed to an unrelated piece).
+                std::vector<uint8_t> code2b50(0x4000u, 0u);
+                std::memcpy(code2b50.data() + progSetup2b50->vuAddress, progSetup2b50->code, progSetup2b50->bytes);
+                std::vector<uint8_t> dummyData(0x4000u, 0u);
+                ps2hle::MscalContext oobCtx;
+                oobCtx.startPc = 0x0148u;
+                oobCtx.vuCode = code2b50.data();
+                oobCtx.vuData = dummyData.data();
+                oobCtx.codeGeneration = 0xABCDEF0123456789ull;
+                const bool oobDeclined = !vcs::hleuntimed::beforeMscal(oobCtx);
+                equivOk = s148Ok && s250Ok && s2b50Ok && oobDeclined;
+            }
+            if (!equivOk)
+                ++fails;
+
+            std::fprintf(stderr, "[selftest] %s vu1-untimed (mac=%d reg=%d equiv=%d)\n",
+                         (macFlagsOk && regOk && equivOk) ? "ok  " : "FAIL",
+                         macFlagsOk ? 1 : 0, regOk ? 1 : 0, equivOk ? 1 : 0);
+            (void)runtime;
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2334,6 +2525,7 @@ namespace vcs
         failures += checkGsStageBatchAndHold(runtime);
         failures += checkIoPcRules(runtime);
         failures += checkPresentDedupAndVkCache();
+        failures += checkVu1Untimed(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

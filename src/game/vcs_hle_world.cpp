@@ -17,6 +17,7 @@
 #include "runtime/gs/gs_draw_source.h"
 #include "debug/rsl_shadow.h"
 #include "game/vcs_distant.h"
+#include "game/vcs_hle_untimed.h"
 #include "game/vcs_hle_world.h"
 
 #include <algorithm>
@@ -3560,6 +3561,8 @@ namespace
         if (!handled)
             flushMeshFallback();
         setSseRounding(rounding);
+        if (!handled && vcs::hleuntimed::beforeMscal(c))
+            return true;
         // PS2X_HLE_STATS=1: which stage tables (38-41, entry 52.x) of 0x0030 still run on the VU1, every 10 s
         static const bool stats = std::getenv("PS2X_HLE_STATS") != nullptr;
         if (stats && !handled && c.startPc != 0x30u && c.startPc != 0x2C0u) // other programs: why not reproduced
@@ -3630,6 +3633,11 @@ namespace
         return handled;
     }
 
+    void afterNative(const ps2hle::MscalContext &c)
+    {
+        vcs::hleuntimed::afterMscal(c);
+    }
+
     struct Registrar
     {
         Registrar()
@@ -3639,7 +3647,9 @@ namespace
             if (std::getenv("PS2X_HLE_VERIFY"))
                 ps2hle::setMscalHooks(&before, &after);
             else if (!(hle && *hle == '0'))
-                ps2hle::setMscalHooks(&beforeNative, nullptr);
+                ps2hle::setMscalHooks(&beforeNative, &afterNative);
+            else
+                ps2hle::setMscalHooks(&vcs::hleuntimed::beforeMscal, &vcs::hleuntimed::afterMscal);
         }
     } registrar;
 }

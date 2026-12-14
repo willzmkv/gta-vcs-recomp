@@ -64,8 +64,12 @@ list(REMOVE_ITEM VCS_SOURCES "${CMAKE_SOURCE_DIR}/src/main.cpp")
 # The platform layer, RHI and renderer are their own libraries (src/*/CMakeLists.txt), linked into the runtime.
 list(FILTER VCS_SOURCES EXCLUDE REGEX "/src/(platform|rhi|render)/")
 # VU1 microprograms compiled to C++ by tools/vu1_recomp.py (from the user's ELF; see game/vcs/vu1_uploads.txt)
-if(EXISTS "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
-    list(APPEND VCS_SOURCES "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
+set(_vcs_vu1_compiled "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
+file(GLOB _vcs_vu1_parts CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled_part*.cpp")
+if(EXISTS "${_vcs_vu1_compiled}")
+    # Larger / untimed parts sit near the end: reverse so Ninja starts the slowest TUs first.
+    list(REVERSE _vcs_vu1_parts)
+    list(INSERT VCS_SOURCES 0 ${_vcs_vu1_parts} "${_vcs_vu1_compiled}")
 endif()
 # Worker copies of the animation node code (tools/anim_worker_gen.py, from generated/ee; src/game/vcs_anim.cpp): made
 # again when the generated code or the tool changes

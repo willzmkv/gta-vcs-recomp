@@ -65,6 +65,8 @@ struct Vu1CompiledPiece
 
 // Called by the generated code's static initialiser.
 void vu1RegisterCompiledPieces(const Vu1CompiledPiece *pieces, size_t count);
+// [gta-recomp][sa] Per-unit MAC / status flag window table (ps2_vu1_core.cpp).
+const uint8_t *vu1ProgramMacTable(const void *owner);
 
 // The VU float rules of the fast path, shared by the interpreter (execUpperFast) and the compiled code. Forced
 // inline: the generated functions are huge and the compiler's own inlining gave up on them (a call per operand).
@@ -73,8 +75,28 @@ void vu1RegisterCompiledPieces(const Vu1CompiledPiece *pieces, size_t count);
 #else
 #define VU1_FORCEINLINE inline __attribute__((always_inline))
 #endif
+extern bool g_vuMinMaxRaw; // [gta-recomp][sa] MAX / MINI on raw bits (ps2_vu1_core.cpp, PS2X_VU_MINMAX_RAW=0 = off)
 namespace vu1fast
 {
+    // [gta-recomp][sa] = vuMaxBits / vuMinBits (src/lib/vu/ps2_vu1_detail.h)
+    VU1_FORCEINLINE float maxBits(float a, float b)
+    {
+        int32_t x, y;
+        std::memcpy(&x, &a, 4);
+        std::memcpy(&y, &b, 4);
+        const int32_t r = (x < 0 && y < 0) ? (x < y ? x : y) : (x > y ? x : y);
+        std::memcpy(&a, &r, 4);
+        return a;
+    }
+    VU1_FORCEINLINE float minBits(float a, float b)
+    {
+        int32_t x, y;
+        std::memcpy(&x, &a, 4);
+        std::memcpy(&y, &b, 4);
+        const int32_t r = (x < 0 && y < 0) ? (x > y ? x : y) : (x < y ? x : y);
+        std::memcpy(&a, &r, 4);
+        return a;
+    }
     // = VU1Interpreter::normalizeOperand: denormals -> signed zero, Inf / NaN -> signed max
     VU1_FORCEINLINE float operand(float value)
     {
@@ -232,6 +254,25 @@ namespace vu1fast
 // 256-bit pd - so an AVX build keeps the vector path; only an SSE4 build takes the per-lane one.
 namespace vu1v
 {
+    // [gta-recomp][sa] Shared MAC flag helpers used by both the vector and scalar paths below.
+    VU1_FORCEINLINE unsigned exactFlags(double exact)
+    {
+        const double magnitude = exact < 0.0 ? -exact : exact;
+        unsigned flags = std::signbit(exact) ? 2u : 0u;
+        if (magnitude == 0.0)
+            flags |= 1u;
+        else if (magnitude > static_cast<double>(std::numeric_limits<float>::max()))
+            flags |= 8u;
+        else if (magnitude < static_cast<double>(std::numeric_limits<float>::min()))
+            flags |= 5u;
+        return flags;
+    }
+    VU1_FORCEINLINE uint32_t laneMac(unsigned component, unsigned flags)
+    {
+        return (8u >> component) * ((flags & 1u) | ((flags & 2u) << 3) | ((flags & 4u) << 6) | ((flags & 8u) << 9));
+    }
+    enum MacKind { MacAdd, MacSub, MacMul, MacMadd, MacMsub };
+
 #if defined(__AVX__)
     using V = __m128;
     using VI = __m128i;
@@ -246,6 +287,19 @@ namespace vu1v
     // reaches them: operands are clamped)
     VU1_FORCEINLINE V max(V a, V b) { return _mm_max_ps(a, b); }
     VU1_FORCEINLINE V min(V a, V b) { return _mm_min_ps(a, b); }
+    // [gta-recomp][sa] MAX / MINI on the registers' raw bits (= vuMaxBits / vuMinBits)
+    VU1_FORCEINLINE V maxBits(V a, V b)
+    {
+        const __m128i x = _mm_castps_si128(a), y = _mm_castps_si128(b);
+        const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(x, y), 31);
+        return _mm_castsi128_ps(_mm_blendv_epi8(_mm_max_epi32(x, y), _mm_min_epi32(x, y), bothNegative));
+    }
+    VU1_FORCEINLINE V minBits(V a, V b)
+    {
+        const __m128i x = _mm_castps_si128(a), y = _mm_castps_si128(b);
+        const __m128i bothNegative = _mm_srai_epi32(_mm_and_si128(x, y), 31);
+        return _mm_castsi128_ps(_mm_blendv_epi8(_mm_min_epi32(x, y), _mm_max_epi32(x, y), bothNegative));
+    }
 
     // = vu1fast::operand per lane: denormals -> signed zero, Inf / NaN -> signed max
     VU1_FORCEINLINE V operand(V value)
@@ -309,6 +363,63 @@ namespace vu1v
         return _mm_load_ps(values);
     }
 
+    // [gta-recomp][sa] MAC flags of an FMAC op on already-clamped operands.
+    template <unsigned Dest, int Kind>
+    VU1_FORCEINLINE uint32_t macFlags(V a, V b, V c)
+    {
+        const V product = _mm_mul_ps(a, b);
+        V value;
+        if constexpr (Kind == MacAdd) value = _mm_add_ps(a, b);
+        else if constexpr (Kind == MacSub) value = _mm_sub_ps(a, b);
+        else if constexpr (Kind == MacMul) value = product;
+        else if constexpr (Kind == MacMadd) value = _mm_add_ps(c, product);
+        else value = _mm_sub_ps(c, product);
+        const __m128i bits = _mm_castps_si128(value);
+        const __m128i exponent = _mm_and_si128(_mm_srli_epi32(bits, 23), _mm_set1_epi32(0xFF));
+        V sane = _mm_castsi128_ps(_mm_and_si128(_mm_cmpgt_epi32(exponent, _mm_set1_epi32(1)), _mm_cmplt_epi32(exponent, _mm_set1_epi32(254))));
+        unsigned zeroMul = 0u;
+        if constexpr (Kind == MacMadd || Kind == MacMsub)
+        {
+            const V sign = _mm_set1_ps(-0.0f);
+            const V magnitude = _mm_andnot_ps(sign, value);
+            const V inRange = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(magnitude, _mm_set1_ps(0x1p-100f)),
+                                                    _mm_cmple_ps(magnitude, _mm_set1_ps(0x1p126f))),
+                                         _mm_cmple_ps(_mm_andnot_ps(sign, product), _mm_mul_ps(magnitude, _mm_set1_ps(0x1p20f))));
+            const V zeroOperand = _mm_or_ps(_mm_cmpeq_ps(a, _mm_setzero_ps()), _mm_cmpeq_ps(b, _mm_setzero_ps()));
+            sane = _mm_and_ps(sane, _mm_or_ps(inRange, zeroOperand));
+        }
+        else if constexpr (Kind == MacMul)
+        {
+            zeroMul = static_cast<unsigned>(_mm_movemask_ps(_mm_or_ps(_mm_cmpeq_ps(a, _mm_setzero_ps()), _mm_cmpeq_ps(b, _mm_setzero_ps())))) & Dest;
+        }
+        static const uint8_t reverse4[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        const unsigned good = static_cast<unsigned>(_mm_movemask_ps(sane)) & Dest;
+        const unsigned negative = static_cast<unsigned>(_mm_movemask_ps(value));
+        uint32_t mac = (static_cast<uint32_t>(reverse4[(good | zeroMul) & negative]) << 4) | reverse4[zeroMul];
+        const unsigned bad = Dest & ~good & ~zeroMul;
+        if (bad != 0u)
+        {
+            alignas(16) float fa[4], fb[4], fc[4];
+            _mm_store_ps(fa, a);
+            _mm_store_ps(fb, b);
+            _mm_store_ps(fc, c);
+            for (unsigned component = 0; component < 4u; ++component)
+            {
+                if ((bad & (1u << component)) == 0u)
+                    continue;
+                const double x = fa[component], y = fb[component], z = fc[component];
+                double exact;
+                if constexpr (Kind == MacAdd) exact = x + y;
+                else if constexpr (Kind == MacSub) exact = x - y;
+                else if constexpr (Kind == MacMul) exact = x * y;
+                else if constexpr (Kind == MacMadd) exact = z + x * y;
+                else exact = z - x * y;
+                mac |= laneMac(component, exactFlags(exact));
+            }
+        }
+        return mac;
+    }
+
     // = vu1fast::floatToInt(value, scale) per lane: (double)value * scale, clamped to int32, truncated
     VU1_FORCEINLINE V floatToInt(V value, float scale)
     {
@@ -354,8 +465,31 @@ namespace vu1v
     VU1_FORCEINLINE V mul(V a, V b) { return each(a, b, [](float x, float y) { return x * y; }); }
     VU1_FORCEINLINE V max(V a, V b) { return each(a, b, [](float x, float y) { return x > y ? x : y; }); }
     VU1_FORCEINLINE V min(V a, V b) { return each(a, b, [](float x, float y) { return x < y ? x : y; }); }
+    // [gta-recomp][sa] MAX / MINI raw-bit order & FMAC flag helpers (scalar fallback)
+    VU1_FORCEINLINE V maxBits(V a, V b) { return each(a, b, [](float x, float y) { return vu1fast::maxBits(x, y); }); }
+    VU1_FORCEINLINE V minBits(V a, V b) { return each(a, b, [](float x, float y) { return vu1fast::minBits(x, y); }); }
     VU1_FORCEINLINE V operand(V v) { return V{{vu1fast::operand(v.f[0]), vu1fast::operand(v.f[1]), vu1fast::operand(v.f[2]), vu1fast::operand(v.f[3])}}; }
     VU1_FORCEINLINE V abs(V v) { return V{{std::fabs(v.f[0]), std::fabs(v.f[1]), std::fabs(v.f[2]), std::fabs(v.f[3])}}; }
+
+    template <unsigned Dest, int Kind>
+    VU1_FORCEINLINE uint32_t macFlags(V a, V b, V c)
+    {
+        uint32_t mac = 0u;
+        for (unsigned component = 0; component < 4u; ++component)
+        {
+            if ((Dest & (1u << component)) == 0u)
+                continue;
+            const double x = a.f[component], y = b.f[component], z = c.f[component];
+            double exact;
+            if constexpr (Kind == MacAdd) exact = x + y;
+            else if constexpr (Kind == MacSub) exact = x - y;
+            else if constexpr (Kind == MacMul) exact = x * y;
+            else if constexpr (Kind == MacMadd) exact = z + x * y;
+            else exact = z - x * y;
+            mac |= laneMac(component, exactFlags(exact));
+        }
+        return mac;
+    }
 
     template <unsigned Dest, bool Subtract>
     VU1_FORCEINLINE V fused(V c, V a, V b)
@@ -471,6 +605,7 @@ struct Vu1Compiled
     }
     static void queueClip(VU1Interpreter &vu, uint32_t clip) { vu.queueClip(clip); }
     static void queueFcset(VU1Interpreter &vu, uint32_t clip) { vu.queueFcset(clip); }
+    static void queueMac(VU1Interpreter &vu, uint32_t mac); // [gta-recomp][sa] (ps2_vu1_core.cpp)
     static void startXgkick(VU1Interpreter &vu, uint32_t qwordAddress) { vu.startXgkick(qwordAddress); }
 
     // DIV / SQRT / RSQRT as VU1Interpreter::execLower does them
@@ -515,7 +650,16 @@ struct Vu1Compiled
     }
 
     // the instructions the generator leaves to the interpreter
-    static void runUpper(VU1Interpreter &vu, uint32_t instr) { vu.runUpper(instr); }
+    // [gta-recomp][sa] MAC / status flag windows: per-pc table (1 = within kMacWindow pairs or status-reading block;
+    // 2 = compiled code switched off there via PS2X_VU1_MAC_COMPILED=0).
+    static const uint8_t *macTable(VU1Interpreter &vu) { return vu1ProgramMacTable(&vu); }
+    static void execUpperFull(VU1Interpreter &vu, uint32_t instr) { vu.execUpper(instr); }
+    static void runUpper(VU1Interpreter &vu, uint32_t instr)
+    {
+        const uint8_t *table = vu1ProgramMacTable(&vu);
+        vu.m_codeReadsMacStatus = table == nullptr || table[(vu.m_state.pc >> 3) & 0x7FFu] != 0u;
+        vu.runUpper(instr);
+    }
     static void execLower(VU1Interpreter &vu, uint32_t instr, uint32_t upper)
     {
         vu.execLower(instr, vu.m_activeVuData, vu.m_activeVuDataSize, *vu.m_activeGs, vu.m_activeMemory, upper);

@@ -1,3 +1,4 @@
+#include <atomic> // [gta-recomp][sa]
 #include <type_traits>
 #include <chrono>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_tap.h"
 #include "runtime/ps2_vu1_compiled.h"
+#include "runtime/ps2_vu1_untimed.h" // [gta-recomp][sa]
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
@@ -1203,6 +1205,10 @@ void VU1Interpreter::finishXgkick()
     m_xgkick.active = false;
 }
 
+bool g_vuMinMaxRaw = [] { // [gta-recomp][sa] MAX / MINI on raw bits (ps2_vu1_detail.h); PS2X_VU_MINMAX_RAW=0 = clamped
+    const char *e = std::getenv("PS2X_VU_MINMAX_RAW");
+    return !(e && e[0] == '0');
+}();
 uint64_t g_vu1XgkickCount = 0; // [gta-recomp] PS2X_TRACE_VU1 (ps2_runtime.cpp)
 std::vector<std::vector<uint8_t>> *ps2vu1tap::g_kicks = nullptr;
 bool ps2vu1tap::g_mscalNative = false;
@@ -1897,6 +1903,18 @@ namespace
         }
         auto &table = *tablePtr;
         table.fill(0u);
+        // [gta-recomp][sa] 1 = in a flag window; 2 = same with compiled code disabled there (PS2X_VU1_MAC_COMPILED=0)
+        static const uint8_t kLive = []
+        {
+            const char *value = std::getenv("PS2X_VU1_MAC_COMPILED");
+            return value && value[0] == '0' ? uint8_t{2u} : uint8_t{1u};
+        }();
+        auto isBranchOp = [](uint32_t opHi, bool &uncond, bool &hasImmTarget) {
+            uncond = (opHi == 0x20u || opHi == 0x21u || opHi == 0x24u || opHi == 0x25u);
+            hasImmTarget = (opHi == 0x20u || opHi == 0x21u || opHi == 0x28u || opHi == 0x29u ||
+                            opHi == 0x2Cu || opHi == 0x2Du || opHi == 0x2Eu || opHi == 0x2Fu);
+            return uncond || hasImmTarget;
+        };
         uint32_t start = 0u;
         bool readsStatus = false;
         for (uint32_t i = 0; i < pairCount; ++i)
@@ -1905,19 +1923,98 @@ namespace
             {
                 const uint32_t opHi = (decoded[i].lower >> 25) & 0x7Fu;
                 const bool macOnly = opHi == 0x18u || opHi == 0x1Au || opHi == 0x1Bu;
-                if (macOnly && kMacWindow != 0u)
-                {
-                    const uint32_t from = i >= start + kMacWindow ? i - kMacWindow : start;
-                    std::fill(table.begin() + from, table.begin() + i + 1u, uint8_t{1u});
-                }
-                else
+                if (!macOnly || kMacWindow == 0u)
                     readsStatus = true;
             }
             const bool end = i + 1u == pairCount || (i > 0u && decoded[i - 1u].eBit);
             if (end)
             {
                 if (readsStatus)
-                    std::fill(table.begin() + start, table.begin() + i + 1u, uint8_t{1u});
+                {
+                    std::fill(table.begin() + start, table.begin() + i + 1u, kLive);
+                }
+                else
+                {
+                    // [gta-recomp][sa] Walk CFG predecessors (including branch back-edges + delay slots) up to
+                    // kMacWindow steps from each FMEQ / FMAND / FMOR reader so loops keep MAC flags updated.
+                    const uint32_t subLen = i + 1u - start;
+                    std::vector<int32_t> predHead(subLen, -1);
+                    std::vector<uint16_t> edgeFrom;
+                    std::vector<int32_t> edgeNext;
+                    edgeFrom.reserve(subLen * 2u);
+                    edgeNext.reserve(subLen * 2u);
+                    auto addEdge = [&](uint32_t from, uint32_t to) {
+                        if (from < start || from > i || to < start || to > i)
+                            return;
+                        const uint32_t toRel = to - start;
+                        edgeFrom.push_back(static_cast<uint16_t>(from));
+                        edgeNext.push_back(predHead[toRel]);
+                        predHead[toRel] = static_cast<int32_t>(edgeFrom.size() - 1u);
+                    };
+                    bool prevUncond = false;
+                    uint32_t prevBranchTarget = 0u;
+                    bool prevHasImmTarget = false;
+                    for (uint32_t j = start; j <= i; ++j)
+                    {
+                        bool uncond = false, hasImm = false;
+                        const bool isBr = !decoded[j].iBit &&
+                                          isBranchOp((decoded[j].lower >> 25) & 0x7Fu, uncond, hasImm);
+                        const bool wasDelaySlot = prevHasImmTarget || prevUncond;
+                        if (prevHasImmTarget)
+                            addEdge(j, prevBranchTarget);
+                        if (j + 1u <= i && (!wasDelaySlot || !prevUncond || isBr))
+                            addEdge(j, j + 1u);
+                        prevUncond = false;
+                        prevHasImmTarget = false;
+                        if (isBr)
+                        {
+                            prevUncond = uncond;
+                            prevHasImmTarget = hasImm;
+                            if (hasImm)
+                            {
+                                int32_t imm = static_cast<int32_t>(decoded[j].lower & 0x7FFu);
+                                if ((imm & 0x400) != 0)
+                                    imm -= 0x800;
+                                prevBranchTarget = static_cast<uint32_t>(static_cast<int32_t>(j + 1u) + imm) & (pairCount - 1u);
+                            }
+                        }
+                    }
+                    std::vector<uint32_t> dist(subLen, UINT32_MAX);
+                    std::vector<uint16_t> queue;
+                    for (uint32_t j = start; j <= i; ++j)
+                    {
+                        if (!decoded[j].iBit)
+                        {
+                            const uint32_t opHi = (decoded[j].lower >> 25) & 0x7Fu;
+                            if (opHi == 0x18u || opHi == 0x1Au || opHi == 0x1Bu)
+                            {
+                                const uint32_t rel = j - start;
+                                if (dist[rel] > 0u)
+                                {
+                                    dist[rel] = 0u;
+                                    queue.push_back(static_cast<uint16_t>(j));
+                                }
+                            }
+                        }
+                    }
+                    for (size_t q = 0; q < queue.size(); ++q)
+                    {
+                        const uint32_t cur = queue[q];
+                        const uint32_t d = dist[cur - start];
+                        table[cur] = kLive;
+                        if (d >= kMacWindow)
+                            continue;
+                        for (int32_t e = predHead[cur - start]; e >= 0; e = edgeNext[e])
+                        {
+                            const uint32_t p = edgeFrom[e];
+                            if (dist[p - start] > d + 1u)
+                            {
+                                dist[p - start] = d + 1u;
+                                queue.push_back(static_cast<uint16_t>(p));
+                            }
+                        }
+                    }
+                }
                 start = i + 1u;
                 readsStatus = false;
             }
@@ -2001,6 +2098,41 @@ namespace
             }
         }
     }
+}
+
+// [gta-recomp][sa] MAC flags of an FMAC op the compiled code ran (visible after kFmacLatency cycles).
+void Vu1Compiled::queueMac(VU1Interpreter &vu, uint32_t mac)
+{
+    VU1Interpreter::FlagPipelineEntry *entry = vu.takeFreeSlot(vu.m_flagPipeline, vu.m_flagSlotsUsed);
+    if (!entry)
+    {
+        vu.reportReservedInstruction(true, 0xFFFFFFFFu);
+        return;
+    }
+    entry->clear();
+    entry->valid = true;
+    entry->issueCycle = vu.m_cycle;
+    entry->readyCycle = vu.m_cycle + VU1Interpreter::kFmacLatency;
+    vu.noteReadyCycle(entry->readyCycle);
+    entry->mac = mac;
+    entry->writesMac = true;
+}
+
+const uint8_t *vu1ProgramMacTable(const void *owner)
+{
+    thread_local const void *cachedOwner = nullptr;
+    thread_local const uint8_t *cachedTable = nullptr;
+    if (owner != cachedOwner || cachedTable == nullptr)
+    {
+        std::lock_guard<std::mutex> lock(g_programMacReadTablesMutex);
+        const auto &tables = programMacReadTables();
+        const auto it = tables.find(owner);
+        if (it == tables.end())
+            return nullptr;
+        cachedOwner = owner;
+        cachedTable = it->second.data();
+    }
+    return cachedTable;
 }
 
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
@@ -2357,6 +2489,7 @@ void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,
 
 // PS2X_VU1_STAT=1: every 10 s, VU1 pairs run compiled vs interpreted and why (chain worker only)
 static const bool s_vu1Stat = std::getenv("PS2X_VU1_STAT") != nullptr;
+static const bool s_macCompiled = !(std::getenv("PS2X_VU1_MAC_COMPILED") && std::getenv("PS2X_VU1_MAC_COMPILED")[0] == '0'); // [gta-recomp][sa]
 static uint64_t s_vu1Interp[32][5];
 static uint64_t s_vu1CompiledTotal, s_vu1PairsTotal, s_vu1Runs;
 static uint64_t s_vu1Starts[32], s_vu1StartPairs[32];
@@ -2484,7 +2617,8 @@ void VU1Interpreter::runLoop(uint8_t *vuCode, uint32_t codeSize,
         // Enter the compiled code at a compiled pair when no branch / E-bit / halt is pending; it runs until it
         // leaves its code, runs out of budget or ends the program, leaving the state as this loop would.
         if (compiledAllowed && !m_state.branchPending && !m_state.ebit && !m_state.haltAfterDelaySlot &&
-            (m_state.pc & 7u) == 0u && ensureDecodedCodeCache(vuCode, codeSize, memory) && !m_codeReadsMacStatus)
+            (m_state.pc & 7u) == 0u && ensureDecodedCodeCache(vuCode, codeSize, memory) &&
+            (s_macCompiled || !m_codeReadsMacStatus)) // [gta-recomp][sa]
         {
             if (const Vu1CompiledFn compiledFn = m_compiledFnAt[m_state.pc >> 3])
             {
@@ -2813,6 +2947,37 @@ void vu1RegisterCompiledPieces(const Vu1CompiledPiece *pieces, size_t count)
 {
     for (size_t index = 0; index < count; ++index)
         registeredVu1Pieces().push_back({&pieces[index]});
+}
+
+// [gta-recomp][sa] Untimed copies of whole programs (runtime/ps2_vu1_untimed.h), registered by generated code at start-up.
+uint32_t g_vu1UntimedFlagLat = 4u, g_vu1UntimedQAdj = 0u;
+static std::vector<const Vu1UntimedProgram *> &registeredUntimed()
+{
+    static std::vector<const Vu1UntimedProgram *> programs;
+    return programs;
+}
+void vu1RegisterUntimed(const Vu1UntimedProgram *programs, size_t count)
+{
+    for (size_t index = 0; index < count; ++index)
+        registeredUntimed().push_back(&programs[index]);
+}
+const Vu1UntimedProgram *vu1FindUntimed(const char *name)
+{
+    if (!name)
+        return nullptr;
+    for (const Vu1UntimedProgram *program : registeredUntimed())
+        if (std::strcmp(program->name, name) == 0)
+            return program;
+    return nullptr;
+}
+static std::atomic<VU1State *> g_runtimeVu1State{nullptr};
+void vu1SetRuntimeState(VU1State *state)
+{
+    g_runtimeVu1State.store(state, std::memory_order_release);
+}
+VU1State *vu1RuntimeState()
+{
+    return g_runtimeVu1State.load(std::memory_order_acquire);
 }
 
 // Every pair of the piece as the interpreter decodes it: the stall reads, write marks, latencies and bits the
