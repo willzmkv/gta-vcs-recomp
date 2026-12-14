@@ -2043,6 +2043,94 @@ void register_code_generator_tests()
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
         });
+
+        // [gta-recomp][sa] Split function table registration coverage
+        tc.Run("generateFunctionRegistrationFiles splits large tables cleanly without empty parts", [](TestCase &t) {
+            auto makeSample = [](uint32_t count) {
+                std::vector<Function> funcs;
+                std::vector<Symbol> symbols;
+                funcs.reserve(count);
+                symbols.reserve(count);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t addr = 0x100000u + i * 0x10u;
+                    Function fn{};
+                    fn.name = "sub_" + std::to_string(i);
+                    fn.start = addr;
+                    fn.end = addr + 0x10u;
+                    fn.isRecompiled = true;
+                    funcs.push_back(fn);
+
+                    Symbol sym{};
+                    sym.name = fn.name;
+                    sym.address = addr;
+                    sym.size = 0x10u;
+                    sym.isFunction = true;
+                    symbols.push_back(sym);
+                }
+                return std::pair{std::move(funcs), std::move(symbols)};
+            };
+
+            const std::map<uint32_t, std::string> stubs;
+            {
+                auto [funcs, symbols] = makeSample(6u);
+                CodeGenerator gen(symbols, {});
+
+                const FunctionRegistrationFiles single = gen.generateFunctionRegistrationFiles(funcs, stubs, 1u);
+                t.Equals(single.parts.size(), static_cast<size_t>(0u), "splitCount=1 should emit single main file");
+                t.IsTrue(single.main.find("g_ps2RecompiledFunctionTable[20]") != std::string::npos,
+                         "single file should keep direct slot assignments");
+
+                const FunctionRegistrationFiles two = gen.generateFunctionRegistrationFiles(funcs, stubs, 2u);
+                t.Equals(two.parts.size(), static_cast<size_t>(2u), "splitCount=2 on 6 entries should emit 2 parts");
+                t.IsTrue(two.main.find("ps2RegisterFunctionsPart00();") != std::string::npos,
+                         "main dispatcher should declare/call part00");
+                t.IsTrue(two.main.find("ps2RegisterFunctionsPart01();") != std::string::npos,
+                         "main dispatcher should declare/call part01");
+                if (two.parts.size() == 2u)
+                {
+                    t.IsTrue(two.parts[0].find("const Entry kEntries[] = {") != std::string::npos,
+                             "part file should emit kEntries table");
+                    t.IsTrue(two.parts[0].find("{0u, sub_0}") != std::string::npos &&
+                                 two.parts[1].find("{20u, sub_5}") != std::string::npos,
+                             "all slots must remain distributed in address order across parts");
+                    size_t totalRows = 0;
+                    for (const std::string &part : two.parts)
+                    {
+                        for (size_t pos = 0; (pos = part.find("}, // 0x", pos)) != std::string::npos; pos += 8)
+                            ++totalRows;
+                    }
+                    t.Equals(totalRows, funcs.size(), "split parts must preserve exact entry count");
+                }
+
+                const FunctionRegistrationFiles clamped = gen.generateFunctionRegistrationFiles(funcs, stubs, 16u);
+                t.IsTrue(!clamped.parts.empty() && clamped.parts.size() <= funcs.size(),
+                         "parts must be non-empty and capped at entry count");
+                for (const std::string &part : clamped.parts)
+                {
+                    t.IsTrue(part.find("kEntries[] = {\n};") == std::string::npos,
+                             "no split part may emit an empty kEntries array");
+                }
+
+                const FunctionRegistrationFiles autoSmall = gen.generateFunctionRegistrationFiles(funcs, stubs, 0u);
+                t.Equals(autoSmall.parts.size(), static_cast<size_t>(0u),
+                         "splitCount=0 on small table below kRegisterPartBytes should stay a single file");
+            }
+
+            {
+                auto [manyFuncs, manySymbols] = makeSample(110u);
+                CodeGenerator genMany(manySymbols, {});
+                const FunctionRegistrationFiles tri = genMany.generateFunctionRegistrationFiles(manyFuncs, stubs, 105u);
+                t.IsTrue(tri.parts.size() > 100u, "split >= 100 should support 3-digit part indices");
+                t.IsTrue(tri.main.find("ps2RegisterFunctionsPart100();") != std::string::npos,
+                         "dispatcher should declare/call part100");
+                for (const std::string &part : tri.parts)
+                {
+                    t.IsTrue(part.find("kEntries[] = {\n};") == std::string::npos,
+                             "no >=100 split part may emit an empty kEntries array");
+                }
+            }
+        });
     
     });
 }

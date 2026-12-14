@@ -439,7 +439,9 @@ set(PS2X_RUNNER_MAIN "" CACHE FILEPATH "Replacement main() source for ps2EntryRu
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${PS2X_RUNNER_SOURCE_DIR}/*.cpp"
 )
-list(APPEND RUNNER_SRC_FILES ${PS2X_RUNNER_EXTRA_SOURCES})
+# [gta-recomp][sa] Place the parent's extra sources (VU1 parts, non-unity host TUs) ahead of generated EE/registration
+# sources so non-PCH TUs start immediately and extra TUs precede register_functions*.cpp/main.cpp in Ninja scheduling.
+list(PREPEND RUNNER_SRC_FILES ${PS2X_RUNNER_EXTRA_SOURCES})
 
 set(RUNNER_MAIN_CPP "${PS2X_RUNNER_SOURCE_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")

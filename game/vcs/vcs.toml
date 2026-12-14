@@ -5,6 +5,7 @@ output = "generated/ee"
 ghidra_output = "game/vcs/functions.csv"
 single_file_output = false
 output_worker_threads = 0
+register_split = 10
 patch_syscalls = false
 patch_cop0 = true
 patch_cache = true

@@ -2426,6 +2426,50 @@ namespace vcs
             (void)runtime;
             return fails;
         }
+
+        // [gta-recomp][sa] Verify split register_functions*.cpp parts all ran and populated the function table end-to-end.
+        int checkFunctionTableSplit(PS2Runtime &runtime)
+        {
+            int fails = 0;
+            const uint32_t base = g_ps2RecompiledFunctionTableBase;
+            const uint32_t end = g_ps2RecompiledFunctionTableEnd;
+            const uint32_t slots = g_ps2RecompiledFunctionTableSlotCount;
+            const bool rangeOk = base != 0u && end > base && (base & 3u) == 0u && (end & 3u) == 0u &&
+                                 slots == ((end - base) >> 2);
+            const bool edgesOk = rangeOk && slots > 0u &&
+                                 g_ps2RecompiledFunctionTable[0] != nullptr &&
+                                 g_ps2RecompiledFunctionTable[slots - 1u] != nullptr;
+            const bool entryOk = runtime.hasFunction(0x001dd6a0u) &&
+                                 runtime.hasFunction(0x004431F8u);
+            uint32_t populated = 0u;
+            bool decilesOk = rangeOk && slots >= 10u;
+            if (rangeOk)
+            {
+                constexpr uint32_t kDeciles = 10u;
+                uint32_t decileCounts[kDeciles] = {};
+                for (uint32_t i = 0; i < slots; ++i)
+                {
+                    if (g_ps2RecompiledFunctionTable[i] != nullptr)
+                    {
+                        ++populated;
+                        const uint32_t d = static_cast<uint32_t>((static_cast<uint64_t>(i) * kDeciles) / slots);
+                        ++decileCounts[d < kDeciles ? d : (kDeciles - 1u)];
+                    }
+                }
+                for (uint32_t d = 0; d < kDeciles; ++d)
+                {
+                    if (decileCounts[d] < 1000u)
+                        decilesOk = false;
+                }
+            }
+            const bool countOk = populated >= 200000u && decilesOk;
+            if (!rangeOk || !edgesOk || !entryOk || !countOk)
+                ++fails;
+            std::fprintf(stderr, "[selftest] %s function-table (base=0x%x end=0x%x slots=%u populated=%u edges=%d entry=%d deciles=%d)\n",
+                         (fails == 0) ? "ok  " : "FAIL", base, end, slots, populated,
+                         edgesOk ? 1 : 0, entryOk ? 1 : 0, decilesOk ? 1 : 0);
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2526,6 +2570,7 @@ namespace vcs
         failures += checkIoPcRules(runtime);
         failures += checkPresentDedupAndVkCache();
         failures += checkVu1Untimed(runtime);
+        failures += checkFunctionTableSplit(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

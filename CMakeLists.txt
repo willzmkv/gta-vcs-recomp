@@ -162,6 +162,13 @@ if(VCS_HAVE_GENERATED)
             target_link_options(ps2EntryRunner PRIVATE /MANIFEST:NO)  # lld in mingw mode makes none of its own
         endif()
     endif()
+    # [gta-recomp][sa] Keep register_functions*.cpp out of unity batches so split parts compile in parallel
+    # instead of collapsing back into one giant translation unit.
+    file(GLOB _vcs_register_sources CONFIGURE_DEPENDS "${VCS_GENERATED_DIR}/register_functions*.cpp")
+    if(_vcs_register_sources)
+        set_source_files_properties(${_vcs_register_sources} TARGET_DIRECTORY ps2EntryRunner
+                                    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
+    endif()
     # Our own sources aren't generated code; keep them out of the unity batches.
     set_source_files_properties(${VCS_SOURCES} "${CMAKE_SOURCE_DIR}/src/main.cpp"
         TARGET_DIRECTORY ps2EntryRunner

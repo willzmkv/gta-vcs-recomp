@@ -1768,17 +1768,46 @@ namespace ps2recomp
 
             m_decodedFunctions.clear();
 
-            std::string registerFunctions = m_codeGenerator->generateFunctionRegistration(m_functions, m_generatedStubs);
+            // [gta-recomp][sa] register_functions.cpp, split into register_functions_partNN.cpp when large (register_split)
+            FunctionRegistrationFiles registration = m_codeGenerator->generateFunctionRegistrationFiles(
+                m_functions, m_generatedStubs, m_config.registerSplit);
             m_generatedStubs.clear();
 
             fs::path registerPath = fs::path(m_config.outputPath) / "register_functions.cpp";
-            if (!writeToFile(registerPath.string(), registerFunctions))
+            // Remove stale part files from an earlier split so directory globs never pick them up.
+            {
+                std::error_code removeError;
+                for (const auto &entry : fs::directory_iterator(m_config.outputPath, removeError))
+                {
+                    const std::string name = entry.path().filename().string();
+                    if (name.rfind("register_functions_part", 0) == 0 && entry.path().extension() == ".cpp")
+                    {
+                        std::error_code ignored;
+                        fs::remove(entry.path(), ignored);
+                    }
+                }
+            }
+            if (!writeToFile(registerPath.string(), registration.main))
             {
                 throw std::runtime_error("Failed to write function registration file: " + registerPath.string());
+            }
+            for (size_t i = 0; i < registration.parts.size(); ++i)
+            {
+                char partName[48];
+                std::snprintf(partName, sizeof(partName), "register_functions_part%02u.cpp", static_cast<unsigned>(i));
+                const fs::path partPath = fs::path(m_config.outputPath) / partName;
+                if (!writeToFile(partPath.string(), registration.parts[i]))
+                {
+                    throw std::runtime_error("Failed to write function registration file: " + partPath.string());
+                }
             }
             {
                 std::ostringstream msg;
                 msg << "generated function registration file: " << registerPath;
+                if (!registration.parts.empty())
+                {
+                    msg << " + " << registration.parts.size() << " parts";
+                }
                 m_reporter.progress(msg.str());
             }
 

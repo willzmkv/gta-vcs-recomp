@@ -181,6 +181,9 @@ namespace ps2recomp
         bool singleFileOutput = false;
         bool lowMemoryMode = false;
         uint32_t outputWorkerThreads = 0;
+        // [gta-recomp][sa] register_functions.cpp as parts that compile in parallel: 0 = by size (~2 MB each), 1 = one file
+        // (upstream's), N = N parts. Written as register_split in [general].
+        uint32_t registerSplit = 0;
         bool patchSyscalls = false;
         bool patchCop0 = true;
         bool patchCache = true;

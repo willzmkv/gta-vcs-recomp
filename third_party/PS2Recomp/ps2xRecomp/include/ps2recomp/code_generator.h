@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "ps2recomp/control_flow_analyzer.h"
+#include "ps2recomp/Emitters/function_table_emitter.h"
 
 namespace ps2recomp
 {
@@ -42,6 +43,10 @@ namespace ps2recomp
 
         std::string generateFunction(const Function &function, const std::vector<Instruction> &instructions, const bool &useHeaders);
         std::string generateFunctionRegistration(const std::vector<Function> &functions, const std::map<uint32_t, std::string> &stubs);
+        // [gta-recomp][sa] register_functions.cpp and split register_functions_partNN.cpp (splitCount: see FunctionTableEmitter)
+        FunctionRegistrationFiles generateFunctionRegistrationFiles(const std::vector<Function> &functions,
+                                                                    const std::map<uint32_t, std::string> &stubs,
+                                                                    uint32_t splitCount);
         std::string handleBranchDelaySlots(const Instruction &branchInst, const Instruction &delaySlot,
                                            const Function &function, const AnalysisResult &analysisResult);
         std::string handleBranchDelaySlots(const Instruction &branchInst, const Instruction &delaySlot,

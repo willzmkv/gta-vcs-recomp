@@ -128,6 +128,7 @@ def main(ghidra_toml, analyzer_toml):
         "ghidra_output = " + q("game/vcs/functions.csv"),
         "single_file_output = false",
         "output_worker_threads = 0",
+        "register_split = %d" % int(ov.get("register_split", 0)),
         "patch_syscalls = false",
         "patch_cop0 = true",
         "patch_cache = true",

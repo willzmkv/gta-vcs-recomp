@@ -1,5 +1,8 @@
 # Hand-made adjustments merged by tools/make_config.py into vcs.toml.
 
+# Split register_functions.cpp into 10 parallel parts (~1.2 MB each) so builds do not stall on a single monolith.
+register_split = 10
+
 # SDK functions the analyzer identified, but whose runtime handler is only a
 # TODO that throws. Recompile the game's own copy instead: the tty/Deci2 ones end
 # in the Deci2Call syscall, which the runtime implements (and logs the text).
