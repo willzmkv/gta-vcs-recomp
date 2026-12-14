@@ -683,6 +683,20 @@ bool ps2WaitHostTick()
 
 void ps2SetHostPacedFrames(bool on) { g_hostPaced.store(on, std::memory_order_relaxed); }
 
+// [gta-recomp][sa] Decides whether a host tick needs to draw and present the swapchain window.
+bool ps2ShouldPresentHostTick(const PS2PresentDedupInput &in)
+{
+    if (!in.hwRenderer || in.movieActive || in.movieUpdated || in.winResized || in.burstCapture || in.frameStats)
+        return true;
+    const bool newPicture = (in.framesTaken > 0u) && !in.lastBatchBlank;
+    const bool gameRunning = in.sinceLastNewPictureMs < in.dedupMs;
+    const bool blankCopy = in.dedupEnabled && !newPicture && in.sinceLastPresentMs < in.dedupMs &&
+                           (in.framesTaken > 0u || gameRunning);
+    const bool repeatSkip = in.repeatEnabled && in.repeatMs > 0.0 && in.framesTaken == 0u &&
+                            in.sinceLastPresentMs < in.repeatMs;
+    return !(blankCopy || repeatSkip);
+}
+
 void ps2PresentGameFrame()
 {
     if (!g_presentHw || !g_presentMemory || !g_presentOnGameFrames.load(std::memory_order_relaxed))
@@ -3373,7 +3387,7 @@ void PS2Runtime::run()
         float aspect = present::displayAspect(!hwRenderer() || hwRenderer()->presenter().showing3d());
         // [gta-recomp] the game's frame (the 3D frames' shape): 4:3 frames (menus, loading screens) are placed inside it
         float frameAspect = present::displayAspect(true);
-        bool movieUpdated = false;
+        bool movieUpdated = false, movieShown = false; // [gta-recomp][sa]
         { // [gta-recomp] a movie playing (ps2_present.h): its picture instead of the game's
             static present::Picture moviePicture;
             static uint64_t movieSequence = 0;
@@ -3381,6 +3395,7 @@ void PS2Runtime::run()
             std::lock_guard<std::mutex> lock(g_movieFrame.mutex);
             if (g_movieFrame.active && g_movieFrame.width > 0)
             {
+                movieShown = true;
                 if (!wasMovieActive || moviePicture.width != g_movieFrame.width || moviePicture.height != g_movieFrame.height)
                     movieUpdated = true;
                 if (moviePicture.width != g_movieFrame.width || moviePicture.height != g_movieFrame.height)
@@ -3461,20 +3476,61 @@ void PS2Runtime::run()
         platform::endUiFrame();
         int windowWidth = 0, windowHeight = 0;
         platform::windowSize(windowWidth, windowHeight);
-        // [gta-recomp] PS2X_SKIP_DUP_PRESENT=0 disables skipping duplicate window presents between uncapped game frames.
-        static const bool skipDupPresent = [] {
-            const char *e = std::getenv("PS2X_SKIP_DUP_PRESENT");
-            return !(e && e[0] == '0');
-        }();
-        static SpikeClock::time_point s_lastPresentTime{};
+        // [gta-recomp][sa] Deduplicate unchanged alternate VBlanks / uncapped idle ticks across all present modes.
+        // VCS_PRESENT_DEDUP=0 (or PS2X_SKIP_DUP_PRESENT=0) restores legacy presents; PS2X_PRESENT_REPEAT_MS (default 8.0)
+        // limits UI-only re-presents once paused/idle (>= 50 ms since last new picture).
+        auto envFlagDefaultOn = [](const char *name) {
+            const char *e = std::getenv(name);
+            if (!e || !*e)
+                return true;
+            std::string lower;
+            for (const unsigned char *p = reinterpret_cast<const unsigned char *>(e); *p && lower.size() < 8; ++p)
+                lower.push_back(static_cast<char>(std::tolower(*p)));
+            return !(lower == "0" || lower == "false" || lower == "off" || lower == "no");
+        };
+        auto envDoubleNonNeg = [](const char *name, double fallback) {
+            const char *e = std::getenv(name);
+            if (!e || !*e)
+                return fallback;
+            char *end = nullptr;
+            const double v = std::strtod(e, &end);
+            return (end != e && std::isfinite(v) && v >= 0.0) ? v : fallback;
+        };
+        static const bool skipDupEnv = envFlagDefaultOn("PS2X_SKIP_DUP_PRESENT");
+        static const bool dedupEnv = envFlagDefaultOn("VCS_PRESENT_DEDUP");
+        static const double dedupMs = envDoubleNonNeg("VCS_PRESENT_DEDUP_MS", 50.0);
+        static const double repeatMs = envDoubleNonNeg("PS2X_PRESENT_REPEAT_MS", 8.0);
+        using HostTimePoint = decltype(ps2x::hostNow());
+        static HostTimePoint s_lastPresentTime{};
+        static HostTimePoint s_lastNewPicture{};
         static int s_lastPresentW = 0, s_lastPresentH = 0;
+        const auto nowPresent = ps2x::hostNow();
         const bool winResized = (windowWidth != s_lastPresentW || windowHeight != s_lastPresentH);
-        const double msSincePresent = s_lastPresentTime.time_since_epoch().count() != 0
-            ? std::chrono::duration<double, std::milli>(SpikeClock::now() - s_lastPresentTime).count()
+        const bool newPicture = ps2LastFramesTaken() > 0u && !gsHwLastBatchBlank();
+        if (newPicture)
+            s_lastNewPicture = nowPresent;
+        const double sinceLastPresentMs = s_lastPresentTime.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(nowPresent - s_lastPresentTime).count()
             : 1e9;
-        const bool presentThisTick = !skipDupPresent || present::presentMode() == 1 || !hwRenderer() ||
-                                     ps2LastFramesTaken() > 0u || movieUpdated || frameStats || winResized ||
-                                     msSincePresent >= 14.0 || g_burst.left > 0;
+        const double sinceLastNewPictureMs = s_lastNewPicture.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(nowPresent - s_lastNewPicture).count()
+            : 1e9;
+        PS2PresentDedupInput dedupIn{};
+        dedupIn.dedupEnabled = skipDupEnv && dedupEnv;
+        dedupIn.repeatEnabled = skipDupEnv && (repeatMs > 0.0);
+        dedupIn.hwRenderer = hwRenderer() != nullptr;
+        dedupIn.movieActive = movieShown;
+        dedupIn.movieUpdated = movieUpdated;
+        dedupIn.winResized = winResized;
+        dedupIn.burstCapture = g_burst.left > 0;
+        dedupIn.frameStats = frameStats;
+        dedupIn.lastBatchBlank = gsHwLastBatchBlank();
+        dedupIn.framesTaken = ps2LastFramesTaken();
+        dedupIn.sinceLastPresentMs = sinceLastPresentMs;
+        dedupIn.sinceLastNewPictureMs = sinceLastNewPictureMs;
+        dedupIn.dedupMs = dedupMs;
+        dedupIn.repeatMs = repeatMs;
+        const bool presentThisTick = ps2ShouldPresentHostTick(dedupIn);
         spikeT[3] = SpikeClock::now();
         if (presentThisTick)
             present::drawWindow(shownTex, srcWidth, srcHeight, aspect, windowWidth, windowHeight, frameAspect);
@@ -3546,7 +3602,7 @@ void PS2Runtime::run()
         if (presentThisTick)
         {
             present::present();
-            s_lastPresentTime = SpikeClock::now();
+            s_lastPresentTime = ps2x::hostNow();
             s_lastPresentW = windowWidth;
             s_lastPresentH = windowHeight;
         }

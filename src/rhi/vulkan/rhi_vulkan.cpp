@@ -17,6 +17,7 @@
 // - New render targets and depth textures start cleared to zero (D3D drivers hand them out that way).
 // - Objects freed while the GPU may still use them are destroyed when their frame's fence has passed.
 #include "rhi/rhi.h"
+#include "rhi/vulkan/vk_pipeline_cache.h"
 
 #include <volk.h>
 
@@ -42,6 +43,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -82,6 +84,13 @@ namespace rhi
         bool logMemory()
         {
             static const bool on = std::getenv("PS2X_RHI_LOG_MEMORY") != nullptr;
+            return on;
+        }
+        // [gta-recomp][sa] PS2X_VK_EARLY_SUBMIT=0 disables submitting recorded offscreen/scene work before blocking on
+        // vkAcquireNextImageKHR so only the final swapchain pass waits on the acquired image semaphore.
+        bool earlySubmitOn()
+        {
+            static const bool on = !vkcache::isEnvDisabled(std::getenv("PS2X_VK_EARLY_SUBMIT"));
             return on;
         }
         PFN_vkAllocateMemory g_realAllocateMemory = nullptr;
@@ -311,6 +320,31 @@ namespace rhi
             std::mutex orphanMutex;
             std::vector<std::function<void()>> orphans;
 
+            static inline std::mutex s_liveMutex;
+            static inline std::vector<Core *> s_liveCores;
+
+            static void restoreLastLiveVolkLocked()
+            {
+                if (s_liveCores.empty())
+                    return;
+                Core *prev = s_liveCores.back();
+                if (prev->instance)
+                    volkLoadInstanceOnly(prev->instance);
+                if (prev->device)
+                {
+                    volkLoadDevice(prev->device);
+                    if (!vkCmdPushDescriptorSetKHR && vkCmdPushDescriptorSet)
+                        vkCmdPushDescriptorSetKHR = vkCmdPushDescriptorSet;
+                }
+            }
+
+            void registerLiveCore()
+            {
+                std::lock_guard<std::mutex> lock(s_liveMutex);
+                if (std::find(s_liveCores.begin(), s_liveCores.end(), this) == s_liveCores.end())
+                    s_liveCores.push_back(this);
+            }
+
             bool onOwner() const { return owner.load(std::memory_order_relaxed) == std::this_thread::get_id(); }
 
             void forget(const void *object)
@@ -364,6 +398,11 @@ namespace rhi
                     vkDestroyDebugUtilsMessengerEXT(instance, messenger, nullptr);
                 if (instance)
                     vkDestroyInstance(instance, nullptr);
+                {
+                    std::lock_guard<std::mutex> lock(s_liveMutex);
+                    s_liveCores.erase(std::remove(s_liveCores.begin(), s_liveCores.end(), this), s_liveCores.end());
+                    restoreLastLiveVolkLocked();
+                }
             }
         };
 
@@ -575,6 +614,15 @@ namespace rhi
             return gpus;
         }
 
+        VkResult ensureVolkInitialized()
+        {
+            static std::mutex s_volkMutex;
+            std::lock_guard<std::mutex> lock(s_volkMutex);
+            if (vkGetInstanceProcAddr != nullptr)
+                return VK_SUCCESS;
+            return volkInitialize();
+        }
+
         class VulkanDevice final : public Device
         {
         public:
@@ -582,7 +630,7 @@ namespace rhi
 
             bool create(const DeviceDesc &desc, std::string &error)
             {
-                if (volkInitialize() != VK_SUCCESS)
+                if (ensureVolkInitialized() != VK_SUCCESS)
                 {
                     error = "no Vulkan loader (libvulkan.so.1 / vulkan-1.dll): install the GPU's Vulkan driver";
                     return false;
@@ -683,8 +731,13 @@ namespace rhi
                 for (auto &[key, pipeline] : m_sharedPipelines)
                     if (pipeline)
                         vkDestroyPipeline(d, pipeline, nullptr);
+                if (m_cacheSaveThread.joinable())
+                    m_cacheSaveThread.join();
                 if (m_pipelineCache)
+                {
+                    savePipelineCache(false);
                     vkDestroyPipelineCache(d, m_pipelineCache, nullptr);
+                }
             }
 
             Backend backend() const override { return Backend::Vulkan; }
@@ -1263,6 +1316,7 @@ namespace rhi
                 ci.stage.pName = "main";
                 ci.layout = m_computePipelineLayout;
                 VkPipeline pso = VK_NULL_HANDLE;
+                const auto t0 = std::chrono::steady_clock::now();
                 const VkResult r = vkCreateComputePipelines(m_core->device, m_pipelineCache, 1, &ci, nullptr, &pso);
                 if (r != VK_SUCCESS)
                 {
@@ -1270,7 +1324,13 @@ namespace rhi
                     return nullptr;
                 }
                 nameObject(VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<uint64_t>(pso), desc.name);
-                ++m_stats.pipelines;
+                if (pso != VK_NULL_HANDLE)
+                    notePipelineCreated(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                else
+                {
+                    ++m_stats.pipelines;
+                    m_stats.pipelineMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
                 auto p = std::make_unique<VkComputePipe>(m_core);
                 p->pipeline = pso;
                 return p;
@@ -1940,6 +2000,9 @@ namespace rhi
                     m_presentMode = mode;
                     m_swapchainDirty = !m_offscreen;
                 }
+                // [gta-recomp][sa] Save disk pipeline cache 5 s after the last newly compiled pipeline.
+                if (m_pipelinesUnsaved && std::chrono::steady_clock::now() - m_lastPipelineMade > std::chrono::seconds(5))
+                    savePipelineCache(true);
                 // PS2X_HOST_SPIKES=<ms>: a frame whose span (the end of the last one to this present) or waits went over
                 // it, with its own counts (the runtime's [host-spike] line gives the main loop's phases)
                 static const double spikeMs = std::getenv("PS2X_HOST_SPIKES") ? std::atof(std::getenv("PS2X_HOST_SPIKES")) : 0.0;
@@ -2059,6 +2122,7 @@ namespace rhi
                     return false;
                 }
                 volkLoadInstanceOnly(m_core->instance);
+                m_core->registerLiveCore();
                 if (m_debugUtils && !layers.empty())
                 {
                     VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
@@ -2422,7 +2486,33 @@ namespace rhi
                     return false;
                 }
                 VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-                vkCreatePipelineCache(m_core->device, &pc, nullptr, &m_pipelineCache);
+                m_pipelineCachePath = vkcache::cachePathFromEnv(); // [gta-recomp][sa] persistent pipeline cache
+                if (!m_pipelineCachePath.empty())
+                {
+                    VkPhysicalDeviceProperties props{};
+                    vkGetPhysicalDeviceProperties(m_core->physical, &props);
+                    bool mismatch = false;
+                    const std::vector<char> saved = vkcache::loadValidatedBlob(
+                        m_pipelineCachePath, props.vendorID, props.deviceID, props.pipelineCacheUUID, mismatch);
+                    const std::string pathUtf8 = m_pipelineCachePath.string();
+                    if (mismatch)
+                        std::fprintf(stderr, "[rhi] pipeline cache %s is another GPU's or driver's: not used\n",
+                                     pathUtf8.c_str());
+                    pc.initialDataSize = saved.size();
+                    pc.pInitialData = saved.empty() ? nullptr : saved.data();
+                    if (vkCreatePipelineCache(m_core->device, &pc, nullptr, &m_pipelineCache) != VK_SUCCESS && !saved.empty())
+                    {
+                        pc.initialDataSize = 0;
+                        pc.pInitialData = nullptr;
+                        vkCreatePipelineCache(m_core->device, &pc, nullptr, &m_pipelineCache);
+                    }
+                    else if (!saved.empty())
+                        std::fprintf(stderr, "[rhi] pipeline cache: %.1f KB from %s\n", saved.size() / 1024.0, pathUtf8.c_str());
+                }
+                else
+                {
+                    vkCreatePipelineCache(m_core->device, &pc, nullptr, &m_pipelineCache);
+                }
                 std::fprintf(stderr, "[rhi] Vulkan %u.%u on %s\n", VK_VERSION_MAJOR(m_apiVersion),
                              VK_VERSION_MINOR(m_apiVersion), m_adapterName.c_str());
                 return true;
@@ -2788,12 +2878,14 @@ namespace rhi
                     return true;
                 for (int attempt = 0; attempt < 2; ++attempt)
                 {
+                    bool recreatedSwapchain = false;
                     if (m_swapchainDirty || !m_swapchain)
                     {
                         // a new swapchain on an idle GPU; the commands so far go first
                         submit(false, VK_NULL_HANDLE);
                         vkDeviceWaitIdle(m_core->device);
                         beginCommands();
+                        recreatedSwapchain = true;
                         std::string error;
                         m_swapchainDirty = false;
                         if (!createSwapchain(error))
@@ -2803,6 +2895,12 @@ namespace rhi
                         }
                         if (!m_swapchain)
                             return false; // minimised
+                    }
+                    // [gta-recomp][sa] PS2X_VK_EARLY_SUBMIT: submit offscreen work before blocking on acquire.
+                    if (!recreatedSwapchain && earlySubmitOn() && m_recording && !m_waitAcquire && !m_inPass)
+                    {
+                        submit(false, VK_NULL_HANDLE);
+                        beginCommands();
                     }
                     const auto t0 = std::chrono::steady_clock::now();
                     const VkResult r = vkAcquireNextImageKHR(m_core->device, m_swapchain, UINT64_MAX, frame().acquired, VK_NULL_HANDLE,
@@ -3754,8 +3852,14 @@ namespace rhi
                 p.variants[key] = made;
                 if (!shared.empty() && made)
                     m_sharedPipelines[shared] = made;
-                ++m_stats.pipelines;
-                m_stats.pipelineMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                const double madeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (made != VK_NULL_HANDLE)
+                    notePipelineCreated(madeMs);
+                else
+                {
+                    ++m_stats.pipelines;
+                    m_stats.pipelineMs += madeMs;
+                }
                 return made;
             }
 
@@ -4376,6 +4480,92 @@ namespace rhi
             VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
             VkPipelineLayout m_computePipelineLayout = VK_NULL_HANDLE;
             VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
+            std::filesystem::path m_pipelineCachePath; // [gta-recomp][sa] empty = disabled via VCS_VK_PIPELINE_CACHE=0
+            uint64_t m_pipelinesUnsaved = 0;
+            uint64_t m_unsavedPipelineSlow = 0;
+            double m_unsavedPipelineMs = 0.0, m_unsavedPipelineMaxMs = 0.0;
+            std::chrono::steady_clock::time_point m_lastPipelineMade{};
+            std::thread m_cacheSaveThread;
+
+            void notePipelineCreated(double madeMs)
+            {
+                ++m_stats.pipelines;
+                m_stats.pipelineMs += madeMs;
+                if (m_pipelineCachePath.empty() || !m_pipelineCache)
+                    return;
+                ++m_pipelinesUnsaved;
+                m_unsavedPipelineMs += madeMs;
+                m_unsavedPipelineMaxMs = std::max(m_unsavedPipelineMaxMs, madeMs);
+                if (madeMs >= 4.0)
+                    ++m_unsavedPipelineSlow;
+                m_lastPipelineMade = std::chrono::steady_clock::now();
+            }
+
+            void savePipelineCache(bool background)
+            {
+                if (m_asyncSaveFailed && m_asyncSaveFailed->exchange(false, std::memory_order_acq_rel))
+                    m_pipelinesUnsaved = std::max<uint64_t>(m_pipelinesUnsaved, 1u);
+                if (m_pipelineCachePath.empty() || !m_pipelinesUnsaved || !m_pipelineCache)
+                    return;
+                size_t size = 0;
+                if (vkGetPipelineCacheData(m_core->device, m_pipelineCache, &size, nullptr) != VK_SUCCESS || !size)
+                    return;
+                std::vector<char> data(size);
+                if (vkGetPipelineCacheData(m_core->device, m_pipelineCache, &size, data.data()) != VK_SUCCESS || !size)
+                    return;
+                data.resize(size);
+                const uint64_t made = m_pipelinesUnsaved, slow = m_unsavedPipelineSlow;
+                const double madeMs = m_unsavedPipelineMs, maxMs = m_unsavedPipelineMaxMs;
+                auto clearDirtyStats = [&] {
+                    m_pipelinesUnsaved = m_unsavedPipelineSlow = 0;
+                    m_unsavedPipelineMs = m_unsavedPipelineMaxMs = 0.0;
+                };
+                auto logSaved = [](size_t bytes, uint64_t m, double ms, double mx, uint64_t sl) {
+                    std::fprintf(stderr,
+                                 "[rhi] pipeline cache saved: %.1f KB (%llu new: %.1f ms on the render thread, max %.1f, %llu over 4 ms)\n",
+                                 bytes / 1024.0, static_cast<unsigned long long>(m), ms, mx,
+                                 static_cast<unsigned long long>(sl));
+                };
+                if (!background)
+                {
+                    if (vkcache::writeBlobAtomic(m_pipelineCachePath, data))
+                    {
+                        clearDirtyStats();
+                        logSaved(data.size(), made, madeMs, maxMs, slow);
+                    }
+                    else
+                    {
+                        std::fprintf(stderr, "[rhi] pipeline cache save failed: %s\n", m_pipelineCachePath.string().c_str());
+                    }
+                    return;
+                }
+                if (m_cacheSaveThread.joinable())
+                    m_cacheSaveThread.join();
+                clearDirtyStats();
+                auto failFlag = std::make_shared<std::atomic<bool>>(false);
+                m_asyncSaveFailed = failFlag;
+                try
+                {
+                    m_cacheSaveThread = std::thread([path = m_pipelineCachePath, data = std::move(data), made, madeMs, maxMs,
+                                                     slow, failFlag, logSaved] {
+                        if (vkcache::writeBlobAtomic(path, data))
+                            logSaved(data.size(), made, madeMs, maxMs, slow);
+                        else
+                        {
+                            failFlag->store(true, std::memory_order_release);
+                            std::fprintf(stderr, "[rhi] pipeline cache save failed: %s\n", path.string().c_str());
+                        }
+                    });
+                }
+                catch (...)
+                {
+                    if (vkcache::writeBlobAtomic(m_pipelineCachePath, data))
+                        logSaved(data.size(), made, madeMs, maxMs, slow);
+                    else
+                        failFlag->store(true, std::memory_order_release);
+                }
+            }
+            std::shared_ptr<std::atomic<bool>> m_asyncSaveFailed;
             std::unordered_map<const void *, VkShaderModule> m_modules; // by shader bytes (static arrays)
             uint32_t m_bindlessNext = 1;                                 // slot 0 reserved invalid/dummy
             std::vector<uint32_t> m_bindlessFree;
@@ -4517,7 +4707,7 @@ namespace rhi
     std::vector<Gpu> listVulkanGpus()
     {
         // an instance of its own, only to list the cards (before the settings load, so before the device exists)
-        if (volkInitialize() != VK_SUCCESS)
+        if (ensureVolkInitialized() != VK_SUCCESS)
             return {};
         const uint32_t instVer = volkGetInstanceVersion();
         if (instVer < VK_API_VERSION_1_3)
@@ -4539,6 +4729,10 @@ namespace rhi
         std::vector<uint32_t> index;
         std::vector<Gpu> gpus = orderGpus(devices, index);
         vkDestroyInstance(instance, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(Core::s_liveMutex);
+            Core::restoreLastLiveVolkLocked();
+        }
         return gpus;
     }
 }

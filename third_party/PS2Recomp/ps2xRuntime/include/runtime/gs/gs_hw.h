@@ -132,6 +132,9 @@ void gsHwSetTextureReplacements(std::shared_ptr<render::TextureReplacements> pac
 // [gta-recomp] The input snapshot time (PSPadBackend::lastInputNs) of the frame the last host frame showed: for the
 // input-to-screen delay (rhi::Device::setFrameInputTime). Main thread.
 int64_t gsHwShownInputNs();
+// [gta-recomp][sa] True when the last executed GS batch drew nothing and displayed the exact same buffer and
+// registers as the batch before (alternate VBlanks at 30 fps); main loop skips duplicate swapchain presents.
+bool gsHwLastBatchBlank();
 // [gta-recomp] How long a frame takes from its input snapshot to ready for the window (game, render worker, GS stage):
 // the 95th percentile of recent frames, 0 before any (the frame lead, docs/PERFORMANCE.md 19). Any thread.
 int64_t gsHwFrameBuildNs();

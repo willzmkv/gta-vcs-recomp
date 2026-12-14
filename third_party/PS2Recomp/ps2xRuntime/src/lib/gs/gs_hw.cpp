@@ -211,6 +211,9 @@ static void noteDelayStages(int64_t inputNs, int64_t queuedNs, int64_t takenNs)
 static std::atomic<int64_t> g_shownInputNs{0};
 int64_t gsHwShownInputNs() { return g_shownInputNs.load(std::memory_order_relaxed); }
 
+static std::atomic<bool> g_lastBatchBlank{false}; // [gta-recomp][sa] gsHwLastBatchBlank
+bool gsHwLastBatchBlank() { return g_lastBatchBlank.load(std::memory_order_relaxed); }
+
 // [gta-recomp] gsHwSetShowEveryFrame (gs_hw.h). PS2X_HW_QUEUE=<n> / PS2X_HW_BATCH_MAX=<n> (0: all) override either mode.
 static std::atomic<bool> g_showEveryFrame{false};
 void gsHwSetShowEveryFrame(bool on) { g_showEveryFrame.store(on, std::memory_order_relaxed); }
@@ -5593,6 +5596,7 @@ namespace
             m_isPrimaryBackend = g_activeHwBackend.compare_exchange_strong(expectedNull, this, std::memory_order_acq_rel);
             if (m_isPrimaryBackend)
             {
+                g_lastBatchBlank.store(false, std::memory_order_relaxed);
                 (void)tex1MipsFlag(); // [gta-recomp][sa] register control command before ps2control::start()
                 auto &rc = ps2_upload_cache::receiverCache();
                 rc.evictCtx = this;
@@ -5604,6 +5608,7 @@ namespace
         {
             if (m_isPrimaryBackend)
             {
+                g_lastBatchBlank.store(false, std::memory_order_relaxed);
                 HwBackend *expected = this;
                 g_activeHwBackend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
                 ps2SetFramesQueued(0u);
@@ -8705,6 +8710,26 @@ namespace
                 }
                 if (m_dumpBatchesLeft > 0)
                     --m_dumpBatchesLeft;
+                // [gta-recomp][sa] Blank alternate VBlanks showing the exact same buffer and registers are copies.
+                {
+                    const Frame &l = *frames.back();
+                    bool blank = m_haveLastShown && l.displayFromRt == m_lastShownFromRt &&
+                                 l.displayFbp == m_lastShownDisp[0] && l.displayX == m_lastShownDisp[1] &&
+                                 l.displayY == m_lastShownDisp[2] && l.displayW == m_lastShownDisp[3] &&
+                                 l.displayH == m_lastShownDisp[4] &&
+                                 std::memcmp(l.privRegs, m_lastShownRegs, sizeof(m_lastShownRegs)) == 0;
+                    for (const auto &fr : frames)
+                        blank = blank && frameDrewNothing(*fr);
+                    g_lastBatchBlank.store(blank, std::memory_order_relaxed);
+                    m_haveLastShown = true;
+                    m_lastShownFromRt = l.displayFromRt;
+                    m_lastShownDisp[0] = l.displayFbp;
+                    m_lastShownDisp[1] = l.displayX;
+                    m_lastShownDisp[2] = l.displayY;
+                    m_lastShownDisp[3] = l.displayW;
+                    m_lastShownDisp[4] = l.displayH;
+                    std::memcpy(m_lastShownRegs, l.privRegs, sizeof(m_lastShownRegs));
+                }
                 m_rhi->composeDisplay(*frames.back());
                 g_shownInputNs.store(frames.back()->inputNs, std::memory_order_relaxed); // [gta-recomp] gsHwShownInputNs
                 noteDelayStages(frames.back()->inputNs, frames.back()->queuedNs, takenNs);
@@ -10379,6 +10404,18 @@ namespace
         std::atomic<bool> m_shownWide{true}; // [gta-recomp] the displayed picture's shape: the presented one (showing3d)
         bool m_menuShown = false;            // [gta-recomp] 4:3 because of the game's menu (decideShape)
         bool m_everHad3d = false;            // [gta-recomp] gameplay / flyover 3D seen at least once (decideShape)
+        // [gta-recomp][sa] gsHwLastBatchBlank: display state of the last executed batch
+        bool m_haveLastShown = false;
+        bool m_lastShownFromRt = false;
+        uint32_t m_lastShownDisp[5]{};
+        uint64_t m_lastShownRegs[15]{};
+
+        static bool frameDrewNothing(const Frame &fr)
+        {
+            return fr.cmds.empty() && fr.draws.empty() && fr.nativeDraws.empty() && fr.clears.empty() &&
+                   fr.depthFills.empty() && fr.rtUploads.empty() && fr.rtDrops.empty() && fr.textures.empty() &&
+                   fr.cpuDisplay.empty();
+        }
 
         // 3D or not over the last 32 frames (the game draws 3D in every other VBlank at 30 fps): 3D in 4 or more of them
         // shows 3D, none shows 2D, in between keeps the current shape (fades, loading flashes).

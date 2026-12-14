@@ -21,15 +21,20 @@
 #include "render/gs_shaders.h"
 #include "render/world_gpu_types.h"
 #include "rhi/rhi.h"
+#if defined(VCS_HAVE_VULKAN)
+#include "rhi/vulkan/vk_pipeline_cache.h"
+#endif
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_hw.h"
 #include "runtime/ps2_host_std.h"
+#include "runtime/ps2_present.h"
 #include "runtime/ps2_render_worker.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 
@@ -2039,6 +2044,197 @@ namespace vcs
                          postedOrderOk ? 1 : 0);
             return ok ? 0 : 1;
         }
+
+        // Present dedup decision + Vulkan pipeline cache path/header validation (Task 2.4).
+        int checkPresentDedupAndVkCache()
+        {
+            int fails = 0;
+
+            // 1) Pure present dedup logic (works across all present modes including VSync).
+            (void)gsHwLastBatchBlank();
+            auto makeIn = [](uint32_t framesTaken, bool blank, double sincePresent, double sinceNew, bool dedup = true,
+                             bool repeat = true) {
+                PS2PresentDedupInput in{};
+                in.dedupEnabled = dedup;
+                in.repeatEnabled = repeat;
+                in.hwRenderer = true;
+                in.framesTaken = framesTaken;
+                in.lastBatchBlank = blank;
+                in.sinceLastPresentMs = sincePresent;
+                in.sinceLastNewPictureMs = sinceNew;
+                in.dedupMs = 50.0;
+                in.repeatMs = 8.0;
+                return in;
+            };
+
+            const bool cFirstTick = ps2ShouldPresentHostTick(makeIn(0u, false, 1e9, 1e9));
+            const bool cNewPic = ps2ShouldPresentHostTick(makeIn(1u, false, 2.0, 0.0));
+            const bool cBlankSkip = !ps2ShouldPresentHostTick(makeIn(1u, true, 16.7, 16.7));
+            const bool cBlankTimeout = ps2ShouldPresentHostTick(makeIn(1u, true, 50.0, 50.0));
+            const bool cDedupOff = ps2ShouldPresentHostTick(makeIn(1u, true, 16.7, 16.7, false, true));
+            const bool cIdleHold = !ps2ShouldPresentHostTick(makeIn(0u, false, 5.0, 10.0));
+            const bool cIdleRepeatSkip = !ps2ShouldPresentHostTick(makeIn(0u, false, 4.0, 80.0));
+            const bool cIdleRepeatDue = ps2ShouldPresentHostTick(makeIn(0u, false, 9.0, 80.0));
+            auto cResizeIn = makeIn(1u, true, 2.0, 2.0);
+            cResizeIn.winResized = true;
+            const bool cForceResize = ps2ShouldPresentHostTick(cResizeIn);
+            auto cStatsIn = makeIn(1u, true, 2.0, 2.0);
+            cStatsIn.frameStats = true;
+            const bool cForceStats = ps2ShouldPresentHostTick(cStatsIn);
+
+            const bool dedupOk = cFirstTick && cNewPic && cBlankSkip && cBlankTimeout && cDedupOff && cIdleHold &&
+                                 cIdleRepeatSkip && cIdleRepeatDue && cForceResize && cForceStats;
+            if (!dedupOk)
+                ++fails;
+            std::fprintf(stderr,
+                         "[selftest] %s present-dedup (init=%d new=%d skip=%d tmo=%d off=%d hold=%d rSkip=%d rDue=%d rsz=%d st=%d)\n",
+                         dedupOk ? "ok  " : "FAIL", cFirstTick ? 1 : 0, cNewPic ? 1 : 0, cBlankSkip ? 1 : 0,
+                         cBlankTimeout ? 1 : 0, cDedupOff ? 1 : 0, cIdleHold ? 1 : 0, cIdleRepeatSkip ? 1 : 0,
+                         cIdleRepeatDue ? 1 : 0, cForceResize ? 1 : 0, cForceStats ? 1 : 0);
+
+#if defined(VCS_HAVE_VULKAN)
+            namespace fs = std::filesystem;
+            const bool envWordsOff = rhi::vkcache::isEnvDisabled("0") && rhi::vkcache::isEnvDisabled("FALSE") &&
+                                     rhi::vkcache::isEnvDisabled("off") && rhi::vkcache::isEnvDisabled("No") &&
+                                     !rhi::vkcache::isEnvDisabled("D:/custom/vk.bin");
+            const fs::path pOff = rhi::vkcache::resolveCachePath("0", "D:/data", "C:/Local", nullptr, nullptr);
+            const fs::path pCustom = rhi::vkcache::resolveCachePath("D:/custom/vk.bin", "D:/data", nullptr, nullptr, nullptr);
+            const fs::path pDataDir = rhi::vkcache::resolveCachePath(nullptr, "D:/data", "C:/Local", nullptr, nullptr);
+            const fs::path wantDataDir = fs::path("D:/data") / "cache" / "vk_pipelines.bin";
+            const fs::path pXdg = rhi::vkcache::resolveCachePath(nullptr, nullptr, nullptr, "/xdg/data", "/home/u");
+            const fs::path wantXdg = fs::path("/xdg/data") / "VCSRecomp" / "cache" / "vk_pipelines.bin";
+            const fs::path pHome = rhi::vkcache::resolveCachePath(nullptr, nullptr, nullptr, nullptr, "/home/u");
+            const fs::path wantHome = fs::path("/home/u") / ".local" / "share" / "VCSRecomp" / "cache" / "vk_pipelines.bin";
+#if defined(_WIN32)
+            const fs::path pLocal = rhi::vkcache::resolveCachePath(nullptr, nullptr, "C:/Local", "/xdg/data", "/home/u");
+            const bool platformPathOk = (pLocal == (fs::path("C:/Local") / "VCSRecomp" / "cache" / "vk_pipelines.bin"));
+#else
+            const bool platformPathOk = true;
+#endif
+            const bool pathOk = envWordsOff && pOff.empty() && (pCustom == fs::path("D:/custom/vk.bin")) &&
+                                (pDataDir == wantDataDir) && (pXdg == wantXdg) && (pHome == wantHome) && platformPathOk;
+
+            std::vector<uint8_t> hdr(64u, 0xAAu);
+            const uint32_t kVendor = 0x1002u, kDevice = 0x747Eu;
+            const uint8_t kUuid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            const uint32_t fields[4] = {32u, 1u /* VK_PIPELINE_CACHE_HEADER_VERSION_ONE */, kVendor, kDevice};
+            std::memcpy(hdr.data(), fields, sizeof(fields));
+            std::memcpy(hdr.data() + 16, kUuid, 16);
+            const bool hdrValid = rhi::vkcache::isValidHeader(hdr.data(), hdr.size(), kVendor, kDevice, kUuid);
+            std::vector<uint8_t> badVendor = hdr;
+            const uint32_t wrongVendor = 0x10DEu;
+            std::memcpy(badVendor.data() + 8, &wrongVendor, 4);
+            const bool hdrRejectVendor = !rhi::vkcache::isValidHeader(badVendor.data(), badVendor.size(), kVendor, kDevice, kUuid);
+            std::vector<uint8_t> badUuid = hdr;
+            badUuid[16] ^= 0xFFu;
+            const bool hdrRejectUuid = !rhi::vkcache::isValidHeader(badUuid.data(), badUuid.size(), kVendor, kDevice, kUuid);
+            const bool hdrRejectSmall = !rhi::vkcache::isValidHeader(hdr.data(), 32u, kVendor, kDevice, kUuid);
+            std::vector<uint8_t> badSize = hdr;
+            const uint32_t oversizedHdr = 128u;
+            std::memcpy(badSize.data(), &oversizedHdr, 4);
+            const bool hdrRejectOversize = !rhi::vkcache::isValidHeader(badSize.data(), badSize.size(), kVendor, kDevice, kUuid);
+
+            bool roundTripOk = true;
+            if (rhi::backendBuilt(rhi::Backend::Vulkan))
+            {
+                const fs::path tmpDir = fs::temp_directory_path() / "vcs_selftest_vkcache";
+                const fs::path tmpCache = tmpDir / "sub" / "vk_pipelines.bin";
+                std::error_code ec;
+                fs::remove_all(tmpDir, ec);
+
+                const char *prevEnv = std::getenv("VCS_VK_PIPELINE_CACHE");
+                const bool hadPrevEnv = (prevEnv != nullptr);
+                const std::string savedEnv = prevEnv ? std::string(prevEnv) : std::string();
+                const auto setCacheEnv = [](const char *val) {
+#if defined(_WIN32)
+                    _putenv_s("VCS_VK_PIPELINE_CACHE", val ? val : "");
+#else
+                    if (val && *val)
+                        setenv("VCS_VK_PIPELINE_CACHE", val, 1);
+                    else
+                        unsetenv("VCS_VK_PIPELINE_CACHE");
+#endif
+                };
+
+                const std::string tmpStr = tmpCache.string();
+                setCacheEnv(tmpStr.c_str());
+
+                auto tryMakeVk = [&](std::unique_ptr<rhi::Device> &outDev, std::string &err) {
+                    rhi::DeviceDesc desc{};
+                    desc.backend = rhi::Backend::Vulkan;
+                    desc.width = 64u;
+                    desc.height = 64u;
+                    desc.offscreen = true;
+                    outDev = rhi::createDevice(desc, err);
+                };
+
+                std::string err1;
+                std::unique_ptr<rhi::Device> dev1;
+                tryMakeVk(dev1, err1);
+                if (!dev1)
+                {
+                    std::fprintf(stderr, "[selftest] skip vk-pipeline-cache round-trip (Vulkan): %s\n", err1.c_str());
+                }
+                else
+                {
+                    const auto &sh = render::gsShaders(rhi::Backend::Vulkan);
+                    rhi::ComputePipelineDesc cpd{};
+                    cpd.compute = sh.hizDownsampleCS;
+                    cpd.name = "st vk cache pipe";
+                    const bool firstPipeOk = (dev1->createComputePipeline(cpd) != nullptr);
+                    dev1.reset(); // synchronous savePipelineCache(false) runs in ~VulkanDevice()
+
+                    const bool fileCreated = fs::exists(tmpCache, ec) && fs::file_size(tmpCache, ec) > 32u;
+                    bool blobMatchesDevice = false;
+                    bool blobRejectsMismatch = false;
+                    if (fileCreated)
+                    {
+                        std::vector<char> raw;
+                        std::ifstream in(tmpCache, std::ios::binary | std::ios::ate);
+                        const std::streamoff sz = in.is_open() ? static_cast<std::streamoff>(in.tellg()) : std::streamoff{0};
+                        if (sz > 32)
+                        {
+                            raw.resize(static_cast<size_t>(sz));
+                            in.seekg(0, std::ios::beg);
+                            in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+                        }
+                        if (raw.size() > 32u)
+                        {
+                            uint32_t flds[4]{};
+                            uint8_t fileUuid[16]{};
+                            std::memcpy(flds, raw.data(), sizeof(flds));
+                            std::memcpy(fileUuid, raw.data() + 16, sizeof(fileUuid));
+                            bool mmOk = false, mmBad = false;
+                            const auto good = rhi::vkcache::loadValidatedBlob(tmpCache, flds[2], flds[3], fileUuid, mmOk);
+                            const auto bad = rhi::vkcache::loadValidatedBlob(tmpCache, flds[2] ^ 1u, flds[3], fileUuid, mmBad);
+                            blobMatchesDevice = !good.empty() && !mmOk;
+                            blobRejectsMismatch = bad.empty() && mmBad;
+                        }
+                    }
+
+                    std::unique_ptr<rhi::Device> dev2;
+                    std::string err2;
+                    tryMakeVk(dev2, err2);
+                    const bool secondPipeOk = dev2 && (dev2->createComputePipeline(cpd) != nullptr);
+                    dev2.reset();
+
+                    roundTripOk = firstPipeOk && fileCreated && blobMatchesDevice && blobRejectsMismatch && secondPipeOk;
+                }
+
+                setCacheEnv(hadPrevEnv ? savedEnv.c_str() : nullptr);
+                fs::remove_all(tmpDir, ec);
+            }
+
+            const bool vkOk = pathOk && hdrValid && hdrRejectVendor && hdrRejectUuid && hdrRejectSmall &&
+                              hdrRejectOversize && roundTripOk;
+            if (!vkOk)
+                ++fails;
+            std::fprintf(stderr, "[selftest] %s vk-pipeline-cache (path=%d hdr=%d rej=%d%d%d%d disk=%d)\n",
+                         vkOk ? "ok  " : "FAIL", pathOk ? 1 : 0, hdrValid ? 1 : 0, hdrRejectVendor ? 1 : 0,
+                         hdrRejectUuid ? 1 : 0, hdrRejectSmall ? 1 : 0, hdrRejectOversize ? 1 : 0, roundTripOk ? 1 : 0);
+#endif
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2137,6 +2333,7 @@ namespace vcs
         failures += checkTex1Mips();
         failures += checkGsStageBatchAndHold(runtime);
         failures += checkIoPcRules(runtime);
+        failures += checkPresentDedupAndVkCache();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

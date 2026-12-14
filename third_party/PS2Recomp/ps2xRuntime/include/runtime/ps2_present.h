@@ -30,6 +30,26 @@ void ps2SetFramesQueued(uint32_t queued);
 bool ps2WaitHostTick();
 void ps2SetHostPacedFrames(bool on);
 
+// [gta-recomp][sa] Deduplication parameters for host-loop window presents (VSync/Uncapped/Immediate).
+struct PS2PresentDedupInput
+{
+    bool dedupEnabled = true;
+    bool repeatEnabled = true;
+    bool hwRenderer = true;
+    bool movieActive = false;
+    bool movieUpdated = false;
+    bool winResized = false;
+    bool burstCapture = false;
+    bool frameStats = false;
+    bool lastBatchBlank = false;
+    uint32_t framesTaken = 0u;
+    double sinceLastPresentMs = 0.0;
+    double sinceLastNewPictureMs = 0.0;
+    double dedupMs = 50.0;
+    double repeatMs = 8.0;
+};
+bool ps2ShouldPresentHostTick(const PS2PresentDedupInput &in);
+
 // Movie pictures (a game's movies played natively, e.g. VCS's STINGS / INTRO): shown in the window instead of the game
 // picture, at display aspect `aspect`, until ps2EndMovieFrames. rgba: width x height, rows top-down, R G B A bytes.
 // Any thread (copies the picture).
