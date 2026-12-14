@@ -318,6 +318,9 @@ public:
     // Hardware register interface
     bool writeIORegister(uint32_t address, uint32_t value);
     uint32_t readIORegister(uint32_t address);
+    // [gta-recomp][sa] Post an I/O register store to the render worker without fencing (reserveIORegister pre-creates the slot).
+    void postIORegisterStore(uint32_t address, uint32_t value);
+    void reserveIORegister(uint32_t address) { m_ioRegisters.try_emplace(address, 0u); }
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.

@@ -1455,6 +1455,17 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     }
 }
 
+// [gta-recomp][sa] Store on the render worker in FIFO order behind queued DMA/GS work; slot reserved beforehand.
+void PS2Memory::postIORegisterStore(uint32_t address, uint32_t value)
+{
+    if (!ps2_render_worker::enabled() || ps2_render_worker::onWorker())
+    {
+        writeIORegister(address, value);
+        return;
+    }
+    ps2_render_worker::post([this, address, value] { m_ioRegisters[address] = value; });
+}
+
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
     size_t timerIndex = 0u;

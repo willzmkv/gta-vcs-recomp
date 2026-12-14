@@ -510,6 +510,19 @@ public:
     // yet), which stalls the game thread until the worker is idle. A game layer names the guest loads that only use
     // bits the EE side keeps (FIELD, set at VBlank by the scheduler): those read CSR as it is.
     void addCsrReadWithoutFence(uint32_t guestPc) { m_csrNoFencePcs.push_back(guestPc); }
+    // [gta-recomp][sa] 32-bit GIF / VIF1 polling rules answered without fencing on the render worker.
+    void addIoReadAtPc(uint32_t guestPc, uint32_t address, uint32_t value) { m_ioPcRules.push_back({guestPc, address, value, false}); }
+    void addIoStorePostedAtPc(uint32_t guestPc, uint32_t address)
+    {
+        m_memory.reserveIORegister(address);
+        m_ioPcRules.push_back({guestPc, address, 0u, true});
+    }
+    size_t ioPcRuleCount() const { return m_ioPcRules.size(); }
+    void restoreIoPcRuleCount(size_t count)
+    {
+        if (count < m_ioPcRules.size())
+            m_ioPcRules.resize(count);
+    }
 
     void storeSlow8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value);
     void storeSlow16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value);
@@ -613,6 +626,20 @@ private:
     uint32_t m_guestHeapEnd = 0x00100000u;
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     std::vector<uint32_t> m_csrNoFencePcs; // [gta-recomp] addCsrReadWithoutFence
+    struct IoPcRule                        // [gta-recomp][sa] addIoReadAtPc / addIoStorePostedAtPc
+    {
+        uint32_t pc, address, value;
+        bool store;
+    };
+    std::vector<IoPcRule> m_ioPcRules;
+    const IoPcRule *ioPcRule(uint32_t pc, uint32_t vaddr, bool store) const
+    {
+        const uint32_t address = vaddr & 0x1FFFFFFFu;
+        for (const IoPcRule &r : m_ioPcRules)
+            if (r.pc == pc && r.address == address && r.store == store)
+                return &r;
+        return nullptr;
+    }
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
     static constexpr uint32_t kAsyncCallbackStackFloor = 0x00080000u; // [gta-recomp]

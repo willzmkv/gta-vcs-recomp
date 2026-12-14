@@ -1945,6 +1945,14 @@ namespace
         vcs::rsltrace::install(runtime);
         vcs::rslshadow::install(runtime);
         vcs::rslworld::install(runtime);
+        // sceGsSyncPath (FUN_004475e8, called by FMV/reset helpers 0x3e2ce8 & 0x3e3318): 32-bit polls on VIF1_STAT
+        // (0x10003c00, bits & 0x3) and GIF_STAT (0x10003020, bits & 0xc00) return idle immediately so they do not fence
+        // RenderWorker (VCS_DMA_POLL_FENCE=1 restores fences; sceGsResetPath 0x447548 writes still fence).
+        if (const char *f = std::getenv("VCS_DMA_POLL_FENCE"); !(f && *f && f[0] != '0'))
+        {
+            runtime.addIoReadAtPc(0x00447620u, 0x10003C00u, 0u);
+            runtime.addIoReadAtPc(0x0044764Cu, 0x10003020u, 0u);
+        }
         if (std::getenv("VCS_TEST_SAVE") || std::getenv("VCS_DUMP_RAM"))
         {
             g_origPadRead = runtime.lookupFunction(0x00449488u); // scePadRead: polled every frame

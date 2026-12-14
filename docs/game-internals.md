@@ -760,6 +760,16 @@ at 4:3, where they are the original picture): off, the whole of `FUN_002804c8` i
   fence - waiting for the render worker to finish all queued GS work, for SIGNAL / FINISH - was ~25% of the game
   thread uncapped). FIELD is set at VBlank by the EE scheduler, so that read skips the fence
   (`PS2Runtime::addCsrReadWithoutFence`, src/game/vcs_display.cpp; `VCS_CSR_FENCE=1` = as before).
+- **No per-frame `VIF1_STAT` / `GIF_STAT` RW poll loop (`PS2X_IO_FENCE_LOG=1`, `2026-12-14`)**: unlike SA's
+  `rwDmaQueue`, VCS's `FUN_002723e8` starts channel D1 (`0x10009000`) directly without polling `VIF1_STAT` / `GIF_STAT`
+  per frame (`PS2X_RENDER_THREAD_LOG=1` measured `0` gameplay `gif-reg`/`vif1-reg` fences over `5545` cruise frames in
+  Little Havana). The only `VIF1_STAT`/`GIF_STAT`/`GIF_CTRL` accesses in `SLUS-21590` sit in `sceGsResetPath`
+  (`FUN_00447548`: writes `VIF1_FBRST` `0x10003C10` at `0x00447558`, `VIF1_ERR` `0x10003C20` at `0x00447564`, and
+  `GIF_CTRL` `0x10003000` at `0x004475DC`, called with `ra=0x0040D800` / `0x003705A4`) and `sceGsSyncPath` (`FUN_004475e8`:
+  reads `VIF1_STAT` `0x10003C00` at `0x00447620` & `3` and `GIF_STAT` `0x10003020` at `0x0044764C` & `0xC00`, called from
+  `FUN_003e2ce8` at `0x003E2E78`/`0x003E2F40`/`0x003E2F58` (`ra=0x003E2E80`/`0x003E2F48`/`0x003E2F60`) and `FUN_003e3318`). `src/game/vcs_overrides.cpp` registers
+  `addIoReadAtPc` for `0x00447620` and `0x0044764C` returning `0u` (`VCS_DMA_POLL_FENCE=1` restores original fences;
+  `sceGsResetPath` writes remain synchronous).
 - **Scratchpad**: the per-frame render state lives at `0x70002020+` (e.g. FUN_002b8ed0, the busiest draw function,
   stores ~10 words there per call through `$s0 = 0x70002020`). The recompiler resolves those addresses as constants;
   the runtime's Load / Store for them are inline since 2026-10-25 (they were out-of-line calls taking a mutex).

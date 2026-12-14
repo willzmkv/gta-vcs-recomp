@@ -1922,6 +1922,123 @@ namespace vcs
                          allOk ? "ok  " : "FAIL", publishOk ? 1 : 0, pauseOk ? 1 : 0, restoredOk ? 1 : 0);
             return allOk ? 0 : 1;
         }
+
+        // DMA I/O PC rules (Task 2.3): reads/stores at registered guest PCs must bypass RenderWorker fences
+        // while keeping unregistered PCs fenced and preserving FIFO store visibility via postIORegisterStore.
+        int checkIoPcRules(PS2Runtime &rt)
+        {
+            if (!ps2_render_worker::enabled())
+            {
+                std::fprintf(stderr, "[selftest] ok   io-pc-rules (skipped: worker inactive)\n");
+                return 0;
+            }
+            constexpr uint32_t kTestReadPc = 0xFFFFFFFCu;
+            constexpr uint32_t kTestStorePc = 0xFFFFFFF8u;
+            constexpr uint32_t kUnregisteredPc = 0xFFFFFFF4u;
+            constexpr uint32_t kVif1Stat = 0x10003C00u;
+            constexpr uint32_t kGifMode = 0x10003010u;
+            constexpr uint32_t kReadSentinel = 0xCAFEBABEu;
+
+            const size_t savedRules = rt.ioPcRuleCount();
+            const uint32_t origGifMode = rt.memory().read32(kGifMode);
+            const uint32_t storeSentinel = (origGifMode == 0x5u) ? 0x3u : 0x5u;
+
+            rt.addIoReadAtPc(kTestReadPc, kVif1Stat, kReadSentinel);
+            rt.addIoStorePostedAtPc(kTestStorePc, kGifMode);
+
+            uint8_t *rdram = rt.memory().getRDRAM();
+            R5900Context ctx{};
+            const auto guestRead32 = [](PS2Runtime *runtime, R5900Context *ctx, uint8_t *rdram, uint32_t addr,
+                                        uint32_t guestPc) {
+                ctx->pc = 0u;
+                if (guestPc == kTestReadPc)
+                {
+                    constexpr uint32_t ps2AccessPc = kTestReadPc;
+                    return READ32(addr);
+                }
+                constexpr uint32_t ps2AccessPc = kUnregisteredPc;
+                return READ32(addr);
+            };
+            const auto guestWrite32 = [](PS2Runtime *runtime, R5900Context *ctx, uint8_t *rdram, uint32_t addr,
+                                         uint32_t val, uint32_t guestPc) {
+                ctx->pc = 0u;
+                if (guestPc == kTestStorePc)
+                {
+                    constexpr uint32_t ps2AccessPc = kTestStorePc;
+                    WRITE32(addr, val);
+                    return;
+                }
+                constexpr uint32_t ps2AccessPc = kUnregisteredPc;
+                WRITE32(addr, val);
+            };
+
+            const uint32_t unregVal = guestRead32(&rt, &ctx, rdram, 0xB0000000u | kVif1Stat, kUnregisteredPc);
+            const bool unregOk = (unregVal != kReadSentinel);
+
+            std::atomic<bool> workerRunning{false};
+            std::atomic<bool> workerBlocked{true};
+            std::atomic<bool> timedOut{false};
+            uint32_t valueAtEndOfBlocker = ~origGifMode;
+            std::thread safety([&] {
+                for (int i = 0; i < 150 && workerBlocked.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (workerBlocked.exchange(false, std::memory_order_acq_rel))
+                    timedOut.store(true, std::memory_order_release);
+            });
+            struct JoinGuard
+            {
+                std::atomic<bool> &blocked;
+                std::thread &th;
+                ~JoinGuard()
+                {
+                    blocked.store(false, std::memory_order_release);
+                    if (th.joinable())
+                        th.join();
+                }
+            } safetyGuard{workerBlocked, safety};
+
+            ps2_render_worker::post([&] {
+                workerRunning.store(true, std::memory_order_release);
+                while (workerBlocked.load(std::memory_order_acquire))
+                {
+                    ps2x::cpuRelax();
+                    std::this_thread::yield();
+                }
+                // Blocker runs ahead of the posted store in the worker FIFO, so GIF_MODE must still hold origGifMode
+                // until the worker reaches the posted lambda (avoid calling read32 from caller thread while blocked,
+                // as readIORegister fences non-rule threads).
+                valueAtEndOfBlocker = rt.memory().read32(kGifMode);
+            }, false);
+            while (!workerRunning.load(std::memory_order_acquire) && !timedOut.load(std::memory_order_acquire))
+            {
+                ps2x::cpuRelax();
+                std::this_thread::yield();
+            }
+
+            const uint32_t readVal = guestRead32(&rt, &ctx, rdram, 0xB0000000u | kVif1Stat, kTestReadPc);
+            const bool readNoFence = (readVal == kReadSentinel) && !timedOut.load(std::memory_order_acquire);
+
+            guestWrite32(&rt, &ctx, rdram, 0xB0000000u | kGifMode, storeSentinel, kTestStorePc);
+            const bool storeNoFence = !timedOut.load(std::memory_order_acquire);
+
+            workerBlocked.store(false, std::memory_order_release);
+            safety.join();
+            ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+
+            const uint32_t afterFence = rt.memory().read32(kGifMode);
+            const bool postedOrderOk = (valueAtEndOfBlocker == origGifMode) && (afterFence == storeSentinel);
+
+            // Restore rules before restoring GIF_MODE so the cleanup write goes through synchronously.
+            rt.restoreIoPcRuleCount(savedRules);
+            guestWrite32(&rt, &ctx, rdram, 0xB0000000u | kGifMode, origGifMode, kUnregisteredPc);
+            ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+
+            const bool ok = unregOk && readNoFence && storeNoFence && postedOrderOk;
+            std::fprintf(stderr, "[selftest] %s io-pc-rules (read=%08x unreg=%d noFence=%d storeOk=%d)\n",
+                         ok ? "ok  " : "FAIL", readVal, unregOk ? 1 : 0, (readNoFence && storeNoFence) ? 1 : 0,
+                         postedOrderOk ? 1 : 0);
+            return ok ? 0 : 1;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2019,6 +2136,7 @@ namespace vcs
         failures += checkTexKeying();
         failures += checkTex1Mips();
         failures += checkGsStageBatchAndHold(runtime);
+        failures += checkIoPcRules(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

@@ -2884,8 +2884,35 @@ uint16_t PS2Runtime::loadSlow16(uint8_t *rdram, R5900Context *ctx, uint32_t vadd
     }
 }
 
+namespace
+{
+    // [gta-recomp][sa] Trace guest PCs touching VIF1/GIF/GS MMIO when PS2X_IO_FENCE_LOG=1
+    inline void maybeLogIoFence(const R5900Context *ctx, uint32_t vaddr, uint32_t value, bool write)
+    {
+        static const bool ioFenceLog = [] {
+            const char *e = std::getenv("PS2X_IO_FENCE_LOG");
+            return e && *e && *e != '0';
+        }();
+        if (!ioFenceLog)
+            return;
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (!((phys >= 0x10003000u && phys < 0x10003800u) || (phys >= 0x10003C00u && phys < 0x10004000u) ||
+              (phys >= 0x10005000u && phys < 0x10007000u)))
+            return;
+        static std::atomic<int> count{0};
+        if (count.load(std::memory_order_relaxed) < 200 &&
+            count.fetch_add(1, std::memory_order_relaxed) < 200)
+            std::fprintf(stderr, "[io-fence] %s addr=0x%08x pc=0x%08x ra=0x%08x val=0x%08x\n",
+                         write ? "write" : "read ", phys, ctx->pc, GPR_U32(ctx, 31), value);
+    }
+}
+
 uint32_t PS2Runtime::loadSlow32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (!m_ioPcRules.empty()) // [gta-recomp][sa] addIoReadAtPc
+        if (const IoPcRule *r = ioPcRule(ctx->pc, vaddr, false))
+            return r->value;
+    maybeLogIoFence(ctx, vaddr, 0u, false);
     try
     {
         return m_memory.read32(vaddr);
@@ -2955,6 +2982,13 @@ void PS2Runtime::storeSlow16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, 
 void PS2Runtime::storeSlow32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+    if (!m_ioPcRules.empty()) // [gta-recomp][sa] addIoStorePostedAtPc
+        if (ioPcRule(ctx->pc, vaddr, true))
+        {
+            m_memory.postIORegisterStore(vaddr & 0x1FFFFFFFu, value);
+            return;
+        }
+    maybeLogIoFence(ctx, vaddr, value, true);
     try
     {
         m_memory.write32(vaddr, value);
