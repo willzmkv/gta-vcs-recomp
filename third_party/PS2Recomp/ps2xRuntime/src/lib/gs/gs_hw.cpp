@@ -105,6 +105,7 @@ namespace
 namespace
 {
     thread_local uint32_t t_uploadSourceAddress = 0, t_uploadSourceBytes = 0; // [gta-recomp] gsHwSetUploadSource
+    std::mutex g_rasterTexturesMutex;                                       // [gta-recomp] guards g_rasterTextures across threads
     std::unordered_map<uint32_t, uint64_t> g_rasterTextures;                // [gta-recomp] raster address -> texture key
 }
 
@@ -123,6 +124,7 @@ void gsHwTakeUploadSource(uint32_t &address, uint32_t &bytes)
 
 uint64_t gsHwTextureForRaster(uint32_t address)
 {
+    std::lock_guard<std::mutex> lock(g_rasterTexturesMutex);
     const auto it = g_rasterTextures.find(address);
     return it != g_rasterTextures.end() ? it->second : 0u;
 }
@@ -552,7 +554,7 @@ namespace
                                             // minifying copy into a filtered target (gsHwSetTargetFilter, markFiltered)
         uint8_t filterX4, filterY4;         // [gta-recomp] rtFull 2: one target pixel's footprint in source texels, x4
         uint16_t filterU, filterV;          // [gta-recomp] rtFull 2: the source's extent the copy reads (texels)
-        uint8_t zFar, filterSpare;          // [sa] zFar: every vertex at far plane (no padding: HwState is compared bytewise)
+        uint8_t zFar, filterSpare;          // [gta-recomp][sa] zFar: every vertex at far plane; filterSpare: TEX1 bias + noMips (no padding: HwState is compared bytewise)
         uint16_t tw, th, minu, maxu, minv, maxv;
         uint32_t rtFbp;
         uint16_t rtOx, rtOy;
@@ -1281,6 +1283,7 @@ namespace
         float fogColor[4];
         float filterSize[4]; // [gta-recomp] a filtered read (sampleRtFiltered): footprint xy, source size zw (texels)
         float filterDest[4]; // [gta-recomp] xy: target scale; z: cutoutTwoPass ref; [sa] w: shadowZBias
+        float dstScale[4];   // [gta-recomp][sa] xy: target scale; z: hardware sampler LOD bias (TEX1)
     };
 
     struct QuadConstants // render/shaders/gs_util.hlsl, cbuffer Quad
@@ -1489,6 +1492,21 @@ namespace
             std::fclose(f);
             std::fprintf(stderr, "[gs-hw] dumped %s (%ux%u)\n", path.c_str(), w, h);
         }
+    }
+
+    // [gta-recomp][sa] VCS_TEX1_MIPS=0 ignores TEX1 MXL/MMIN/K LOD selection; `tex1mips [0|1]` switches/queries live.
+    static std::atomic<bool> &tex1MipsFlag()
+    {
+        static std::atomic<bool> flag{[] {
+            const char *e = std::getenv("VCS_TEX1_MIPS");
+            ps2control::addCommand("tex1mips", [](const std::string &args, ps2control::Reply reply) {
+                if (!args.empty())
+                    flag.store(args[0] != '0', std::memory_order_relaxed);
+                reply(flag.load(std::memory_order_relaxed) ? "ok tex1mips on" : "ok tex1mips off");
+            });
+            return !(e && e[0] == '0');
+        }()};
+        return flag;
     }
 
     class RhiExecutor
@@ -3663,7 +3681,8 @@ namespace
 
         uint32_t resolveSamplersAndFillConstants(const HwState &s, rhi::Texture *tex, bool texStochastic, const Scale &rtScale,
                                                  const Scale &targetScale, bool plainTexture, const LayerTarget *target,
-                                                 float targetW, float targetH, DrawConstants &c, rhi::Sampler *&hwSampler)
+                                                 bool nativeDraw /* [gta-recomp][sa] */, float targetW, float targetH,
+                                                 DrawConstants &c, rhi::Sampler *&hwSampler)
         {
             c = {};
             c.targetRtFix[0] = targetW;
@@ -3677,9 +3696,16 @@ namespace
             c.linearIipFgeAte[0] = s.linear;
             const bool replacement = !s.texIsRt && !plainTexture && tex &&
                 (s.texKey & 0xFFFFFFFF00000000ull) == render::TextureReplacements::key(0);
+            // [gta-recomp][sa] VCS_ANISO_3D=0: anisotropic filtering for 2D/HUD too (before). Default: 3D draws only
+            // (native meshes or Z-tested draws), keeping HUD/2D crisp via exact bilinear at level 0.
+            static const bool aniso3dOnly = [] {
+                const char *e = std::getenv("VCS_ANISO_3D");
+                return !(e && e[0] == '0');
+            }();
+            const bool anisoDraw = !aniso3dOnly || nativeDraw || (s.zte && s.ztst >= 2u);
             hwSampler = nullptr;
             uint32_t samplerSlot = 0u;
-            if (m_anisotropy && s.tme && s.linear && !s.texIsRt && !plainTexture && tex && s.wms <= 1u && s.wmt <= 1u &&
+            if (m_anisotropy && anisoDraw && s.tme && s.linear && !s.texIsRt && !plainTexture && tex && s.wms <= 1u && s.wmt <= 1u &&
                 tex->desc().mipLevels != 1u)
             {
                 const uint32_t u = s.wms == 0u ? 1u : 0u;
@@ -3689,6 +3715,9 @@ namespace
                 {
                     c.linearIipFgeAte[0] = 2;
                     samplerSlot = 6u + (u ? 2u : 0u) + (v ? 1u : 0u);
+                    // [gta-recomp][sa] VCS_TEX1_MIPS=0 ignores TEX1 MXL/MMIN/K LOD selection; `tex1mips 0|1` switches live.
+                    if (!replacement && tex1MipsFlag().load(std::memory_order_relaxed))
+                        c.dstScale[2] = gsFilterSpareToBias(s.filterSpare);
                 }
             }
             static const int gather = [] {
@@ -3902,6 +3931,7 @@ namespace
             wc.texScaleFilter[2] = c.filterDest[2];
             wc.texScaleFilter[3] = c.targetRtFix[3];
             std::memcpy(wc.fogColor, c.fogColor, sizeof(wc.fogColor));
+            wc.fogColor[3] = c.dstScale[2]; // [gta-recomp][sa] mipBias packed into unused fogColor.w (keeps 384-byte layout)
         }
 
         void prepareArenaBatch(const Frame &f, size_t startCi)
@@ -3976,7 +4006,7 @@ namespace
                 DrawConstants c{};
                 rhi::Sampler *hwSampler = nullptr;
                 const uint32_t samplerSlot = resolveSamplersAndFillConstants(n.s, texInfo.tex, texInfo.stochastic, Scale{}, Scale{},
-                                                                               false, nullptr, 0.0f, 0.0f, c, hwSampler);
+                                                                               false, nullptr, true, 0.0f, 0.0f, c, hwSampler);
                 GsBlend b{};
                 uint8_t mask = 0u, afail = 0u;
                 bool zwrite = false, ate = false;
@@ -4784,7 +4814,7 @@ namespace
             DrawConstants c{};
             rhi::Sampler *hwSampler = nullptr;
             (void)resolveSamplersAndFillConstants(s, tex, texStochastic, rtScale, targetScale, plainTexture, target,
-                                                  targetW, targetH, c, hwSampler);
+                                                  native != nullptr, targetW, targetH, c, hwSampler);
 
             GsBlend b;
             uint8_t mask = 0u, afail = 0u;
@@ -5559,26 +5589,35 @@ namespace
             : m_scale(o.scale), m_nativeFrame(o.nativeFrame), m_msaa(o.msaa), m_anisotropy(o.anisotropy)
         {
             m_frame = std::make_unique<Frame>();
-            auto &rc = ps2_upload_cache::receiverCache();
-            rc.evictCtx = this;
-            rc.onEvictGif = &HwBackend::onEvictPinnedGifSlot;
-            rc.onEvictNative = &HwBackend::onEvictPinnedNativeSlot;
-            g_activeHwBackend.store(this, std::memory_order_release);
+            HwBackend *expectedNull = nullptr;
+            m_isPrimaryBackend = g_activeHwBackend.compare_exchange_strong(expectedNull, this, std::memory_order_acq_rel);
+            if (m_isPrimaryBackend)
+            {
+                (void)tex1MipsFlag(); // [gta-recomp][sa] register control command before ps2control::start()
+                auto &rc = ps2_upload_cache::receiverCache();
+                rc.evictCtx = this;
+                rc.onEvictGif = &HwBackend::onEvictPinnedGifSlot;
+                rc.onEvictNative = &HwBackend::onEvictPinnedNativeSlot;
+            }
         }
         ~HwBackend() override
         {
-            HwBackend *expected = this;
-            g_activeHwBackend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-            ps2SetFramesQueued(0u);
-            auto &rc = ps2_upload_cache::receiverCache();
-            if (rc.evictCtx == this)
+            if (m_isPrimaryBackend)
             {
-                rc.onEvictGif = nullptr;
-                rc.onEvictNative = nullptr;
-                rc.evictCtx = nullptr;
+                HwBackend *expected = this;
+                g_activeHwBackend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                ps2SetFramesQueued(0u);
+                auto &rc = ps2_upload_cache::receiverCache();
+                if (rc.evictCtx == this)
+                {
+                    rc.onEvictGif = nullptr;
+                    rc.onEvictNative = nullptr;
+                    rc.evictCtx = nullptr;
+                }
             }
             stopTextureMakers();
         } // [gta-recomp]
+        bool m_isPrimaryBackend = false;
 
         // ---- GSRasterBackend (game thread) ----------------------------------------------------------------
         void Initialize(uint8_t *vram, uint32_t vramSize) override
@@ -6013,6 +6052,7 @@ namespace
             s.texKey = kGlyphAtlasKey;
             s.tw = static_cast<uint16_t>(g_glyphAtlas.w);
             s.th = static_cast<uint16_t>(g_glyphAtlas.h);
+            s.filterSpare = 0u; // [gta-recomp][sa] UI glyph atlas stays at mip 0
             s.fst = 0;
             s.tfx = 0; // modulate
             s.tcc = 1;
@@ -6945,7 +6985,14 @@ namespace
             touchTransferDestRange(first, last, overlapsRt);
             if (wholeTransfer)
             {
-                UploadInfo &info = getUploadAt(t.bitbltbuf.dbp);
+                UploadInfo &info = m_uploadAt.get(t.bitbltbuf.dbp);
+                // [gta-recomp][sa] Preserve the last (0,0) whole upload at dbp when a subsequent non-origin upload
+                // overwrites the same base slot (e.g. CLUT/strip at nonzero offset), so textures reading intact (0,0)
+                // pages still resolve by content. VCS_TEXKEY_ORIGIN=0 disables.
+                if ((t.trxpos.dsax | t.trxpos.dsay) != 0u && info.x == 0u && info.y == 0u && info.w != 0u && originUploads())
+                    m_uploadAtOrigin.get(t.bitbltbuf.dbp) = info;
+                else if ((t.trxpos.dsax | t.trxpos.dsay) == 0u)
+                    m_uploadAtOrigin.erase(t.bitbltbuf.dbp);
                 info.hash = dataHash;
                 info.raster = raster;
                 info.dbw = t.bitbltbuf.dbw;
@@ -7798,8 +7845,13 @@ namespace
                          (unsigned long long)m_clutFromUpload, (unsigned long long)m_clutSkipRepeat,
                          (unsigned long long)m_decodeFromUpload, (unsigned long long)m_decodeCrossFormat,
                          (unsigned long long)m_decodeFast, (unsigned long long)m_decodeFromVram);
+            size_t knownRasters = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_rasterTexturesMutex);
+                knownRasters = g_rasterTextures.size();
+            }
             std::fprintf(stderr, "[upload] textures made: %llu named by their raster, %llu not (%zu rasters known)\n",
-                         (unsigned long long)m_texNamed, (unsigned long long)m_texUnnamed, g_rasterTextures.size());
+                         (unsigned long long)m_texNamed, (unsigned long long)m_texUnnamed, knownRasters);
             std::fprintf(stderr, "[upload] texture binds: %llu, %llu as the last one, %llu looked up (%llu found cached)\n",
                          (unsigned long long)m_bindCalls, (unsigned long long)m_bindRepeats, (unsigned long long)m_bindLookups,
                          (unsigned long long)m_bindLookupHits);
@@ -7853,8 +7905,11 @@ namespace
                 it = m_texLru.erase(it);
                 ++dropped;
             }
-            for (auto it = g_rasterTextures.begin(); it != g_rasterTextures.end();)
-                it = render::TextureReplacements::isKey(it->second) ? g_rasterTextures.erase(it) : std::next(it);
+            {
+                std::lock_guard<std::mutex> lock(g_rasterTexturesMutex);
+                for (auto it = g_rasterTextures.begin(); it != g_rasterTextures.end();)
+                    it = render::TextureReplacements::isKey(it->second) ? g_rasterTextures.erase(it) : std::next(it);
+            }
             m_replacementAliases.clear();
             m_replacementSizes.clear();
             m_replacementStochastic.clear();
@@ -8765,6 +8820,7 @@ namespace
                 s.tcc = t.tcc;
                 s.fst = d.prim.fst ? 1u : 0u;
                 s.linear = d.linearFilter ? 1u : 0u;
+                s.filterSpare = gsPackFilterSpare(d.noMips, d.mipK); // [gta-recomp][sa]
                 s.tw = d.textureWidth;
                 s.th = d.textureHeight;
                 const uint64_t cl = c.clamp;
@@ -8842,25 +8898,11 @@ namespace
             uint64_t contentKeyHash = 0ull;
             if (fastUploadOpt() && !(directColor && overlapsRenderTarget(first, last)))
             {
-                if (const UploadInfo *up = findUploadAt(t.tbp0))
+                const ContentUploadMatch match = matchContentUpload(t, d.textureWidth, d.textureHeight, first, last, true);
+                if (match.matched && match.upload)
                 {
-                    const UploadInfo &u = *up;
-                    static const bool bindMemoBits = [] {
-                        const char *e = std::getenv("PS2X_HW_BINDMEMO_BITS");
-                        return !(e && e[0] == '0');
-                    }();
-                    const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
-                    const uint64_t tBits = uint64_t(d.textureWidth) * d.textureHeight * transferBitsPerPixel(t.psm);
-                    const bool formatFits = (u.dpsm == t.psm)
-                                                ? (u.dbw == t.tbw && u.w >= d.textureWidth && u.h >= d.textureHeight)
-                                                : (!bindMemoBits || (tBits != 0u && uBits >= tBits));
-                    if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.pages && formatFits &&
-                        pagesUntouched(first, last, u.writeSeq))
-                    {
-                        contentDeps = true;
-                        contentKeyHash = mix64(mix64(0xC0FFEE77ull, u.hash),
-                                               u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
-                    }
+                    contentDeps = true;
+                    contentKeyHash = contentUploadMix(0x1234567ull, match);
                 }
             }
             uint64_t pagesHash = 0;
@@ -9129,47 +9171,26 @@ namespace
             }
             uint32_t first, last;
             pageRange(t.tbp0, t.tbw, t.psm, 0, 0, d.textureWidth, d.textureHeight, first, last);
-            uint64_t key = 0x1234567ull;
-            key = mix64(key, t.tbp0 | (uint64_t(t.tbw) << 16) | (uint64_t(t.psm) << 24) | (uint64_t(d.textureWidth) << 32) |
-                                 (uint64_t(d.textureHeight) << 48));
-            key = mix64(key, uint64_t(d.texa.ta0) | (uint64_t(d.texa.ta1) << 8) | (uint64_t(d.texa.aem) << 16));
             const bool paletted = t.psm == GS_PSM_T4 || t.psm == GS_PSM_T8 || t.psm == GS_PSM_T8H || t.psm == GS_PSM_T4HL ||
                                   t.psm == GS_PSM_T4HH;
-            if (paletted)
-                key = mix64(key, clutHash);
-            // [gta-recomp] Texture = an intact whole upload (same base/format/width, covers it, pages untouched since):
-            // key it by the upload's content instead of the page generations, so a texture that is streamed into a
-            // shared VRAM area every frame finds its decoded GPU copy again.
-            bool contentKeyed = false;
-            uint32_t raster = 0;
-            if (const UploadInfo *up = findUploadAt(t.tbp0))
-            {
-                const UploadInfo &u = *up;
-                if (u.dpsm == t.psm && u.dbw == t.tbw && u.x == 0u && u.y == 0u && u.w >= d.textureWidth && u.h >= d.textureHeight &&
-                    first >= u.first && last <= u.first + u.pages && pagesUntouched(first, last, u.writeSeq))
-                {
-                    contentKeyed = true;
-                    key = mix64(mix64(key ^ 0xC0FFEEull, u.hash), u.w | (uint64_t(u.h) << 16));
-                    raster = u.raster;
-                }
-                // [gta-recomp] step 3d: named by the raster of the upload at its base when that upload's pages hold the
-                // texture and are untouched since - in any format (VCS sends T4 as CT16 and T8 as CT32; when intact and
-                // non-RT, also content-key cross-format whole uploads so shared-page churn does not recreate GPU textures).
-                else if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.pages &&
-                         pagesUntouched(first, last, u.writeSeq))
-                {
-                    raster = u.raster;
-                    const bool directColor = t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S;
-                    const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
-                    const uint64_t tBits = uint64_t(d.textureWidth) * d.textureHeight * transferBitsPerPixel(t.psm);
-                    if (fastUploadOpt() && !(directColor && overlapsRenderTarget(first, last)) && tBits != 0u && uBits >= tBits)
-                    {
-                        contentKeyed = true;
-                        key = mix64(mix64(key ^ 0xC0FFEEull, u.hash),
-                                    u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
-                    }
-                }
-            }
+            // [gta-recomp][sa] Shared key-base hasher; contentBase omits t.tbp0 when VCS_TEXKEY_ANYADDR!=0 so streamed
+            // textures moving across VRAM slots reuse their decoded GPU copy and replacement aliases.
+            auto hashTexBase = [&](uint64_t seed, uint64_t tbpWord) {
+                uint64_t h = mix64(seed, tbpWord | (uint64_t(t.tbw) << 16) | (uint64_t(t.psm) << 24) |
+                                             (uint64_t(d.textureWidth) << 32) | (uint64_t(d.textureHeight) << 48));
+                h = mix64(h, uint64_t(d.texa.ta0) | (uint64_t(d.texa.ta1) << 8) | (uint64_t(d.texa.aem) << 16));
+                return paletted ? mix64(h, clutHash) : h;
+            };
+            const uint64_t rawKey = hashTexBase(0x1234567ull, t.tbp0);
+            uint64_t key = rawKey;
+            const uint64_t contentBase = texKeyAnyAddress() ? hashTexBase(0x1234567ull ^ 0xADD5ull, 0ull) : rawKey;
+            const bool directColor = t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S;
+            const bool allowCrossFormat = fastUploadOpt() && !(directColor && overlapsRenderTarget(first, last));
+            const ContentUploadMatch match = matchContentUpload(t, d.textureWidth, d.textureHeight, first, last, allowCrossFormat);
+            const bool contentKeyed = match.matched;
+            uint32_t raster = match.raster;
+            if (contentKeyed)
+                key = contentUploadMix(contentBase, match);
             if (!raster && !m_pendingUploads.empty()) // [gta-recomp] step 3d: or the queued upload that wrote all its blocks
             {
                 m_scratchRead.clear();
@@ -9197,14 +9218,21 @@ namespace
                     {
                         cached->second = m_frameIndex;
                         s.texKey = replacementKey;
-                        if (raster) g_rasterTextures[raster] = replacementKey;
+                        if (raster)
+                        {
+                            std::lock_guard<std::mutex> lock(g_rasterTexturesMutex);
+                            g_rasterTextures[raster] = replacementKey;
+                        }
                         return true;
                     }
                     m_replacements->request(repId);
                 }
             }
             if (raster) // [gta-recomp] step 3d: the texture by the raster it came from
+            {
+                std::lock_guard<std::mutex> lock(g_rasterTexturesMutex);
                 g_rasterTextures[raster] = key;
+            }
             ++m_bindLookups;
             auto it = m_texLru.find(key);
             if (it != m_texLru.end())
@@ -9219,7 +9247,7 @@ namespace
                 static int logged = 0;
                 if (stats && !raster && logged++ < 40)
                 {
-                    const UploadInfo *up = findUploadAt(t.tbp0);
+                    const UploadInfo *up = m_uploadAt.find(t.tbp0);
                     std::fprintf(stderr, "[upload] texture without a raster: tbp %u tbw %u psm %u %ux%u, %s\n", t.tbp0, t.tbw, t.psm, d.textureWidth,
                                  d.textureHeight, !contentKeyed ? (!up ? "no whole upload at its base" : "its upload's pages written since or not covering it")
                                                                 : "its upload's source unknown");
@@ -10018,25 +10046,120 @@ namespace
         };
         uint64_t m_texNamed = 0, m_texUnnamed = 0; // [gta-recomp] textures made, by whether their raster is known
         uint64_t m_bindCalls = 0, m_bindRepeats = 0, m_bindLookups = 0, m_bindLookupHits = 0; // [gta-recomp] PS2X_HW_UPSTATS
-        std::vector<UploadInfo> m_uploadAtFlat = std::vector<UploadInfo>(kBlocks);
-        std::unordered_map<uint32_t, UploadInfo> m_uploadAtOverflow;
-        const UploadInfo *findUploadAt(uint32_t bp) const
+        struct UploadAtTable // [gta-recomp][sa] indexed lookup for latest/origin uploads by base pointer
         {
-            if (bp < kBlocks)
-                return m_uploadAtFlat[bp].valid ? &m_uploadAtFlat[bp] : nullptr;
-            auto it = m_uploadAtOverflow.find(bp);
-            return it != m_uploadAtOverflow.end() ? &it->second : nullptr;
-        }
-        UploadInfo &getUploadAt(uint32_t bp)
-        {
-            if (bp < kBlocks)
+            std::vector<UploadInfo> flat = std::vector<UploadInfo>(kBlocks);
+            std::unordered_map<uint32_t, UploadInfo> overflow;
+
+            const UploadInfo *find(uint32_t bp) const
             {
-                m_uploadAtFlat[bp].valid = true;
-                return m_uploadAtFlat[bp];
+                if (bp < kBlocks)
+                    return flat[bp].valid ? &flat[bp] : nullptr;
+                auto it = overflow.find(bp);
+                return (it != overflow.end() && it->second.valid) ? &it->second : nullptr;
             }
-            UploadInfo &u = m_uploadAtOverflow[bp];
-            u.valid = true;
-            return u;
+            UploadInfo &get(uint32_t bp)
+            {
+                if (bp < kBlocks)
+                {
+                    flat[bp].valid = true;
+                    return flat[bp];
+                }
+                UploadInfo &u = overflow[bp];
+                u.valid = true;
+                return u;
+            }
+            void erase(uint32_t bp)
+            {
+                if (bp < kBlocks)
+                    flat[bp].valid = false;
+                else
+                    overflow.erase(bp);
+            }
+        };
+        UploadAtTable m_uploadAt;
+        UploadAtTable m_uploadAtOrigin; // [gta-recomp][sa] (0,0) upload displaced by a non-origin transfer at the same dbp
+
+        static bool texKeyAnyAddress() // [gta-recomp][sa] VCS_TEXKEY_ANYADDR=0 restores tbp0 in content keys
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("VCS_TEXKEY_ANYADDR");
+                return !(e && e[0] == '0');
+            }();
+            return on;
+        }
+        static bool originUploads() // [gta-recomp][sa] VCS_TEXKEY_ORIGIN=0 disables origin preservation
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("VCS_TEXKEY_ORIGIN");
+                return !(e && e[0] == '0');
+            }();
+            return on;
+        }
+
+        struct ContentUploadMatch
+        {
+            bool exact = false;
+            bool matched = false;
+            uint32_t raster = 0;
+            const UploadInfo *upload = nullptr;
+        };
+
+        ContentUploadMatch matchUploadCandidate(const UploadInfo *up, const GSTex0Reg &t, uint16_t texW, uint16_t texH,
+                                                uint32_t first, uint32_t last, bool allowCrossFormat) const
+        {
+            ContentUploadMatch out{};
+            if (!up)
+                return out;
+            const UploadInfo &u = *up;
+            if (u.x != 0u || u.y != 0u || first < u.first || last > u.first + u.pages || !pagesUntouched(first, last, u.writeSeq))
+                return out;
+            out.raster = u.raster;
+            if (u.dpsm == t.psm && u.dbw == t.tbw && u.w >= texW && u.h >= texH)
+            {
+                out.exact = true;
+                out.matched = true;
+                out.upload = up;
+                return out;
+            }
+            if (!allowCrossFormat)
+                return out;
+            static const bool bindMemoBits = [] {
+                const char *e = std::getenv("PS2X_HW_BINDMEMO_BITS");
+                return !(e && e[0] == '0');
+            }();
+            const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
+            const uint64_t tBits = uint64_t(texW) * texH * transferBitsPerPixel(t.psm);
+            if (!bindMemoBits || (tBits != 0u && uBits >= tBits))
+            {
+                out.exact = false;
+                out.matched = true;
+                out.upload = up;
+            }
+            return out;
+        }
+
+        ContentUploadMatch matchContentUpload(const GSTex0Reg &t, uint16_t texW, uint16_t texH, // [gta-recomp][sa]
+                                                uint32_t first, uint32_t last, bool allowCrossFormat) const
+        {
+            ContentUploadMatch m = matchUploadCandidate(m_uploadAt.find(t.tbp0), t, texW, texH, first, last, allowCrossFormat);
+            if (m.matched || !originUploads())
+                return m;
+            ContentUploadMatch orig = matchUploadCandidate(m_uploadAtOrigin.find(t.tbp0), t, texW, texH, first, last, allowCrossFormat);
+            if (orig.raster && !m.raster)
+                m.raster = orig.raster;
+            if (orig.matched)
+                return orig;
+            return m;
+        }
+
+        static uint64_t contentUploadMix(uint64_t base, const ContentUploadMatch &m)
+        {
+            const UploadInfo &u = *m.upload;
+            if (m.exact)
+                return mix64(mix64(base ^ 0xC0FFEEull, u.hash), u.w | (uint64_t(u.h) << 16));
+            return mix64(mix64(base ^ 0xC0FFEE77ull, u.hash),
+                         u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
         }
         uint64_t m_skippedUploads = 0;
         std::unordered_map<uint64_t, uint64_t> m_texLru;  // key -> last frame used

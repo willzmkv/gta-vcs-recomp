@@ -2416,6 +2416,8 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
     batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+    batch.state.noMips = gsTex1NoMips(tex1); // [gta-recomp][sa] TEX1 max-mip / MXL/MMIN state for native LOD control
+    batch.state.mipK = gsTex1MipK(tex1);     // [gta-recomp][sa] TEX1 signed fixed-point K bias (/16 texels)
     return batch;
 }
 

@@ -43,7 +43,8 @@ cbuffer Draw : register(b0)
     float4 fogColor;       // rgb 0..255
     float4 filterSize;     // a filtered read (atstArefAfailRt.w == 3, sampleRtFiltered): xy the footprint of one target
                            // PS2 pixel in source texels (the tent's half-width), zw the source's size in texels (clamp)
-    float4 filterDest;     // a filtered read: xy the target's own scale (target pixels per PS2 pixel)
+    float4 filterDest;     // a filtered read: xy the target's own scale (target pixels per PS2 pixel); z cutout minA; w shadow z-bias
+    float4 dstScale;       // [gta-recomp][sa] xy: target pixels per PS2 pixel; z: hardware sampler LOD bias (TEX1)
 };
 
 struct VSIn
@@ -285,6 +286,7 @@ struct PsDrawParams
     float2 rtOriginXY;
     float rtFix;
     float filterDestZ;
+    float mipBias;
     float3 fogColorRgb;
 #if BINDLESS_WORLD
     uint texSlot;
@@ -304,9 +306,9 @@ float4 gsTexLoad(PsDrawParams p, int3 coord)
 float4 gsTexSample(PsDrawParams p, float2 uvNorm)
 {
 #if BINDLESS_WORLD
-    return gBindlessTextures[NURI(p.texSlot)].Sample(gBindlessSamplers[NURI(p.samplerSlot)], uvNorm);
+    return gBindlessTextures[NURI(p.texSlot)].SampleBias(gBindlessSamplers[NURI(p.samplerSlot)], uvNorm, p.mipBias);
 #else
-    return tex.Sample(hwSampler, uvNorm);
+    return tex.SampleBias(hwSampler, uvNorm, p.mipBias);
 #endif
 }
 
@@ -661,6 +663,7 @@ PSOut ps_main(VSOut i)
     p.rtOriginXY = rtOrigin.xy;
     p.rtFix = targetRtFix.w;
     p.filterDestZ = filterDest.z;
+    p.mipBias = dstScale.z;
     p.fogColorRgb = fogColor.rgb;
 #if BINDLESS_WORLD
     p.texSlot = 0u;
@@ -684,6 +687,7 @@ PSOut ps_world_arena(VSOut i)
     p.rtOriginXY = float2(0.0, 0.0);
     p.rtFix = wc.texScaleFilter.w;
     p.filterDestZ = wc.texScaleFilter.z;
+    p.mipBias = wc.fogColor.w;
     p.fogColorRgb = wc.fogColor.rgb;
 #if SAMPLE_MODE == 1
     p.texSlot = 0u;

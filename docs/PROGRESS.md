@@ -1560,6 +1560,8 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `PS2X_HW_EARLY_PNG=0`, `PS2X_HW_EARLY_STOCHASTIC=0` | `gs_hw.cpp`: force pack PNG decoding/mips or `isStochasticSurface()` back onto the GS thread instead of helpers |
 | `PS2X_HW_EXEC_CACHE=0`, `PS2X_HW_MERGE_PRUNE=0` | `gs_hw.cpp`: disable `RhiExecutor` 2-way mesh/texture/pipe/target/constant caches or merged `MeshCreate` pruning |
 | `PS2X_HW_MAX_TEXTURES=<n>`, `PS2X_HW_MAX_MESHES=<n>`, `PS2X_HW_UPLOAD_LOG=1` | `gs_hw.cpp`: override decoded texture/mesh LRU limits (defaults `6000` / `32768`) or log 5 s upload rates |
+| `VCS_TEXKEY_ANYADDR=0`, `VCS_TEXKEY_ORIGIN=0` | `gs_hw.cpp`: keep `tbp0` in content-addressed texture keys (`ANYADDR=0`) or stop preserving displaced `(0,0)` uploads in `m_uploadAtOrigin` across nonzero-offset transfers (`ORIGIN=0`) |
+| `VCS_ANISO_3D=0`, `VCS_TEX1_MIPS=0`, `tex1mips [0\|1]` | `gs_hw.cpp` / `gs_draw.hlsl`: allow hardware AF on 2D/HUD draws (`ANISO_3D=0`) or ignore PS2 `TEX1` `MXL`/`MMIN`/`K` mip bias on 3D textures (`TEX1_MIPS=0`, runtime toggle `tex1mips`) |
 | `PS2X_FAST_RAM_32MB=1`, `PS2X_PRE_PRESENT_TICK=0` | `ps2_runtime.cpp`: restore 32 MB fast RDRAM bounds (disabling 128 MB fast path) or disable overlapped pre-present input/tick |
 
 ## 2026-11-24 - Unlimited ammo (#155)
@@ -1733,3 +1735,9 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
   - `VCS_SELFTEST=1` (`vulkan` & `d3d12` com `PS2X_RHI_DEBUG=1`): `[selftest] 0 failure(s)`, `0` erros de validação D3D12.
   - `scenes.py compare` vs `build/scenes/reference`: `8/8 ok` (`loading 0.07`, `pause_map 0.14`, `flyover worker_ms 3.8->3.0`, `gameplay worker_ms 2.0->1.9`).
   - `hdworld_missions.py`: `6/6 PASS` (`k01_warehouse` `42/36`, `k03_haiti` `45/39`, `k09_mainla` `42/41`, `k11_havana` `42/37`, `k12_beach` `41/38`, `k32_downtown` `68/64`; `failures=0`, `bad_log=0`, `passed=True`).
+
+## 2026-12-13 - Frente 2 Task 2.1: textura por conteúdo (`anyaddr`), proteção `(0,0)` (`origin`), AF 3D e mip bias `TEX1`
+
+- **Chaves de textura & origem (`gs_hw.cpp`, `PS2RECOMP_PATCHES.md`):** `contentBase` omite `t.tbp0` (`VCS_TEXKEY_ANYADDR=0` restaura) para texturas transmitidas em slots móveis da VRAM reutilizarem cópia GPU e aliases HD; `m_uploadAtOrigin` preserva uploads inteiros em `(0,0)` quando transferências com offset diferente de zero compartilham o mesmo `dbp` (`VCS_TEXKEY_ORIGIN=0` desativa).
+- **AF 3D & `TEX1` (`gs_types.h`, `gs_frontend.cpp`, `gs_hw.cpp`, `gs_draw.hlsl`):** `VCS_ANISO_3D` (padrão `1`, `0` restaura) limita AF a geometria 3D (`nativeDraw || (zte && ztst >= 2)`) e `VCS_TEX1_MIPS` (padrão `1`, comando `tex1mips [0|1]`) propaga `MXL`/`MMIN`/`K` de `GS_REG_TEX1` via `filterSpare` -> `SampleBias` em `gs_draw.hlsl`.
+- **Verificação:** `--opt lto` (`VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` D3D12+Vulkan `0 failure(s)`, `cruise.py` `p99.9 28.1 -> 22.8 ms`, `3 -> 2` hitches, window2 lookup hit `36.1% -> 62.8%`, `bench_avenue.py` A/B ok) e `--quick` pós-cleanup (`scenes.py compare` `8/8 ok`, `VCS_SELFTEST=1`).

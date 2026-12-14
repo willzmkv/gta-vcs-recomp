@@ -22,6 +22,7 @@
 #include "render/world_gpu_types.h"
 #include "rhi/rhi.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_hw.h"
 
 namespace vcs
 {
@@ -958,8 +959,9 @@ namespace vcs
                 float fogColor[4];
                 float filterSize[4];
                 float filterDest[4];
+                float dstScale[4];
             };
-            static_assert(sizeof(DrawCb) == 176u);
+            static_assert(sizeof(DrawCb) == 192u);
             DrawCb dc{};
             dc.targetRtFix[0] = 640.0f;
             dc.targetRtFix[1] = 448.0f;
@@ -1693,6 +1695,148 @@ namespace vcs
             failures += runCase(0x0036A7F0u, 0x01000000u, 0x8000u, 0x01008000u, 0x01000000u, "explicit stack");
             return failures;
         }
+
+        // Texture cache keying seam (Task 2.1): verifies content-keying across VRAM addresses (ANYADDR)
+        // and origin-upload retention when secondary non-origin uploads share the same dbp (ORIGIN).
+        int checkTexKeying()
+        {
+            std::vector<uint8_t> vram(4u << 20u);
+            auto hw = makeHwRasterBackend({});
+            if (!hw)
+                return 1;
+            hw->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            auto uploadBlock = [&](uint32_t dbp, uint8_t dbw, uint16_t dsax, uint16_t dsay,
+                                   uint16_t w, uint16_t h, const std::vector<uint8_t> &px, uint32_t raster) {
+                GSTransferCommand tr{};
+                tr.bitbltbuf.dbp = dbp;
+                tr.bitbltbuf.dbw = dbw;
+                tr.bitbltbuf.dpsm = GS_PSM_CT32;
+                tr.trxpos.dsax = dsax;
+                tr.trxpos.dsay = dsay;
+                tr.trxreg.rrw = w;
+                tr.trxreg.rrh = h;
+                tr.direction = 0;
+                hw->BeginTransfer(tr);
+                gsHwSetUploadSource(raster, static_cast<uint32_t>(px.size()));
+                hw->UploadImage(px.data(), static_cast<uint32_t>(px.size()));
+            };
+
+            auto drawTex = [&](uint32_t tbp0, uint8_t tbw, uint8_t twLog2, uint8_t thLog2, uint16_t w, uint16_t h) {
+                GSPrimitiveBatch batch{};
+                batch.state.context.frame = {0u, 1u, GS_PSM_CT32, 0u};
+                batch.state.context.scissor = {0u, 15u, 0u, 15u};
+                batch.state.context.test = 0x50000ull; // zte=1, ztst=ALWAYS (2)
+                batch.state.context.tex0.tbp0 = tbp0;
+                batch.state.context.tex0.tbw = tbw;
+                batch.state.context.tex0.psm = GS_PSM_CT32;
+                batch.state.context.tex0.tw = twLog2;
+                batch.state.context.tex0.th = thLog2;
+                batch.state.context.tex0.tcc = 1;
+                batch.state.context.tex1 = (1ull << 5) | (3ull << 2);
+                batch.state.textureWidth = w;
+                batch.state.textureHeight = h;
+                batch.state.linearFilter = true;
+                batch.state.prim.type = GS_PRIM_SPRITE;
+                batch.state.prim.tme = true;
+                batch.state.prim.fst = true;
+                batch.vertexCount = 2;
+                batch.vertices[0].x = 0.0f;
+                batch.vertices[0].y = 0.0f;
+                batch.vertices[0].z = 1.0;
+                batch.vertices[0].r = batch.vertices[0].g = batch.vertices[0].b = batch.vertices[0].a = 128u;
+                batch.vertices[1].x = 16.0f;
+                batch.vertices[1].y = 16.0f;
+                batch.vertices[1].z = 1.0;
+                batch.vertices[1].r = batch.vertices[1].g = batch.vertices[1].b = batch.vertices[1].a = 128u;
+                batch.vertices[1].u = static_cast<uint16_t>(w << 4u);
+                batch.vertices[1].v = static_cast<uint16_t>(h << 4u);
+                hw->Submit(batch);
+            };
+
+            std::vector<uint8_t> imgA(16u * 16u * 4u, 0x2Au);
+            std::vector<uint8_t> imgB(16u * 16u * 4u, 0x7Fu);
+            const uint32_t rA = 0x70010001u, rB = 0x70010002u, rC = 0x70010003u;
+            uploadBlock(1024u, 1u, 0u, 0u, 16u, 16u, imgA, rA);
+            drawTex(1024u, 1u, 4u, 4u, 16u, 16u);
+            const uint64_t kA = gsHwTextureForRaster(rA);
+
+            uploadBlock(2048u, 1u, 0u, 0u, 16u, 16u, imgA, rB);
+            drawTex(2048u, 1u, 4u, 4u, 16u, 16u);
+            const uint64_t kB = gsHwTextureForRaster(rB);
+
+            uploadBlock(2048u, 1u, 0u, 0u, 16u, 16u, imgB, rC);
+            drawTex(2048u, 1u, 4u, 4u, 16u, 16u);
+            const uint64_t kC = gsHwTextureForRaster(rC);
+
+            // Origin preservation: 128x128 upload at (0,0) followed by 128x64 secondary upload at (0,64)
+            std::vector<uint8_t> imgBig(128u * 128u * 4u, 0x55u);
+            std::vector<uint8_t> imgHalf(128u * 64u * 4u, 0x99u);
+            std::vector<uint8_t> imgBig2(128u * 128u * 4u, 0x55u);
+            const uint32_t rOrig1 = 0x70010004u, rOrig2 = 0x70010005u, rSec1 = 0x70010006u, rSec2 = 0x70010007u;
+            uploadBlock(3072u, 2u, 0u, 0u, 128u, 128u, imgBig, rOrig1);
+            uploadBlock(3072u, 2u, 0u, 64u, 128u, 64u, imgHalf, rSec1);
+            drawTex(3072u, 2u, 7u, 6u, 128u, 64u);
+            const uint64_t kOrig1 = gsHwTextureForRaster(rOrig1);
+
+            uploadBlock(4096u, 2u, 0u, 0u, 128u, 128u, imgBig2, rOrig2);
+            uploadBlock(4096u, 2u, 0u, 64u, 128u, 64u, imgHalf, rSec2);
+            drawTex(4096u, 2u, 7u, 6u, 128u, 64u);
+            const uint64_t kOrig2 = gsHwTextureForRaster(rOrig2);
+
+            const bool anyAddrOk = (kA != 0u) && (kB != 0u) && (kC != 0u) && (kA == kB) && (kA != kC);
+            const bool originOk = (kOrig1 != 0u) && (kOrig2 != 0u) && (kOrig1 == kOrig2) && (kOrig1 != kA);
+            std::fprintf(stderr,
+                         "[selftest] %s tex-anyaddr (kA=%llx kB=%llx kC=%llx)\n",
+                         anyAddrOk ? "ok  " : "FAIL", (unsigned long long)kA,
+                         (unsigned long long)kB, (unsigned long long)kC);
+            std::fprintf(stderr,
+                         "[selftest] %s tex-origin  (kOrig1=%llx kOrig2=%llx)\n",
+                         originOk ? "ok  " : "FAIL", (unsigned long long)kOrig1,
+                         (unsigned long long)kOrig2);
+            return (anyAddrOk ? 0 : 1) + (originOk ? 0 : 1);
+        }
+
+        // GS TEX1 mipmap & LOD bias helpers (Task 2.1): MXL=0 / MMIN<2 -> -63.5 bias; K=s.4 signed bias -> float LOD.
+        int checkTex1Mips()
+        {
+            struct Case
+            {
+                uint64_t tex1;
+                bool wantNoMips;
+                int16_t wantK;
+                float wantBias;
+                const char *label;
+            };
+            const auto mkTex1 = [](uint32_t mxl, uint32_t mmin, int32_t kSigned) -> uint64_t {
+                return (uint64_t(mxl & 7u) << 2u) | (1ull << 5u) | (uint64_t(mmin & 7u) << 6u) |
+                       (uint64_t(static_cast<uint32_t>(kSigned) & 0xFFFu) << 32u);
+            };
+            const Case cases[] = {
+                {mkTex1(0u, 5u, 0), true, 0, -63.5f, "MXL=0"},
+                {mkTex1(4u, 0u, 16), true, 16, -63.5f, "MMIN=NEAREST"},
+                {mkTex1(4u, 1u, -32), true, -32, -63.5f, "MMIN=LINEAR"},
+                {mkTex1(3u, 5u, 0), false, 0, 0.0f, "MXL=3 K=0"},
+                {mkTex1(3u, 5u, -64), false, -64, -4.0f, "K=-4.0"},
+                {mkTex1(3u, 5u, 32), false, 32, 2.0f, "K=+2.0"},
+                {mkTex1(3u, 5u, 2047), false, 2047, 60.0f, "K=+max clamp"},
+                {mkTex1(3u, 5u, -2048), false, -2048, -60.0f, "K=-min clamp"},
+            };
+            int fails = 0;
+            for (const Case &c : cases)
+            {
+                const bool noMips = gsTex1NoMips(c.tex1);
+                const int16_t k = gsTex1MipK(c.tex1);
+                const float bias = gsFilterSpareToBias(gsPackFilterSpare(noMips, k));
+                const bool ok = (noMips == c.wantNoMips) && (k == c.wantK) && (bias == c.wantBias);
+                if (!ok)
+                    ++fails;
+                std::fprintf(stderr, "[selftest] %s tex1 (%s): noMips=%d k=%d bias=%.1f (want %d %d %.1f)\n",
+                             ok ? "ok  " : "FAIL", c.label, noMips ? 1 : 0, k, bias, c.wantNoMips ? 1 : 0, c.wantK,
+                             c.wantBias);
+            }
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -1787,6 +1931,8 @@ namespace vcs
         failures += checkSetupThread(runtime);
         failures += checkFpu(runtime);
         failures += checkGpuComputeIndirect();
+        failures += checkTexKeying();
+        failures += checkTex1Mips();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

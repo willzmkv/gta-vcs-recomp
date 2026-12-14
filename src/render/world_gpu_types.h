@@ -36,7 +36,7 @@ namespace render
         int32_t region[4];
         int32_t blendCPremul[4];
         float texScaleFilter[4]; // xy: replacement tex scale (tw->actual), z: filterDest.z, w: s.fix scalar
-        float fogColor[4];       // rgb 0..255, a: 0
+        float fogColor[4];       // rgb 0..255, a: mipBias (hardware sampler LOD bias, SampleBias)
     };
     static_assert(sizeof(GpuWorldConstants) == 384u && (sizeof(GpuWorldConstants) % 16u) == 0u);
     static_assert(alignof(GpuWorldConstants) == 16u);

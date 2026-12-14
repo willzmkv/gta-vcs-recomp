@@ -247,7 +247,36 @@ struct GSDrawState
     uint16_t textureWidth = 1;
     uint16_t textureHeight = 1;
     bool linearFilter = false;
+    bool noMips = false; // [gta-recomp][sa] TEX1 asks for no mipmapping (MXL == 0 or MMIN < 2)
+    int16_t mipK = 0;    // [gta-recomp][sa] TEX1 K (LOD bias, signed 12-bit, 1/16 LOD steps)
 };
+
+// [gta-recomp][sa] Pure GS TEX1 mip selection helpers (shared by frontend, backend, and selftest).
+inline bool gsTex1NoMips(uint64_t tex1) noexcept
+{
+    const uint32_t mxl = static_cast<uint32_t>((tex1 >> 2u) & 7u);
+    const uint32_t mmin = static_cast<uint32_t>((tex1 >> 6u) & 7u);
+    return mxl == 0u || mmin < 2u;
+}
+
+inline int16_t gsTex1MipK(uint64_t tex1) noexcept
+{
+    return static_cast<int16_t>(static_cast<int32_t>(((tex1 >> 32u) & 0xFFFu) ^ 0x800u) - 0x800);
+}
+
+inline uint8_t gsPackFilterSpare(bool noMips, int16_t mipK) noexcept
+{
+    if (noMips)
+        return static_cast<uint8_t>(static_cast<int8_t>(-127));
+    const int k = static_cast<int>(mipK) / 8;
+    const int clamped = k < -120 ? -120 : (k > 120 ? 120 : k);
+    return static_cast<uint8_t>(static_cast<int8_t>(clamped));
+}
+
+inline float gsFilterSpareToBias(uint8_t filterSpare) noexcept
+{
+    return static_cast<float>(static_cast<int8_t>(filterSpare)) * 0.5f;
+}
 
 struct GSPrimitiveBatch
 {
