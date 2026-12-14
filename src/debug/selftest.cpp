@@ -22,7 +22,16 @@
 #include "render/world_gpu_types.h"
 #include "rhi/rhi.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_hw.h"
+#include "runtime/ps2_host_std.h"
+#include "runtime/ps2_render_worker.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace vcs
 {
@@ -1837,6 +1846,82 @@ namespace vcs
             }
             return fails;
         }
+
+        // RenderWorker & GS Stage batching + stage state-lock hold/pause handshake (Task 2.2).
+        int checkGsStageBatchAndHold(PS2Runtime &runtime)
+        {
+            GS &gs = runtime.gs();
+            gs.lockStateForStage();
+            gs.unlockStateForStage();
+            if (!ps2_render_worker::enabled() || !ps2_render_worker::gsStageActive())
+            {
+                std::fprintf(stderr, "[selftest] ok   gs-stage batch/hold (skipped: worker/stage inactive)\n");
+                return 0;
+            }
+            const uint64_t origDimx = gs.getDebugSnapshot().dimx;
+            constexpr uint64_t kSentinel = 0x1122334455667788ull;
+
+            // 1) Partial trailing batch (< PS2X_GS_BATCH) must still be published before item work ends.
+            ps2_render_worker::post([&gs] {
+                for (int i = 0; i < 46; ++i)
+                    gs.writeRegister(0x7Fu, 0u); // NOP
+                gs.writeRegister(0x44u /* GS_REG_DIMX */, kSentinel);
+            }, false);
+            ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+            const uint64_t gotDimx = gs.getDebugSnapshot().dimx;
+            const bool publishOk = gotDimx == kSentinel;
+
+            // 2) Stage holds m_stateMutex across batched records (> PS2X_GS_HOLD), and drops it via
+            //    setGsPauseHandler before running a runOnGsStage callback or going idle.
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool inCallback = false;
+            bool lockAcquiredInsideWork = false;
+            bool acquiredInTime = false;
+            std::thread probe([&] {
+                std::unique_lock<std::mutex> lock(mtx);
+                if (!ps2x::waitFor(cv, lock, std::chrono::milliseconds(1000), [&] { return inCallback; }))
+                    return;
+                lock.unlock();
+                (void)gs.getDebugSnapshot(); // acquires m_stateMutex; blocks if GsStage held it across kGsRun
+                lock.lock();
+                lockAcquiredInsideWork = true;
+                cv.notify_all();
+            });
+
+            ps2_render_worker::post([&] {
+                for (int i = 0; i < 40; ++i)
+                    gs.writeRegister(0x7Fu, 0u);
+                ps2_render_worker::runOnGsStage([&] {
+                    std::unique_lock<std::mutex> lock(mtx);
+                    inCallback = true;
+                    cv.notify_all();
+                    acquiredInTime = ps2x::waitFor(cv, lock, std::chrono::milliseconds(500),
+                                                   [&] { return lockAcquiredInsideWork; });
+                }, false);
+            }, false);
+            ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+            probe.join();
+            const bool pauseOk = acquiredInTime;
+
+            // 3) Multiple frameEnd barriers across worker -> GS stage complete cleanly without missed wakeups.
+            for (int f = 0; f < 6; ++f)
+            {
+                ps2_render_worker::post([&gs, f] {
+                    for (int i = 0; i < 45; ++i)
+                        gs.writeRegister(0x7Fu, static_cast<uint64_t>(f));
+                    ps2_render_worker::runOnGsStage([] {}, true);
+                }, true);
+            }
+            ps2_render_worker::post([&gs, origDimx] { gs.writeRegister(0x44u /* GS_REG_DIMX */, origDimx); }, false);
+            ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+            const bool restoredOk = gs.getDebugSnapshot().dimx == origDimx;
+
+            const bool allOk = publishOk && pauseOk && restoredOk;
+            std::fprintf(stderr, "[selftest] %s gs-stage batch/hold (publish=%d pause=%d restore=%d)\n",
+                         allOk ? "ok  " : "FAIL", publishOk ? 1 : 0, pauseOk ? 1 : 0, restoredOk ? 1 : 0);
+            return allOk ? 0 : 1;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -1933,6 +2018,7 @@ namespace vcs
         failures += checkGpuComputeIndirect();
         failures += checkTexKeying();
         failures += checkTex1Mips();
+        failures += checkGsStageBatchAndHold(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

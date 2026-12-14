@@ -68,6 +68,10 @@ namespace ps2_render_worker
 
     void configureGsStage(bool defaultOn); // at start, after configure(); off when the worker is
     void setGsHandler(GsHandler handler);  // the GS front end, once
+    // [gta-recomp][sa] called on the GS stage before it waits for more records and before it runs a runOnGsStage work item
+    // (the GS front end drops the state lock it holds across a run of records there)
+    using GsPauseHandler = void (*)();
+    void setGsPauseHandler(GsPauseHandler handler);
     // GS calls made on this thread go to the GS stage (the worker, with the stage on)
     bool gsStage();
     bool gsStageActive();

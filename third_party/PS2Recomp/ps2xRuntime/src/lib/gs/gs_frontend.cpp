@@ -189,6 +189,31 @@ namespace
         return ps2_upload_cache::mix64(d.meshKey, uint64_t(d.kind) ^ (uint64_t(d.vertexStride) << 8));
     }
 
+    // [gta-recomp][sa] Hold GS::m_stateMutex across up to gsHoldRecords() consecutive GS-stage records instead of
+    // acquiring/releasing per kick; released when idle, on yield every N records, and before runOnGsStage callbacks.
+    // PS2X_GS_HOLD=<n> (default 32); 0 or 1 = lock/unlock per record as before.
+    uint32_t gsHoldRecords()
+    {
+        static const uint32_t n = [] {
+            const char *e = std::getenv("PS2X_GS_HOLD");
+            const long v = e && *e ? std::strtol(e, nullptr, 10) : 32;
+            return static_cast<uint32_t>(v < 0 ? 0 : v > 4096 ? 4096 : v);
+        }();
+        return n;
+    }
+    bool g_stageHeld = false;
+    uint32_t g_stageHeldRun = 0;
+
+    void gsStagePause()
+    {
+        if (g_stageHeld)
+        {
+            g_stageHeld = false;
+            if (g_stageGs)
+                g_stageGs->unlockStateForStage();
+        }
+    }
+
     void gsStageHandler(const ps2_render_worker::GsCommand &c, const uint8_t *payload)
     {
         g_currentGifPath = static_cast<uint8_t>(c.gifPath);
@@ -196,6 +221,21 @@ namespace
         if (c.uploadBytes)
             gsHwSetUploadSource(c.uploadAddress, c.uploadBytes);
         GS &gs = *g_stageGs;
+        if (gsHoldRecords() > 1u)
+        {
+            if (!g_stageHeld)
+            {
+                gs.lockStateForStage();
+                g_stageHeld = true;
+                g_stageHeldRun = 0;
+            }
+            else if (++g_stageHeldRun >= gsHoldRecords())
+            {
+                gs.unlockStateForStage(); // allow waiters a turn every N records
+                gs.lockStateForStage();
+                g_stageHeldRun = 0;
+            }
+        }
         switch (c.type)
         {
         case kGsGif:
@@ -337,6 +377,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
     g_stageGs = this; // [gta-recomp] the GS stage runs its commands on this GS
     ps2_render_worker::setGsHandler(&gsStageHandler);
+    ps2_render_worker::setGsPauseHandler(&gsStagePause); // [gta-recomp][sa] (gsHoldRecords)
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;

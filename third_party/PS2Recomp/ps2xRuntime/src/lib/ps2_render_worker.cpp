@@ -94,10 +94,15 @@ namespace ps2_render_worker
         {
             uint8_t *ring = nullptr;
             alignas(64) std::atomic<uint64_t> head{0}; // the consumer's position: everything before it has run
-            alignas(64) std::atomic<uint64_t> tail{0}; // the producer's committed end
-            uint64_t reserved = 0;                     // the producer's reserved record end (gsSend commits it)
-            std::atomic<uint32_t> framesPending{0};    // frame ends sent, not run yet
+            alignas(64) std::atomic<uint64_t> tail{0}; // the producer's published end
+            // [gta-recomp][sa] producer-only cursors on their own cache line so gsReserve/gsSend never bounce tail's line
+            alignas(64) uint64_t reserved = 0;         // the producer's reserved record end (gsSend commits it)
+            uint64_t committed = 0;                    // producer's committed end, published to `tail` in batches
+            uint64_t cachedHead = 0;                   // `head` when last read: room known without reading it
+            uint32_t unpublished = 0;                  // records committed since the last publish
+            alignas(64) std::atomic<uint32_t> framesPending{0}; // frame ends sent, not run yet
             std::atomic<bool> consumerWaiting{false}, producerWaiting{false};
+            std::atomic<bool> producerWaitingFrame{false}; // [gta-recomp][sa] producer waits on framesPending (not space)
             std::atomic<uint32_t> drainWaiters{0};
             std::atomic<uint64_t> drains{0}, drainWaits{0}, drainWaitNs{0}; // [gta-recomp] PS2X_RENDER_THREAD_LOG
             std::mutex mutex;
@@ -105,6 +110,7 @@ namespace ps2_render_worker
             bool started = false, stopping = false;
             std::thread thread;
             GsHandler handler = nullptr;
+            GsPauseHandler pause = nullptr; // [gta-recomp][sa] setGsPauseHandler
         };
 
         GsStage &gsState()
@@ -121,6 +127,29 @@ namespace ps2_render_worker
             cv.notify_all();
         }
 
+        // [gta-recomp][sa] Publish GS stage records in batches of PS2X_GS_BATCH (default 32; 1 = per record as before)
+        // to eliminate seq_cst tail stores and false sharing per GIF/draw record, flushing at frame ends, drains, wait,
+        // and worker item completion.
+        uint32_t gsBatchRecords()
+        {
+            static const uint32_t n = [] {
+                const char *e = std::getenv("PS2X_GS_BATCH");
+                const long v = e && *e ? std::strtol(e, nullptr, 10) : 32;
+                return static_cast<uint32_t>(v < 1 ? 1 : v > 4096 ? 4096 : v);
+            }();
+            return n;
+        }
+
+        void gsPublish(GsStage &g)
+        {
+            g.unpublished = 0;
+            if (g.tail.load(std::memory_order_relaxed) == g.committed)
+                return;
+            g.tail.store(g.committed, std::memory_order_seq_cst);
+            if (g.consumerWaiting.load(std::memory_order_seq_cst))
+                gsNotify(g, g.workCv);
+        }
+
         void gsRun()
         {
             ThreadNaming::SetCurrentThreadName("GsStage");
@@ -128,22 +157,30 @@ namespace ps2_render_worker
             t_onGsStage = true;
             GsStage &g = gsState();
             uint64_t busySince = 0;
+            uint64_t knownTail = 0; // [gta-recomp][sa] `tail` when last read: records up to it run without re-reading
             for (;;)
             {
                 const uint64_t head = g.head.load(std::memory_order_relaxed);
-                if (g.tail.load(std::memory_order_acquire) == head)
+                if (knownTail == head)
+                    knownTail = g.tail.load(std::memory_order_acquire);
+                if (knownTail == head)
                 {
+                    if (g.pause) // [gta-recomp][sa] drop stage state lock before going idle / notifying drainers
+                        g.pause();
                     if (busySince)
                     {
                         ps2perf::addGsStageTime(nowNs() - busySince);
                         busySince = 0;
                     }
+                    std::atomic_thread_fence(std::memory_order_seq_cst); // [gta-recomp][sa] orders release head store vs drainWaiters & producerWaiting
                     if (g.drainWaiters.load(std::memory_order_seq_cst))
                         gsNotify(g, g.doneCv);
+                    if (g.producerWaiting.load(std::memory_order_seq_cst))
+                        gsNotify(g, g.spaceCv);
                     bool more = false;
                     for (int i = 0; i < 4000 && !more; ++i) // the next command is usually microseconds away
                     {
-                        _mm_pause();
+                        ps2x::cpuRelax();
                         more = g.tail.load(std::memory_order_acquire) != head;
                     }
                     if (!more)
@@ -171,6 +208,8 @@ namespace ps2_render_worker
                     {
                         if (c.type == kGsRun)
                         {
+                            if (g.pause) // [gta-recomp][sa] work items run without the held GS stage state lock
+                                g.pause();
                             auto *work = reinterpret_cast<std::function<void()> *>(static_cast<uintptr_t>(c.a));
                             (*work)();
                             delete work;
@@ -193,26 +232,29 @@ namespace ps2_render_worker
                     if (c.type == kGsRun && c.b)
                         g.framesPending.fetch_sub(1u, std::memory_order_seq_cst);
                 }
-                g.head.store(head + size, std::memory_order_seq_cst);
-                if (g.producerWaiting.load(std::memory_order_seq_cst))
+                g.head.store(head + size, gsBatchRecords() > 1u ? std::memory_order_release : std::memory_order_seq_cst);
+                if (g.producerWaiting.load(std::memory_order_seq_cst) &&
+                    (!g.producerWaitingFrame.load(std::memory_order_relaxed) || (c.type == kGsRun && c.b)))
                     gsNotify(g, g.spaceCv);
             }
         }
 
         // the producer waits until `ready()` (space in the ring, the frame bound)
         template <typename Ready>
-        void gsWaitProducer(GsStage &g, Ready ready)
+        void gsWaitProducer(GsStage &g, Ready ready, bool frameBound = false)
         {
             for (int i = 0; i < 2000; ++i)
             {
                 if (ready())
                     return;
-                _mm_pause();
+                ps2x::cpuRelax();
             }
             std::unique_lock<std::mutex> lock(g.mutex);
+            g.producerWaitingFrame.store(frameBound, std::memory_order_relaxed); // [gta-recomp][sa] before seq_cst store
             g.producerWaiting.store(true, std::memory_order_seq_cst);
             g.spaceCv.wait(lock, ready);
             g.producerWaiting.store(false, std::memory_order_relaxed);
+            g.producerWaitingFrame.store(false, std::memory_order_relaxed);
         }
 
         void gsStart(GsStage &g)
@@ -258,6 +300,8 @@ namespace ps2_render_worker
                     if (reported++ < 20)
                         std::fprintf(stderr, "[render-worker] work failed (unknown exception)\n");
                 }
+                if (g_gsStageOn.load(std::memory_order_relaxed) == 1 && gsState().started)
+                    gsPublish(gsState()); // [gta-recomp][sa] publish trailing batched GS records before freeing/resting
                 item.work = nullptr; // its captures (chain buffers) go outside the lock
                 ps2perf::addWorkerTime(nowNs() - start);
                 lock.lock();
@@ -395,6 +439,11 @@ namespace ps2_render_worker
         gsState().handler = handler;
     }
 
+    void setGsPauseHandler(GsPauseHandler handler) // [gta-recomp][sa]
+    {
+        gsState().pause = handler;
+    }
+
     bool gsStage()
     {
         return t_onWorker && !t_onGsStage && g_gsStageOn.load(std::memory_order_relaxed) == 1;
@@ -420,11 +469,21 @@ namespace ps2_render_worker
             gsDrain();
             return nullptr;
         }
-        uint64_t at = g.tail.load(std::memory_order_relaxed); // the producer's own
+        uint64_t at = g.committed; // the producer's own ([gta-recomp][sa] committed, maybe not published yet)
         const uint64_t offset = at & (kGsRingBytes - 1u);
         const uint64_t toEnd = kGsRingBytes - offset;
         const uint64_t total = need > toEnd ? toEnd + need : need;
-        gsWaitProducer(g, [&] { return at + total - g.head.load(std::memory_order_seq_cst) <= kGsRingBytes; });
+        auto space = [&] {
+            if (at + total - g.cachedHead <= kGsRingBytes)
+                return true;
+            g.cachedHead = g.head.load(std::memory_order_seq_cst);
+            return at + total - g.cachedHead <= kGsRingBytes;
+        };
+        if (!space())
+        {
+            gsPublish(g); // [gta-recomp][sa] consumer must see records in ring to advance head and free space
+            gsWaitProducer(g, space);
+        }
         if (need > toEnd) // a skip to the ring's end (records are multiples of 64 bytes, so toEnd holds a header)
         {
             GsCommand skip;
@@ -444,9 +503,9 @@ namespace ps2_render_worker
     void gsSend()
     {
         GsStage &g = gsState();
-        g.tail.store(g.reserved, std::memory_order_seq_cst);
-        if (g.consumerWaiting.load(std::memory_order_seq_cst))
-            gsNotify(g, g.workCv);
+        g.committed = g.reserved;
+        if (++g.unpublished >= gsBatchRecords()) // [gta-recomp][sa] publish in batches
+            gsPublish(g);
     }
 
     void runOnGsStage(std::function<void()> work, bool frameEnd)
@@ -460,7 +519,8 @@ namespace ps2_render_worker
         if (frameEnd) // at most one frame end waiting on the GS stage
         {
             gsStart(g);
-            gsWaitProducer(g, [&] { return g.framesPending.load(std::memory_order_seq_cst) < 1u; });
+            gsPublish(g); // [gta-recomp][sa] publish batched records before frame bound
+            gsWaitProducer(g, [&] { return g.framesPending.load(std::memory_order_seq_cst) < 1u; }, true);
             g.framesPending.fetch_add(1u, std::memory_order_seq_cst);
         }
         GsCommand c;
@@ -469,6 +529,7 @@ namespace ps2_render_worker
         c.b = frameEnd ? 1u : 0u;
         gsReserve(c); // (no payload: never too large)
         gsSend();
+        gsPublish(g); // [gta-recomp][sa] run work item immediately
     }
 
     void gsDrain()
@@ -476,6 +537,8 @@ namespace ps2_render_worker
         if (t_onGsStage)
             return;
         GsStage &g = gsState();
+        if (t_onWorker && g.started) // [gta-recomp][sa] producer publishes trailing batch before reading tail
+            gsPublish(g);
         g.drains.fetch_add(1u, std::memory_order_relaxed);
         const uint64_t target = g.tail.load(std::memory_order_seq_cst);
         auto done = [&] { return g.head.load(std::memory_order_seq_cst) >= target; };
@@ -493,7 +556,7 @@ namespace ps2_render_worker
         {
             if (done())
                 return;
-            _mm_pause();
+            ps2x::cpuRelax();
         }
         std::unique_lock<std::mutex> lock(g.mutex);
         g.drainWaiters.fetch_add(1u, std::memory_order_seq_cst);
