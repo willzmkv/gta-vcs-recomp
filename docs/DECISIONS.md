@@ -1847,3 +1847,15 @@ weeks of work on its own; the rest of 1.0.0 is days. The player's decision: the 
 condition that F2 becomes as tidy and good-looking as the launcher for 1.0.0 (#80) - the launcher's palette and type,
 pages in a side list, sections as cards, the launcher's controls - while staying ImGui over the same settings registry
 (presentation only, so its checks and the gamepad navigation keep working).
+
+## 2026-12-14 - Shared `vcs_hook.h` helpers and Rule 2 post-call exceptions (Frente 3 Task 3.1)
+
+- Hooks installed via `vcs_hook::tryReplace` / `vcs_hook::replace` (`src/game/vcs_hook.h`) remain **before-only** or
+  full-replacement by default, preserving the 2026-10-22 rule above because resumed functions re-enter directly at the
+  resume slot rather than the wrapper entry.
+- Post-call inspection or state restoration using `vcs_hook::callGuest` / `finishGuestCall` is allowed **only** when all
+  four conditions hold and are documented here per exception site:
+  (a) the target guest callee is proven a bounded leaf without blocking syscalls or `DelayThread`;
+  (b) `vcs_hook::CheckpointDefer` wraps the guest call;
+  (c) post-call code explicitly checks `!g_checkpointUnwind && ctx->pc == ra`;
+  (d) the specific hook exception is approved and recorded in this file.

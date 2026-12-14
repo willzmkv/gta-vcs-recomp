@@ -22,6 +22,7 @@
 // VCS_WIDESCREEN=1 forces the PS2's mode on (comparisons), VCS_WIDESCREEN=game leaves it to the game (before).
 #include "game/vcs_display.h"
 
+#include "game/vcs_hook.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_hw.h"
@@ -35,21 +36,11 @@
 #include <cstdlib>
 #include <cstring>
 
-extern void ps2PushCheckpointDefer() noexcept;
-extern void ps2PopCheckpointDefer() noexcept;
-
 namespace vcs
 {
     namespace
     {
-        class CheckpointDeferGuard
-        {
-        public:
-            CheckpointDeferGuard() noexcept { ps2PushCheckpointDefer(); }
-            ~CheckpointDeferGuard() noexcept { ps2PopCheckpointDefer(); }
-            CheckpointDeferGuard(const CheckpointDeferGuard &) = delete;
-            CheckpointDeferGuard &operator=(const CheckpointDeferGuard &) = delete;
-        };
+        using CheckpointDeferGuard = vcs_hook::CheckpointDefer;
 
         constexpr uint32_t kPrefsPointer = 0x0048F3D0u; // -> the game's preferences / menu object
         constexpr uint32_t kWidescreenField = 0x30u;    // int: 1 = the game's (Vert-) widescreen; FUN_002af658 reads it

@@ -145,6 +145,8 @@ namespace vcs::memory
     }
 
     uint32_t extendedUsedEnd();
+    // Base RDRAM host pointer (PS2_RAM_SIZE bytes), published with release semantics on memory::install().
+    uint8_t *guestRam() noexcept;
     // The Streaming memory setting in MB (0: the PS2's heap, inside the main heap). Above 0 the main heap keeps the PS2's
     // 5.4 MB, which the larger pools use (game/vcs_distance.cpp).
     int streamingMegabytes();

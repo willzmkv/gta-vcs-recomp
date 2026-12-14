@@ -1,5 +1,6 @@
 #include "game/vcs_renderer_native.h"
 #include "game/vcs_display.h"
+#include "game/vcs_hook.h"
 #include "game/vcs_memory.h"
 
 #include "ps2_runtime.h"
@@ -18,9 +19,6 @@
 #include <cstring>
 #include <mutex>
 #include <vector>
-
-extern void ps2PushCheckpointDefer() noexcept;
-extern void ps2PopCheckpointDefer() noexcept;
 
 namespace vcs::renderer
 {
@@ -192,25 +190,7 @@ namespace
         }
     };
 
-    class CheckpointDeferGuard
-    {
-    public:
-        CheckpointDeferGuard() noexcept : m_active(true) { ps2PushCheckpointDefer(); }
-        ~CheckpointDeferGuard() noexcept { popNow(); }
-        void popNow() noexcept
-        {
-            if (m_active)
-            {
-                m_active = false;
-                ps2PopCheckpointDefer();
-            }
-        }
-        CheckpointDeferGuard(const CheckpointDeferGuard &) = delete;
-        CheckpointDeferGuard &operator=(const CheckpointDeferGuard &) = delete;
-
-    private:
-        bool m_active;
-    };
+    using CheckpointDeferGuard = vcs_hook::CheckpointDefer;
 
     inline bool callWrapped(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,
                             PS2Runtime::RecompiledFunction fn, uint32_t targetPc, uint32_t retAddr,

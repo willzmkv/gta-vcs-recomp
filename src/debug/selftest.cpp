@@ -3,7 +3,10 @@
 // code every other function depends on.
 #include "selftest.h"
 
+#include "game/vcs_guest.h"
 #include "game/vcs_hle_untimed.h"
+#include "game/vcs_hook.h"
+#include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_syscalls.h"
@@ -23,6 +26,7 @@
 #include "render/presenter.h"
 #include "render/upscaler.h"
 #include "render/world_gpu_types.h"
+#include "util/env.h"
 #include "rhi/rhi.h"
 #if defined(VCS_HAVE_VULKAN)
 #include "rhi/vulkan/vk_pipeline_cache.h"
@@ -44,6 +48,8 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+
+extern bool ps2CheckpointDeferConsume() noexcept;
 
 namespace vcs
 {
@@ -2627,6 +2633,272 @@ namespace vcs
             std::fprintf(stderr, "[selftest] %s fsr1-pct=%d\n", pctOk ? "ok  " : "FAIL", int(pctOk));
             return fails;
         }
+
+        int checkEnvHelpers()
+        {
+            struct EnvGuard
+            {
+                const char *names[3] = {"VCS_SELFTEST_ENV_A", "VCS_SELFTEST_ENV_B", "VCS_SELFTEST_ENV_C"};
+                static void setVar(const char *k, const char *v)
+                {
+#ifdef _WIN32
+                    ::_putenv_s(k, v ? v : "");
+#else
+                    if (v)
+                        ::setenv(k, v, 1);
+                    else
+                        ::unsetenv(k);
+#endif
+                }
+                ~EnvGuard()
+                {
+                    for (const char *n : names)
+                        setVar(n, nullptr);
+                }
+            } guard;
+
+            constexpr const char *kA = "VCS_SELFTEST_ENV_A";
+            constexpr const char *kB = "VCS_SELFTEST_ENV_B";
+            constexpr const char *kC = "VCS_SELFTEST_ENV_C";
+
+            EnvGuard::setVar(kA, nullptr);
+            EnvGuard::setVar(kB, nullptr);
+            EnvGuard::setVar(kC, nullptr);
+
+            int fails = 0;
+            // Unset defaults & nullptr safety
+            bool ok = !vcs_env::isSet(kA) && !vcs_env::isNonEmpty(kA) && vcs_env::rawValue(nullptr) == nullptr &&
+                      vcs_env::strOr(kA, "fallback") == "fallback" && vcs_env::defaultOn(kA) && !vcs_env::off(kA) &&
+                      !vcs_env::nonZero(kA) && !vcs_env::is1(kA) && !vcs_env::opt(kA).has_value() &&
+                      !vcs_env::optExact(kA).has_value() && !vcs_env::optSet(kA).has_value() &&
+                      vcs_env::intOr(kA, 42) == 42 && vcs_env::intClamped(kA, 999, 0, 100) == 999 &&
+                      std::abs(vcs_env::doubleOr(kA, 1.5) - 1.5) < 1e-9;
+
+            // "0" vs "00" vs "1" vs "2" vs "yes"
+            EnvGuard::setVar(kA, "0");
+            ok = ok && vcs_env::isSet(kA) && !vcs_env::defaultOn(kA) && vcs_env::off(kA) && !vcs_env::nonZero(kA) &&
+                 !vcs_env::is1(kA) && vcs_env::opt(kA) == false && vcs_env::optExact(kA) == false;
+
+            EnvGuard::setVar(kA, "00");
+            ok = ok && !vcs_env::defaultOn(kA) && vcs_env::off(kA) && !vcs_env::nonZero(kA) &&
+                 vcs_env::flagExact(kA, false) && vcs_env::optExact(kA) == true && vcs_env::optBool(kA) == false;
+
+            EnvGuard::setVar(kA, "false");
+            ok = ok && !vcs_env::defaultOn(kA) && vcs_env::off(kA) && !vcs_env::nonZero(kA) &&
+                 vcs_env::optBool(kA) == false && vcs_env::optExact(kA) == false;
+
+            EnvGuard::setVar(kA, "OFF");
+            ok = ok && !vcs_env::defaultOn(kA) && vcs_env::flag(kA, true) == false;
+
+            EnvGuard::setVar(kA, "2");
+            ok = ok && vcs_env::defaultOn(kA) && vcs_env::nonZero(kA) && !vcs_env::is1(kA) && vcs_env::firstIs(kA, '2') &&
+                 vcs_env::intClamped(kA, 0, 10, 50) == 10 && vcs_env::ulongOr(kA, 9) == 2u;
+
+            EnvGuard::setVar(kA, "150");
+            ok = ok && vcs_env::is1(kA) && vcs_env::intOr(kA, 0) == 150 && vcs_env::intClamped(kA, 0, 10, 100) == 100 &&
+                 vcs_env::int64Or(kA, 0) == 150 && vcs_env::optInt(kA) == 150;
+
+            EnvGuard::setVar(kB, "alpha,beta,gamma");
+            EnvGuard::setVar(kC, "3.25");
+            ok = ok && vcs_env::inList(kB, "beta") && !vcs_env::inList(kB, "bet") && !vcs_env::inList(kB, "") &&
+                 vcs_env::equalsAny(kC, {"1", "3.25"}) == true && vcs_env::equalsAny(kC, {"1", "2"}) == false &&
+                 std::abs(vcs_env::optDouble(kC).value_or(0.0) - 3.25) < 1e-9 &&
+                 vcs_env::firstNonEmpty({nullptr, "VCS_SELFTEST_UNSET_ZZ", kB, kC}) == "alpha,beta,gamma";
+
+            // Invalid numeric / overflow / negative unsigned inputs must reject cleanly without UB
+            EnvGuard::setVar(kA, "notanumber");
+            ok = ok && !vcs_env::optInt(kA).has_value() && vcs_env::intOr(kA, 77) == 77 &&
+                 !vcs_env::optDouble(kA).has_value() && std::abs(vcs_env::doubleOr(kA, 2.5) - 2.5) < 1e-9 &&
+                 vcs_env::ulongOr(kA, 99u) == 99u;
+            EnvGuard::setVar(kA, "-5");
+            ok = ok && vcs_env::ulongOr(kA, 55u) == 55u && vcs_env::intOr(kA, 0) == -5;
+            EnvGuard::setVar(kA, "9999999999999999999999999");
+            ok = ok && !vcs_env::optInt(kA).has_value() && !vcs_env::optInt64(kA).has_value() &&
+                 vcs_env::ulongOr(kA, 123u) == 123u;
+
+            if (!ok)
+                ++fails;
+            std::fprintf(stderr, "[selftest] %s env-helpers (ok=%d)\n", ok ? "ok  " : "FAIL", int(ok));
+            return fails;
+        }
+
+        int checkGuestMemoryHelpers(PS2Runtime &runtime)
+        {
+            uint8_t *ram = runtime.memory().getRDRAM();
+            vcs_guest::ExtendedLayout layOff{};
+            layOff.streamingEnd = 0u;
+            layOff.hdWorldMapped = false;
+            layOff.packetHeapMapped = false;
+            layOff.packetBufExpanded = false;
+            layOff.hdCoronasMapped = false;
+            layOff.topReserveBytes = 0u;
+
+            vcs_guest::ExtendedLayout layFull{};
+            layFull.streamingEnd = 0x03E00000u; // 30 MB streaming heap at 0x02000000..0x03E00000
+            layFull.hdWorldMapped = true;
+            layFull.packetHeapMapped = true;
+            layFull.packetBufExpanded = true;
+            layFull.hdCoronasMapped = true;
+            layFull.topReserveBytes = vcs_guest::kNodeOverflowBytes;
+
+            // Base 32 MB RAM & low kernel/wrap checks
+            bool boundsOk = !vcs_guest::inRam(0u, 4u, layOff) &&
+                            !vcs_guest::inRam(0x0000FFFCu, 4u, layOff) &&
+                            vcs_guest::inRam(0x00064040u, 4u, layOff) &&
+                            vcs_guest::inRam(0x01FFFFFCu, 4u, layOff) &&
+                            !vcs_guest::inRam(0x01FFFFFEu, 4u, layOff) &&
+                            !vcs_guest::inRam(0x01FFFFFEu, 4u, layFull) && // never cross 32MB boundary
+                            !vcs_guest::inRam(0x02000000u, 4u, layOff) &&
+                            !vcs_guest::inRam(0x04000000u, 4u, layOff) &&  // disabled when hdWorldMapped=false
+                            !vcs_guest::inSpan(0xFFFFFFFCu, 8u, PS2_RAM_SIZE) &&
+                            !vcs_guest::inSpan(0x01000000u, 0u, PS2_RAM_SIZE);
+
+            // >32 MB mapped regions vs unmapped holes
+            boundsOk = boundsOk &&
+                       vcs_guest::inRam(0x02000000u, 4u, layFull) &&
+                       vcs_guest::inRam(0x03DFFFC0u, 64u, layFull) &&
+                       !vcs_guest::inRam(0x03DFFFE0u, 64u, layFull) && // crosses streamingEnd
+                       !vcs_guest::inRam(0x03E00000u, 4u, layFull) &&  // unmapped hole before 0x04000000
+                       vcs_guest::inRam(0x04000000u, 4u, layFull) &&   // kHdWorldBase
+                       !vcs_guest::inRam(0x06FFFFFEu, 4u, layFull) &&  // never cross into kPacketHeapBase
+                       vcs_guest::inRam(0x07000000u, 4u, layFull) &&   // kPacketHeapBase
+                       vcs_guest::inRam(0x07800000u, 4u, layFull) &&   // kPacketBufferBase
+                       vcs_guest::inRam(0x07C00000u, 4u, layFull) &&   // kHdCoronasBase
+                       !vcs_guest::inRam(0x07C40000u, 4u, layFull) &&  // unmapped gap before 0x07E00000
+                       vcs_guest::inRam(0x07E00000u, 4u, layFull) &&   // top EntryInfoNode reserve
+                       !vcs_guest::inRam(0x07E29040u, 4u, layFull) &&  // past populated EntryInfoNode reserve
+                       !vcs_guest::inRam(0x07FFFFFCu, 8u, layFull) &&
+                       !vcs_guest::inRam(0x08000000u, 4u, layFull);
+
+            // KSEG / mirror folding accepts base <32MB mirrors and rejects >32MB mirrors, I/O, VU, GS, invalid high bits
+            boundsOk = boundsOk &&
+                       vcs_guest::inRamMasked(0x80123400u, 4u, layFull) &&
+                       vcs_guest::inRamMasked(0xA0123400u, 4u, layFull) &&
+                       vcs_guest::inRamMasked(0x20123400u, 4u, layFull) &&
+                       !vcs_guest::inRamMasked(0x82000000u, 4u, layFull) &&
+                       !vcs_guest::inRamMasked(0x11008000u, 4u, layFull) &&
+                       !vcs_guest::inRamMasked(0x12000000u, 4u, layFull) &&
+                       !vcs_guest::inRamMasked(0x40123400u, 4u, layFull);
+
+            // Safe reads/writes & string reading inside RAM scratch slot (including cross-region boundary stop)
+            constexpr uint32_t kScratch = 0x01F90000u;
+            uint8_t saved[32];
+            std::memcpy(saved, ram + kScratch, sizeof(saved));
+            const bool rwOk = vcs_guest::writeIn<uint32_t>(ram, kScratch, 0x12345678u) &&
+                              vcs_guest::rd32(ram, kScratch) == 0x12345678u &&
+                              vcs_guest::rd32(ram, kScratch + 1u) == 0u && // misaligned rd32 -> 0
+                              vcs_guest::rd32Masked(ram, (0x80000000u | kScratch) + 1u) == 0u && // misaligned masked -> 0
+                              !vcs_guest::writeIn<uint32_t>(ram, kScratch + 2u, 1u) &&
+                              vcs_guest::rd16(ram, kScratch) == 0x5678u &&
+                              vcs_guest::rd8(ram, kScratch + 3u) == 0x12 &&
+                              (vcs_guest::wrf(ram, kScratch + 4u, -3.5f),
+                               std::abs(vcs_guest::rdf(ram, kScratch + 4u) + 3.5f) < 1e-6f) &&
+                              vcs_guest::rd32Masked(ram, 0x80000000u | kScratch) == 0x12345678u;
+
+            std::memcpy(ram + kScratch + 8u, "VCS_TEST", 9);
+            uint8_t savedEdge[8];
+            std::memcpy(savedEdge, ram + 0x01FFFFFCu, 8);
+            std::memcpy(ram + 0x01FFFFFCu, "ABCD\0\0\0\0", 8);
+            const bool strOk = vcs_guest::readCString(ram, 0x80000000u | (kScratch + 8u), 256u, layFull) == "VCS_TEST" &&
+                               vcs_guest::readCString(ram, 0x01FFFFFEu, 256u, layFull) == "CD" && // stops at 0x02000000 boundary!
+                               vcs_guest::readCString(ram, 0x12000000u, 256u, layFull).empty();
+            std::memcpy(ram + 0x01FFFFFCu, savedEdge, 8);
+            std::memcpy(ram + kScratch, saved, sizeof(saved));
+
+            const bool guestRamPtrOk = (vcs::memory::guestRam() == nullptr || vcs::memory::guestRam() == ram);
+            const bool ok = boundsOk && rwOk && strOk && guestRamPtrOk;
+            std::fprintf(stderr, "[selftest] %s guest-helpers (bounds=%d rw=%d str=%d ptr=%d)\n",
+                         ok ? "ok  " : "FAIL", int(boundsOk), int(rwOk), int(strOk), int(guestRamPtrOk));
+            return ok ? 0 : 1;
+        }
+
+        PS2_GUEST_CC void testHookLeaf(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            SET_GPR_U32(ctx, 2, 0xCAFEu);
+            ctx->pc = GPR_U32(ctx, 31);
+        }
+
+        PS2_GUEST_CC void testHookStep(uint8_t *, R5900Context *ctx, PS2Runtime *)
+        {
+            const uint32_t nextPc = GPR_U32(ctx, 4);
+            ctx->pc = nextPc ? nextPc : GPR_U32(ctx, 31);
+        }
+
+        int checkHookHelpers(PS2Runtime &runtime)
+        {
+            uint32_t slotA = 0u, slotB = 0u;
+            for (uint32_t pc = g_ps2RecompiledFunctionTableBase; pc < g_ps2RecompiledFunctionTableEnd; pc += 4u)
+            {
+                if (!runtime.hasFunction(pc))
+                {
+                    if (!slotA)
+                        slotA = pc;
+                    else
+                    {
+                        slotB = pc;
+                        break;
+                    }
+                }
+            }
+            if (!slotA || !slotB)
+            {
+                std::fprintf(stderr, "[selftest] FAIL hook-helpers (no free slots)\n");
+                return 1;
+            }
+
+            PS2Runtime::RecompiledFunction orig = &testHookLeaf;
+            const bool badMiss = !vcs_hook::tryReplace(runtime, 0x00001000u, &testHookLeaf, orig) && orig == nullptr;
+            orig = &testHookLeaf;
+            const bool badRep = !vcs_hook::replace(runtime, 0x00001000u, &testHookLeaf, orig, "selftest") && orig == nullptr;
+
+            runtime.registerFunction(slotA, &testHookLeaf);
+            runtime.registerFunction(slotB, &testHookStep);
+            const bool repOk = vcs_hook::replace(runtime, slotA, &testHookStep, orig, "selftest") &&
+                               orig == &testHookLeaf && runtime.lookupFunction(slotA) == &testHookStep;
+
+            R5900Context ctx{};
+            R5900Context *const ctxPtr = &ctx;
+            uint8_t *ram = runtime.memory().getRDRAM();
+            constexpr uint32_t kRa = 0x00222220u;
+            const bool callOk = vcs_hook::callGuest(&testHookLeaf, slotA, kRa, ram, ctxPtr, &runtime) &&
+                                GPR_U32(ctxPtr, 2) == 0xCAFEu && ctx.pc == kRa;
+
+            // Multi-step continuation via finishGuestCall (slotA transfers mid-chain to slotB -> kRa)
+            SET_GPR_U32(ctxPtr, 4, slotB);
+            SET_GPR_U32(ctxPtr, 31, kRa);
+            ctx.pc = slotA;
+            // First step transfers to slotB; clear $a0 so slotB finishes cleanly to $ra.
+            testHookStep(ram, ctxPtr, &runtime);
+            SET_GPR_U32(ctxPtr, 4, 0u);
+            const bool finOk = vcs_hook::finishGuestCall(kRa, ram, ctxPtr, &runtime) && ctx.pc == kRa;
+
+            bool deferOk = !ps2CheckpointDeferConsume();
+            {
+                vcs_hook::CheckpointDefer defer(true);
+                deferOk = deferOk && ps2CheckpointDeferConsume();
+                defer.popNow();
+                deferOk = deferOk && !ps2CheckpointDeferConsume();
+            }
+            deferOk = deferOk && !ps2CheckpointDeferConsume();
+
+            const bool prevUnwind = g_checkpointUnwind;
+            g_checkpointUnwind = true;
+            const bool unwindOk = !vcs_hook::callGuest(&testHookLeaf, slotA, kRa, ram, ctxPtr, &runtime) &&
+                                  !vcs_hook::callGuest(&testHookLeaf, slotA, kRa, nullptr, ctxPtr, &runtime) &&
+                                  !vcs_hook::callGuest(&testHookLeaf, slotA, 0u, ram, ctxPtr, &runtime) &&
+                                  !vcs_hook::finishGuestCall(kRa, ram, ctxPtr, &runtime) &&
+                                  !vcs_hook::finishGuestCall(0u, ram, ctxPtr, &runtime);
+            g_checkpointUnwind = prevUnwind;
+
+            runtime.registerFunction(slotA, nullptr);
+            runtime.registerFunction(slotB, nullptr);
+
+            const bool ok = badMiss && badRep && repOk && callOk && finOk && deferOk && unwindOk;
+            std::fprintf(stderr, "[selftest] %s hook-helpers (miss=%d rep=%d call=%d fin=%d defer=%d unwind=%d)\n",
+                         ok ? "ok  " : "FAIL", int(badMiss && badRep), int(repOk), int(callOk), int(finOk),
+                         int(deferOk), int(unwindOk));
+            return ok ? 0 : 1;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2729,6 +3001,9 @@ namespace vcs
         failures += checkVu1Untimed(runtime);
         failures += checkFunctionTableSplit(runtime);
         failures += checkFsrUpscaler();
+        failures += checkEnvHelpers();
+        failures += checkGuestMemoryHelpers(runtime);
+        failures += checkHookHelpers(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

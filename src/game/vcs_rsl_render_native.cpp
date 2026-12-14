@@ -2,6 +2,7 @@
 
 #include "game/vcs_rsl_render_native.h"
 #include "game/vcs_collision_native.h"
+#include "game/vcs_hook.h"
 #include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -17,9 +18,6 @@
 #include <immintrin.h>
 #include <mutex>
 #include <vector>
-
-extern void ps2PushCheckpointDefer() noexcept;
-extern void ps2PopCheckpointDefer() noexcept;
 
 namespace
 {
@@ -2758,27 +2756,7 @@ namespace
         }
     };
 
-    struct CheckpointDeferGuard
-    {
-        bool active = false;
-        CheckpointDeferGuard() noexcept
-        {
-            ps2PushCheckpointDefer();
-            active = true;
-        }
-        void popNow() noexcept
-        {
-            if (active)
-            {
-                active = false;
-                ps2PopCheckpointDefer();
-            }
-        }
-        ~CheckpointDeferGuard() noexcept
-        {
-            popNow();
-        }
-    };
+    using CheckpointDeferGuard = vcs_hook::CheckpointDefer;
 
     template <typename Fn>
     inline void runHookWithFallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,

@@ -57,6 +57,7 @@ namespace vcs::memory
         std::atomic<uint64_t> g_capSkips{0};
         std::atomic<int> g_megabytes{30}; // Default to 30 MB streaming heap on PC
         std::atomic<uint32_t> g_end{0};
+        std::atomic<uint8_t *> g_guestRamPub{nullptr};
         uint8_t *g_rdram = nullptr;
 
         uint32_t rd32(const uint8_t *rdram, uint32_t a)
@@ -186,6 +187,8 @@ namespace vcs::memory
 
     uint32_t extendedUsedEnd() { return g_end.load(std::memory_order_relaxed); }
 
+    uint8_t *guestRam() noexcept { return g_guestRamPub.load(std::memory_order_acquire); }
+
     int streamingMegabytes() { return g_megabytes.load(std::memory_order_relaxed); }
 
     void registerSettings()
@@ -210,6 +213,7 @@ namespace vcs::memory
 
     void install(PS2Runtime &runtime)
     {
+        g_guestRamPub.store(runtime.memory().getRDRAM(), std::memory_order_release);
         g_original = runtime.lookupFunction(kBuildStreamingHeap);
         if (!g_original)
         {
