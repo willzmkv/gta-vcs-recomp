@@ -1466,6 +1466,11 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `PS2X_HW_LOG_PIPELINES=1` | each GS draw pipeline as it is made, with the time it took |
 | `VCS_MUSIC_STOP_WAIT=1` | a playing music stream's stop waits for the next refill IRQ, as on the IOP (the level swap stood up to 448 ms for it; game-internals.md 9a) |
 | `PS2X_WAIT_LOG_MAX=<n>` | with `PS2X_WAIT_LOG`: log up to n waits (300) |
+| `PS2X_IDLE_STEP=0` | disable `EeScheduler::idleStep` (returns `false`, falling back to legacy `DelayThread` in `vcs_loading`) |
+| `VCS_LOADSCREEN=0` | disable fast save-load splash skip (restore full 40+70 frame loops in `FUN_003BA478` and default boot charge shift) |
+| `VCS_IDLE=0\|1\|2` | `DelayThread(1000)` poll loops: `0` original kernel alarm, `1` (default) `EeScheduler::idleStep` real-time, `2` deadline-jump |
+| `VCS_LOAD_CHARGE_SHIFT=<n>` | EE guest charge shift during loading phases (default `3`; `-1` unchanged) |
+| `VCS_LOAD_LOG=1` | log loading-phase timing and skipped splash frames (`[load] +... s`) |
 | `PS2X_FRAME_STATS=0` | the brightness probe off even with the control channel (its GPU read-back each host frame hides GPU-side hitches; tools/cruise.py) |
 | `python tools/cruise.py run OUT [ENV=VAL ...]` | the stutter rig: the car along a fixed route at 144 km/h, the per-frame CSV and a hitch report (PERFORMANCE.md 21) |
 | `VCS_PROFILE_CALLERS=name[,name]` | with `VCS_PROFILE`: for samples in host functions whose name contains one of these, the unwound call chain up to the first guest function (`called from <sampled function> < <caller> ...`; an unwind fault ends the chain, not the process) |
@@ -1800,3 +1805,18 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 - **`src/game/vcs_guest.h` (`vcs_guest`) + `vcs::memory::guestRam()` (`vcs_memory.{h,cpp}`):** leitura e escrita segura de RDRAM (`inSpan`, `inRegion`, `regionBounds`, `inRam`, `unmaskRam`, `inRamMasked`, `rd8/16/16s/32/f` + `*Masked`, `wr16/32/f` + `*Masked`, `readIn`, `writeIn`, `readCString`), parametrizadas por `PS2_RAM_MASK` / `PS2_RAM_SIZE` (128 MB) / `PS2_GUEST_RAM_SIZE` (32 MB): ponteiros `<= 32 MB` (e espelhos KSEG `0x20/0x30/0x80/0xA0`) validados em `[0x00010000, 0x02000000)`, e ponteiros `> 32 MB` aceitos somente dentro de uma única região mapeada pelo VCS (`streaming` `[0x02000000, extendedUsedEnd())`, `kHdWorldBase` `0x04000000..0x07000000` se `world_hd::radius() > 0`, `kPacketHeapBase` `0x07000000..0x07800000`, `kPacketBufferBase` `0x07800000..0x07C00000`, `hdCoronas` `0x07C00000..0x07C40000` se ativo, reserva `EntryInfoNode` `0x07E00000..0x07E29040`), bloqueando desalinhamentos, buracos não-mapeados, I/O/GS/VU e strings que cruzem fronteira de região; ponteiro `guestRam()` publicado via release/acquire em `vcs::memory`.
 - **`src/game/vcs_hook.h` (`vcs_hook`):** `tryReplace`, `replace`, `callGuest`, `finishGuestCall` (com validação de ponteiros/stop/`ra`/unwind) e guarda RAII `CheckpointDefer` (`popNow()`), documentando os 4 pré-requisitos da Regra 2 (`docs/DECISIONS.md`); consolidou os 3 `CheckpointDeferGuard` / `extern ps2PushCheckpointDefer` duplicados de `vcs_display.cpp`, `vcs_renderer_native.cpp` e `vcs_rsl_render_native.cpp`.
 - **Verificação:** suítes TDD RED -> GREEN em `src/debug/selftest.cpp` (`env-helpers`, `guest-helpers`, `hook-helpers`), validadas após os ajustes de review com `build.py --quick` e `VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` em `null`, `d3d12` e `vulkan`.
+
+## 2026-12-14 - Frente 3 Task 3.2: Aceleração de Loading (`EeScheduler::idleStep` + `vcs_loading.{h,cpp}`)
+
+- **Unificação de checkpoint defer & `idleStep` no `EeScheduler` (`ee_scheduler.h`, `EeScheduler.cpp`, `ps2_runtime.cpp`, `vcs_hook.h`, `PS2RECOMP_PATCHES.md`):** removidos os contadores `thread_local` duplicados de `ps2_runtime.cpp` e unificados em `EeScheduler::deferCheckpoints()` / `resumeCheckpoints()` / `checkpointDeferDepth()` (com teto de segurança `65536` skips, unwind imediato em `m_stopRequested` e latching de deadlines em `m_checkpointPending`; `ps2PushCheckpointDefer`/`ps2PopCheckpointDefer` encaminham ao `EeScheduler` ativo do executor). Adicionado `EeScheduler::idleStep(bool realTime, uint32_t maxWaitUs)` atrás de `PS2X_IDLE_STEP=0`.
+- **Aceleração de loading do VCS (`src/game/vcs_loading.{h,cpp}`, `vcs_overrides.cpp`, `game-internals.md` 12l):** todos os hooks em conformidade estrita com a Regra 2 (*before-only* / substituição completa) e switches Regra 1 via `vcs_env`:
+  - `VCS_LOADSCREEN=0` (padrão `1`): encurta para 1 frame limpo os laços fixos de 40 + 70 frames em `FUN_003BA478` -> `FUN_003B6918` (`ra=0x3BA5D8`, `0x3BA618`, `0x3BA6F8`, preservando mensagens de erro `0x3BA788`/`0x3BA840` e inicialização preguiçosa da GXT), e eleva `chargeShift` (`VCS_LOAD_CHARGE_SHIFT=3`, `-1` desativa) durante `FUN_0021DF88`/`FUN_003BA478` até o retorno ao loop principal `FUN_0021E950`.
+  - `VCS_IDLE=0|1|2` (padrão `1`): substitui os polls `DelayThread(1000)` de boot/streaming/som (`0x468318` em `0x241208`, `0x2A63F8`, `0x2A6408`, `0x2207F8`, `0x221398`, `0x221508`) por `EeScheduler::idleStep`; adicionado comando de controle `loadtime` e log opcional `VCS_LOAD_LOG=1`.
+- **Verificação (`--quick`, todos os testes em modo `--hidden`):**
+  - TDD RED -> GREEN em `selftest.cpp` (`hook-helpers`, `scheduler-defer-idle`, `loading-policy`): `[selftest] 0 failure(s)` em `null`, `d3d12` e `vulkan` com `PS2X_RHI_DEBUG=1`.
+  - A/B Boot frio Fort Baxter & Load Game em jogo (Slot 1):
+    - `VCS_LOADSCREEN=0 VCS_IDLE=0`: boot **`10.466 s`**, load em jogo **`5.934 s`** (`skipped_frames=0`, `idle_steps=0`).
+    - Padrão (`VCS_LOADSCREEN=1 VCS_IDLE=1`): boot **`6.773 s`** (**`-3.69 s` / `-35%`**), load em jogo **`2.117 s`** (**`-3.82 s` / `-64%`**, `skipped_frames=216`, `idle_steps=8`).
+    - Fallback `PS2X_IDLE_STEP=0`: boot **`6.770 s`**, `idle_steps=0` (fallback limpo para `g_origDelayThread` sem busy-spin).
+  - `tools/saves.py`: **`5/5 OK`** (`recover`, `save`, `load`, `delete`, `backup`).
+  - `tools/scenes.py compare` vs `build/scenes/reference`: **`8/8 ok`** (`loading` static mean diff = **`0.00`**, `pause_map` = **`0.01`**).

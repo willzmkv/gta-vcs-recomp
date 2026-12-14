@@ -6,6 +6,7 @@
 #include "game/vcs_guest.h"
 #include "game/vcs_hle_untimed.h"
 #include "game/vcs_hook.h"
+#include "game/vcs_loading.h"
 #include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -48,8 +49,6 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
-
-extern bool ps2CheckpointDeferConsume() noexcept;
 
 namespace vcs
 {
@@ -2872,14 +2871,18 @@ namespace vcs
             SET_GPR_U32(ctxPtr, 4, 0u);
             const bool finOk = vcs_hook::finishGuestCall(kRa, ram, ctxPtr, &runtime) && ctx.pc == kRa;
 
-            bool deferOk = !ps2CheckpointDeferConsume();
+            // Verify unified CheckpointDefer routes directly into EeScheduler::checkpointDeferDepth().
+            EeScheduler &sched = runtime.eeScheduler();
+            R5900Context bindCtx{};
+            sched.bindMainContextForSyscall(bindCtx, ram);
+            bool deferOk = sched.checkpointDeferDepth() == 0u;
             {
                 vcs_hook::CheckpointDefer defer(true);
-                deferOk = deferOk && ps2CheckpointDeferConsume();
+                deferOk = deferOk && sched.checkpointDeferDepth() == 1u;
                 defer.popNow();
-                deferOk = deferOk && !ps2CheckpointDeferConsume();
+                deferOk = deferOk && sched.checkpointDeferDepth() == 0u;
             }
-            deferOk = deferOk && !ps2CheckpointDeferConsume();
+            deferOk = deferOk && sched.checkpointDeferDepth() == 0u;
 
             const bool prevUnwind = g_checkpointUnwind;
             g_checkpointUnwind = true;
@@ -2897,6 +2900,117 @@ namespace vcs
             std::fprintf(stderr, "[selftest] %s hook-helpers (miss=%d rep=%d call=%d fin=%d defer=%d unwind=%d)\n",
                          ok ? "ok  " : "FAIL", int(badMiss && badRep), int(repOk), int(callOk), int(finOk),
                          int(deferOk), int(unwindOk));
+            return ok ? 0 : 1;
+        }
+
+        // [gta-recomp][sa] Task 3.2 Seam 1 & 2: unified EeScheduler checkpoint deferral and idleStep.
+        int checkSchedulerDeferAndIdle(PS2Runtime &runtime)
+        {
+            uint8_t *ram = runtime.memory().getRDRAM();
+            R5900Context ctx{};
+            EeScheduler &sched = runtime.eeScheduler();
+            auto resetSched = [&]() {
+                sched.reset(ram, ctx);
+                sched.bindMainContextForSyscall(ctx, ram);
+            };
+            resetSched();
+
+            // 1) Deferral suppresses a pending external event, nested depth holds until final resume, then fires.
+            sched.postEvent(EeEvent{EeEventType::ExternalWake, 1u, 1u});
+            sched.deferCheckpoints();
+            sched.deferCheckpoints();
+            const bool nestedDepthOk = sched.checkpointDeferDepth() == 2u;
+            const bool suppressed1 = !sched.checkpointDue(32u);
+            sched.resumeCheckpoints();
+            const bool stillSuppressed = sched.checkpointDeferDepth() == 1u && !sched.checkpointDue(32u);
+            sched.resumeCheckpoints();
+            const bool resumedFires = sched.checkpointDeferDepth() == 0u && sched.checkpointDue(32u);
+
+            // 2) Stop request unwinds immediately even while deferred.
+            resetSched();
+            sched.deferCheckpoints();
+            sched.requestStop();
+            const bool stopImmediateOk = sched.checkpointDue(32u);
+
+            // 3) Deadline reached while deferred latches m_checkpointPending and fires on first check after resume.
+            resetSched();
+            sched.deferCheckpoints();
+            const uint64_t nextDeadline = sched.fastClock().deadline->load(std::memory_order_acquire);
+            sched.fastClock().cycle = nextDeadline;
+            const bool deadlineDeferred = !sched.checkpointDue(32u);
+            sched.resumeCheckpoints();
+            const bool deadlineLatched = sched.checkpointDue(32u);
+
+            // 4) idleStep(false, 100u) advances by 100 * (294912000 / 1000000) = 29400 cycles when below deadline,
+            //    and latches m_checkpointPending without advancing past the deadline when at/past it.
+            resetSched();
+            const uint64_t c0 = sched.fastClock().cycle;
+            const bool steppedAdv = sched.idleStep(false, 100u);
+            const uint64_t c1 = sched.fastClock().cycle;
+            const bool idleAdvanceOk = steppedAdv && (c1 - c0) == 29400ull;
+
+            const uint64_t dl = sched.fastClock().deadline->load(std::memory_order_acquire);
+            sched.fastClock().cycle = dl;
+            const bool steppedDl = sched.idleStep(false, 100u);
+            const bool idleAtDeadlineOk = steppedDl && sched.fastClock().cycle == dl && sched.checkpointDue(0u);
+
+            // 5) idleStep(true, 50000u) returns promptly when stop is requested (must not sleep 50 ms).
+            resetSched();
+            sched.requestStop();
+            const auto t0 = ps2x::hostNow();
+            const bool steppedRt = sched.idleStep(true, 50000u);
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(ps2x::hostNow() - t0).count();
+            const bool idleRealTimeStopOk = steppedRt && elapsedMs < 20;
+
+            // Reset scheduler cleanly for subsequent tests / boot.
+            resetSched();
+
+            const bool ok = nestedDepthOk && suppressed1 && stillSuppressed && resumedFires &&
+                            stopImmediateOk && deadlineDeferred && deadlineLatched &&
+                            idleAdvanceOk && idleAtDeadlineOk && idleRealTimeStopOk;
+            std::fprintf(stderr,
+                         "[selftest] %s scheduler-defer-idle (nested=%d sup=%d resume=%d stop=%d latch=%d adv=%d dl=%d rt=%d)\n",
+                         ok ? "ok  " : "FAIL", int(nestedDepthOk), int(suppressed1 && stillSuppressed),
+                         int(resumedFires), int(stopImmediateOk), int(deadlineDeferred && deadlineLatched),
+                         int(idleAdvanceOk), int(idleAtDeadlineOk), int(idleRealTimeStopOk));
+            return ok ? 0 : 1;
+        }
+
+        // [gta-recomp][sa] Task 3.2 Seam 3: vcs::loading pure policy predicates and state toggles.
+        int checkLoadingPolicy()
+        {
+            const bool saveMsgOk =
+                vcs::loading::shouldFastSkipSaveMessage(0x003BA5D8u, true, 39) &&
+                vcs::loading::shouldFastSkipSaveMessage(0x003BA618u, true, 0) &&
+                vcs::loading::shouldFastSkipSaveMessage(0x003BA6F8u, true, 69) &&
+                !vcs::loading::shouldFastSkipSaveMessage(0x003BA788u, true, 69) &&
+                !vcs::loading::shouldFastSkipSaveMessage(0x003BA840u, true, 69) &&
+                !vcs::loading::shouldFastSkipSaveMessage(0x003BA5D8u, false, 39) &&
+                !vcs::loading::shouldFastSkipSaveMessage(0x003BA5D8u, true, -1) &&
+                !vcs::loading::shouldFastSkipSaveMessage(0x0021E558u, true, 10);
+
+            const bool pollDelayOk =
+                vcs::loading::isPollDelayCaller(0x00241208u, 1000u) &&
+                vcs::loading::isPollDelayCaller(0x002A63F8u, 1000u) &&
+                vcs::loading::isPollDelayCaller(0x002A6408u, 1000u) &&
+                vcs::loading::isPollDelayCaller(0x002207F8u, 1000u) &&
+                vcs::loading::isPollDelayCaller(0x00221398u, 1000u) &&
+                vcs::loading::isPollDelayCaller(0x00221508u, 1000u) &&
+                !vcs::loading::isPollDelayCaller(0x00241208u, 0u) &&
+                !vcs::loading::isPollDelayCaller(0x00241208u, 50000u) &&
+                !vcs::loading::isPollDelayCaller(0x001892B0u, 1000u);
+
+            const bool prevFast = vcs::loading::fastLoadingScreens();
+            vcs::loading::setFastLoadingScreens(false);
+            const bool offOk = !vcs::loading::fastLoadingScreens();
+            vcs::loading::setFastLoadingScreens(true);
+            const bool onOk = vcs::loading::fastLoadingScreens();
+            vcs::loading::setFastLoadingScreens(prevFast);
+
+            const bool stateOk = offOk && onOk && !vcs::loading::screenUp();
+            const bool ok = saveMsgOk && pollDelayOk && stateOk;
+            std::fprintf(stderr, "[selftest] %s loading-policy (msg=%d poll=%d state=%d)\n",
+                         ok ? "ok  " : "FAIL", int(saveMsgOk), int(pollDelayOk), int(stateOk));
             return ok ? 0 : 1;
         }
     }
@@ -3004,6 +3118,8 @@ namespace vcs
         failures += checkEnvHelpers();
         failures += checkGuestMemoryHelpers(runtime);
         failures += checkHookHelpers(runtime);
+        failures += checkSchedulerDeferAndIdle(runtime);
+        failures += checkLoadingPolicy();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

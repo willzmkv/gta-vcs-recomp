@@ -17,6 +17,7 @@
 // - the limiter's VBlank wait paces on the host clock to the frame-rate cap instead, brings the emulated clock up to
 //   real time (VBlank events, timers and the IOP follow it) and presents the frame (runtime/ps2_present.h).
 #include "game/vcs_framerate.h"
+#include "game/vcs_loading.h"
 
 #include "platform/platform.h"
 #include "ps2_runtime.h"
@@ -252,7 +253,8 @@ namespace vcs
                 const char *v = std::getenv("VCS_EE_CHARGE_SHIFT");
                 return v && *v ? static_cast<uint32_t>(std::atoi(v)) : 2u;
             }();
-            scheduler.setGuestChargeShift(chargeShift);
+            if (!vcs::loading::chargeShiftActive())
+                scheduler.setGuestChargeShift(chargeShift);
             const uint64_t now = hostNs();
             scheduler.syncToRealTime(static_cast<uint64_t>(200e6 * kEeCyclesPerNs)); // a longer hitch is forgiven
             { // VCS_TIMING_LOG=1: frames, sleep, emulated-clock top-up, every 2 s

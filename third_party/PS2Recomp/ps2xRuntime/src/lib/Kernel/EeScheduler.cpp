@@ -12,14 +12,51 @@
 #include <stdexcept>
 #include "runtime/ps2_host_std.h"
 
-// [gta-recomp] PS2X_WAIT_LOG (EeScheduler::logLongWait)
+// [gta-recomp] PS2X_WAIT_LOG (EeScheduler::logLongWait), PS2X_IDLE_STEP (EeScheduler::idleStep),
+// and active-executor pointer for unified checkpoint deferral (ps2PushCheckpointDefer/ps2PopCheckpointDefer).
 namespace
 {
+    thread_local EeScheduler *t_activeScheduler = nullptr;
+
+    struct ActiveSchedulerGuard
+    {
+        EeScheduler *prev = nullptr;
+        explicit ActiveSchedulerGuard(EeScheduler *sched) noexcept : prev(t_activeScheduler)
+        {
+            t_activeScheduler = sched;
+        }
+        ~ActiveSchedulerGuard() noexcept { t_activeScheduler = prev; }
+        ActiveSchedulerGuard(const ActiveSchedulerGuard &) = delete;
+        ActiveSchedulerGuard &operator=(const ActiveSchedulerGuard &) = delete;
+    };
+
+    bool idleStepEnabled() noexcept
+    {
+        static const bool enabled = [] {
+            const char *v = std::getenv("PS2X_IDLE_STEP");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        return enabled;
+    }
+
     long waitLogMs()
     {
         static const long ms = std::getenv("PS2X_WAIT_LOG") ? std::atol(std::getenv("PS2X_WAIT_LOG")) : 0;
         return ms;
     }
+}
+
+// [gta-recomp] Compatibility entry points forwarding to the EE executor's unified EeScheduler defer counter.
+void ps2PushCheckpointDefer() noexcept
+{
+    if (t_activeScheduler != nullptr)
+        t_activeScheduler->deferCheckpoints();
+}
+
+void ps2PopCheckpointDefer() noexcept
+{
+    if (t_activeScheduler != nullptr)
+        t_activeScheduler->resumeCheckpoints();
 }
 
 
@@ -94,6 +131,8 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
 EeScheduler::~EeScheduler()
 {
     requestStop();
+    if (t_activeScheduler == this) // [gta-recomp]
+        t_activeScheduler = nullptr;
 }
 
 void ps2ClearCheckpointUnwind(); // [gta-recomp] ps2_runtime.cpp
@@ -125,6 +164,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_currentThreadId = 0;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
+    m_deferCheckpoints = 0u; // [gta-recomp][sa]
+    m_deferSkips = 0u;       // [gta-recomp]
+    t_activeScheduler = this; // [gta-recomp]
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
     m_clock.cycle = 0u;
@@ -172,6 +214,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 void EeScheduler::run()
 {
     assertExecutor();
+    ActiveSchedulerGuard activeGuard(this); // [gta-recomp]
     m_running.store(true, std::memory_order_release);
 
     while (!m_stopRequested.load(std::memory_order_acquire))
@@ -372,7 +415,18 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
-extern bool ps2CheckpointDeferConsume() noexcept; // [gta-recomp] ps2_runtime.cpp
+void EeScheduler::deferCheckpoints() noexcept // [gta-recomp][sa]
+{
+    ++m_deferCheckpoints;
+}
+
+void EeScheduler::resumeCheckpoints() noexcept // [gta-recomp][sa]
+{
+    if (m_deferCheckpoints > 0u && --m_deferCheckpoints == 0u)
+    {
+        m_deferSkips = 0u;
+    }
+}
 
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
@@ -383,16 +437,27 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         return true;
     }
 
+    // [gta-recomp][sa] Unified deferral: stop requests above still unwind immediately; due deadlines
+    // are latched into m_checkpointPending so the first checkpoint after resumeCheckpoints() handles
+    // them. The 65536-skip safety cap prevents an unexpectedly looping guest helper from locking up.
+    const auto deferIfActive = [this]() noexcept -> bool
+    {
+        if (m_deferCheckpoints == 0u || m_deferSkips >= 65536u)
+            return false;
+        ++m_deferSkips;
+        return true;
+    };
+
     if (m_checkpointPending.load(std::memory_order_acquire))
     {
-        return !ps2CheckpointDeferConsume(); // [gta-recomp]
+        return !deferIfActive(); // [gta-recomp]
     }
 
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
     if (nextEventCycle != 0u && m_clock.cycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
-        return !ps2CheckpointDeferConsume(); // [gta-recomp]
+        return !deferIfActive(); // [gta-recomp]
     }
 
     if (m_clock.cycle < m_clock.sliceEnd)
@@ -405,7 +470,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
-        return !ps2CheckpointDeferConsume(); // [gta-recomp]
+        return !deferIfActive(); // [gta-recomp]
     }
 
     renewTimeSlice();
@@ -452,6 +517,56 @@ void EeScheduler::syncToRealTime(uint64_t maxCycles) noexcept
         accountCycles(step);
         behind -= step;
     }
+}
+
+bool EeScheduler::idleStep(bool realTime, uint32_t maxWaitUs) noexcept // [gta-recomp][sa]
+{
+    if (!idleStepEnabled())
+    {
+        return false;
+    }
+    const uint64_t maxCycles = static_cast<uint64_t>(maxWaitUs) * (kEeClockHz / 1000000u);
+    if (realTime)
+    {
+        syncToRealTime(kEeClockHz / 5u);
+        {
+            std::unique_lock lock(m_eventMutex);
+            if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire) ||
+                m_checkpointPending.load(std::memory_order_acquire))
+            {
+                return true;
+            }
+            auto until = ps2x::hostNow() + std::chrono::microseconds(maxWaitUs);
+            for (const ScheduledEvent &item : m_deadlines)
+            {
+                if (item.hostDeadline < until)
+                    until = item.hostDeadline;
+            }
+            ps2perf::PhaseScope waitTime(ps2perf::Phase::Wait);
+            ps2x::waitUntil(m_eventCv, lock, until, [this]()
+                            { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+        }
+        syncToRealTime(kEeClockHz / 5u);
+        return true;
+    }
+    const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    if (next != 0u && m_clock.cycle >= next)
+    {
+        // The next deadline is already due on the EE clock and awaits its real-time pacing moment.
+        m_checkpointPending.store(true, std::memory_order_release);
+        return true;
+    }
+    uint64_t step = maxCycles;
+    if (next != 0u)
+    {
+        step = std::min<uint64_t>(step, next - m_clock.cycle);
+    }
+    if (step == 0u)
+    {
+        return true;
+    }
+    accountCycles(static_cast<uint32_t>(std::min<uint64_t>(step, 0x7FFFFFFFu)));
+    return true;
 }
 
 bool EeScheduler::isExecutingGuest() const noexcept
@@ -1519,6 +1634,7 @@ void EeScheduler::bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram)
         return;
     }
     assertExecutor();
+    t_activeScheduler = this; // [gta-recomp] ensure unified defer routes here on every bind call
     m_rdram = rdram;
     if (m_currentThreadId == 0)
     {

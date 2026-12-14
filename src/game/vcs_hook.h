@@ -7,8 +7,9 @@
 //   cleanup/restore code running after `orig(...)` returns on a yieldable path.
 // - Any use of `callGuest` / `finishGuestCall` with post-call state restoration requires ALL four preconditions:
 //     (a) the target callee is proven leaf or strictly bounded without blocking syscalls or DelayThread;
-//     (b) `CheckpointDefer` is active across the call so preemption/unwind is deferred cleanly (note: thread-local 65536
-//         skip cap delays clock preemption, but blocking syscalls/DelayThread still yield; unified in Task 3.2);
+//     (b) `CheckpointDefer` is active across the call so preemption/unwind is deferred cleanly (unified in
+//         `EeScheduler::deferCheckpoints`/`resumeCheckpoints` with a 65536-skip safety cap and immediate stop-request
+//         unwind; blocking syscalls/DelayThread still yield);
 //     (c) explicit post-call guard `!g_checkpointUnwind && ctx->pc == ra` skips restoration if cut short;
 //     (d) explicit entry and approval in `docs/DECISIONS.md`.
 #pragma once
@@ -19,7 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 
-// Runtime checkpoint-defer entry points (defined in ps2_runtime.cpp; unified with EeScheduler in Task 3.2).
+// Runtime checkpoint-defer entry points (unified in EeScheduler.cpp -> EeScheduler::deferCheckpoints/resumeCheckpoints).
 extern void ps2PushCheckpointDefer() noexcept;
 extern void ps2PopCheckpointDefer() noexcept;
 

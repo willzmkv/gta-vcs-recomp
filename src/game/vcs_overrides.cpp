@@ -15,6 +15,7 @@
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
 #include "game/vcs_framerate.h"
+#include "game/vcs_loading.h"
 #include "game/vcs_movie.h"
 #include "game/vcs_input.h"
 #include "game/vcs_volume.h"
@@ -231,6 +232,8 @@ namespace
             FUN_004604f0_0x4604f0(rdram, ctx, runtime);
     }
 
+    PS2Runtime::RecompiledFunction g_origTraceDelay = nullptr;
+
     // VCS_TRACE_DELAY=1: DelayThread(usec) (0x468318, SetTimerAlarm + WaitSema) with host time between calls.
     PS2_GUEST_CC void traceDelay(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -241,7 +244,10 @@ namespace
             std::fprintf(stderr, "[delay] DelayThread(%u us) ra=0x%08x  %.2f ms since previous call\n", GPR_U32(ctx, 4),
                          GPR_U32(ctx, 31), std::chrono::duration<double, std::milli>(now - last).count());
         last = now;
-        FUN_00468318_0x468318(rdram, ctx, runtime);
+        if (g_origTraceDelay)
+            g_origTraceDelay(rdram, ctx, runtime);
+        else
+            FUN_00468318_0x468318(rdram, ctx, runtime);
     }
 
     // VCS_TRACE_DELAY=1 also: FUN_002FA908(_, mode) - the music manager's mode change (FUN_001891A0 on 0x4E41E0; mode 2
@@ -1867,6 +1873,7 @@ namespace
         vcs::installSirenTimingHooks(runtime);    // emergency siren / horn tap history (game/vcs_siren_timing.h)
         vcs::installScriptFixHooks(runtime); // mission scripts stuck above 30 fps (game/vcs_script_fixes.h)
         vcs::installMovieHooks(runtime);     // STINGS / INTRO played natively (game/vcs_movie.h)
+        vcs::loading::install(runtime);      // fast save-load splash skip & idle poll step (game/vcs_loading.h)
         const bool stream = vcs::installStreamHooks(runtime); // disc streaming without the IOP (game/vcs_stream.h)
         const bool sound = vcs::installSoundHooks(runtime);   // sound without the IOP (game/vcs_sound.h)
         vcs::retireIop(stream && sound);                      // then no emulated IOP at all
@@ -1994,6 +2001,7 @@ namespace
         }
         if (std::getenv("VCS_TRACE_DELAY"))
         {
+            g_origTraceDelay = runtime.lookupFunction(0x00468318u);
             runtime.replaceFunction(0x00468318u, &traceDelay);
             runtime.replaceFunction(0x002FA908u, &traceMusicMode);
         }
