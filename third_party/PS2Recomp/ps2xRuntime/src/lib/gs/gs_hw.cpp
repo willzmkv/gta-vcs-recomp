@@ -54,6 +54,8 @@ namespace
     std::atomic<uint64_t> g_glyphDraws{0};
     constexpr uint64_t kGlyphAtlasKey = 0xF1F1F1F100000000ull; // its texture key: no GS texture key has these high bits
     std::atomic<uint32_t> g_outputW{0}, g_outputH{0};   // [gta-recomp] gsHwSetOutputSize
+    std::atomic<int> g_renderPct{100};                 // [gta-recomp][sa] gsHwSetRenderPercent (25..100)
+    std::atomic<bool> g_displayAtFrame{false};          // [gta-recomp][sa] gsHwSetDisplayAtFrameSize
     std::mutex g_dropletsMutex;                         // [gta-recomp] gsHwSetDroplets
     std::vector<GSHwDroplet> g_droplets;
     std::atomic<float> g_aspectWidening{1.0f};          // [gta-recomp] gsHwSetAspectWidening
@@ -161,6 +163,13 @@ void gsHwSetFrameSize(uint32_t width, uint32_t height)
     g_frameW.store(width, std::memory_order_relaxed);
     g_frameH.store(height, std::memory_order_relaxed);
 }
+void gsHwSetRenderPercent(int percent)
+{
+    g_renderPct.store(std::clamp(percent, 25, 100), std::memory_order_relaxed);
+}
+int gsHwRenderPercent() { return g_renderPct.load(std::memory_order_relaxed); }
+void gsHwSetDisplayAtFrameSize(bool on) { g_displayAtFrame.store(on, std::memory_order_relaxed); }
+bool gsHwDisplayAtFrameSize() { return g_displayAtFrame.load(std::memory_order_relaxed); }
 
 void gsHwSetAspectWidening(float widening) { g_aspectWidening.store(widening, std::memory_order_relaxed); }
 
@@ -2051,7 +2060,27 @@ namespace
             uint32_t w = m_displayW * m_scale, h = m_displayH * m_scale;
             // [gta-recomp] native HUD layer: the picture at the output size (its aspect), the HUD drawn over it there
             const HudLayer *layer = nullptr;
-            if ((g_hudLayer.load(std::memory_order_relaxed) || m_frameScale.x > 0.0f) && w && h)
+            auto activeHudLayer = [&]() -> const HudLayer * {
+                auto it = m_hud.find(f.displayFbp);
+                if (f.displayFromRt && it != m_hud.end() && !it->second.stale && !it->second.draws.empty())
+                    return &it->second;
+                return nullptr;
+            };
+            // [gta-recomp][sa] Keep m_display at rendered size whenever render_pct < 100 or an upscaler is active so
+            // Presenter runs EASU + RCAS from the true rendered image even when native HUD layer is active.
+            const bool atRenderSize =
+                g_renderPct.load(std::memory_order_relaxed) < 100 || g_displayAtFrame.load(std::memory_order_relaxed);
+            if (atRenderSize && w && h)
+            {
+                auto rt = m_rts.find(f.displayFbp);
+                if (f.displayFromRt && rt != m_rts.end())
+                {
+                    w = static_cast<uint32_t>(std::lround(m_displayW * rt->second.scale.x));
+                    h = static_cast<uint32_t>(std::lround(m_displayH * rt->second.scale.y));
+                }
+                layer = activeHudLayer();
+            }
+            else if ((g_hudLayer.load(std::memory_order_relaxed) || m_frameScale.x > 0.0f) && w && h)
             {
                 uint32_t ow = g_outputW.load(std::memory_order_relaxed), oh = g_outputH.load(std::memory_order_relaxed);
                 // PS2X_HW_OUTPUT=WxH (testing): the output size of a full-screen window whatever the window
@@ -2074,9 +2103,7 @@ namespace
                     w = static_cast<uint32_t>(std::lround(ow * up));
                     h = static_cast<uint32_t>(std::lround(oh * up));
                 }
-                auto it = m_hud.find(f.displayFbp);
-                if (f.displayFromRt && it != m_hud.end() && !it->second.stale && !it->second.draws.empty())
-                    layer = &it->second;
+                layer = activeHudLayer();
                 static const bool rtLog = std::getenv("PS2X_HW_RT_LOG") != nullptr; // [gta-recomp] the targets, every 5 s
                 static auto rtLast = ps2x::hostNow();
                 if (rtLog && ps2x::hostNow() - rtLast > std::chrono::seconds(5))

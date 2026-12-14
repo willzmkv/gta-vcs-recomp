@@ -232,7 +232,7 @@ registration order; the vcs.ini keys did not change):
 |---|---|---|
 | Display | Screen | Aspect ratio, HUD (Cutscene black bars since 2026-11-06) |
 | Display | Frame rate | Game timing, Frame rate cap |
-| Graphics | Image quality | Internal resolution, Anti-aliasing (MSAA), Texture filtering |
+| Graphics | Image quality | Internal resolution, Upscaler (`display.upscaler`), Upscaler sharpness (`display.upscale_sharpness`), Render resolution (`display.render_pct`), Anti-aliasing (MSAA), Texture filtering |
 | Mods | Mod loader, Installed mods, Folder | Load mods (`mods.enabled`), Replace textures (`graphics.texture_replacements`), one switch per mod (`mods.<name>`) with its priority slider beside it (`mods.<name>.priority`: a Toggle's `partner` Integer, kept in modloader.ini - `saved = false`), Rescan, Open folder (docs/MODS.md) |
 | Game | Start-up | Skip intro movies (`display.skip_intro`) |
 | Controls | Menu | Settings menu key |
@@ -405,6 +405,9 @@ sync, the menu driven by a real mouse.
 | Display | Texture filtering | Bilinear (original), Anisotropic 2x-16x | restart |
 | Display | Window | Windowed / Borderless fullscreen | live |
 | Graphics | Native renderer | On / Off (`PS2X_HLE`) | restart |
+| Graphics | Upscaler | Off (default, bilinear) / FSR 1 (`display.upscaler`, `VCS_UPSCALE`) | live |
+| Graphics | Upscaler sharpness | 0–100 (default 80, `display.upscale_sharpness`, `VCS_UPSCALE_SHARP`; locked when Upscaler = Off) | live |
+| Graphics | Render resolution | 100% (Native) / 85% / 77% / 67% / 59% / 50% (`display.render_pct`, `VCS_RENDER_PCT`; locked unless Internal resolution = Match window) | live |
 | Graphics | Performance overlay | On / Off (F3) | live |
 | Controls | Menu key | key capture | live |
 

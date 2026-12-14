@@ -188,3 +188,8 @@ uint64_t gsHwStochasticTextures();
 // [gta-recomp] Freeze Hi-Z visibility & culling camera snapshot to inspect culled world geometry while moving (M3).
 void gsHwSetHiZFreeze(bool on);
 bool gsHwHiZFreeze();
+// [gta-recomp][sa] Native-frame render resolution percent (25..100, default 100) and display-at-render-size toggle for upscalers.
+void gsHwSetRenderPercent(int percent);
+int gsHwRenderPercent();
+void gsHwSetDisplayAtFrameSize(bool on);
+bool gsHwDisplayAtFrameSize();

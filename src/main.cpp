@@ -45,6 +45,7 @@
 #include "game/vcs_world_detail.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
+#include "render/upscaler.h"
 #include "rhi/rhi.h"
 #include "settings/settings.h"
 #include "ui/settings_menu.h"
@@ -332,8 +333,9 @@ namespace
     const Preset kLight[] = {{"display.aspect", 0}, {"display.hud", 2},    {"display.scale", 1},  {"display.msaa", 1},
                              {"display.aniso", 4},  {"display.timing", 1}, {"display.fps", 60}, {"display.vsync", 0},
                              {"graphics.rain_droplets", 1}, {"graphics.stochastic", 1}};
-    const char *const kPresetKeys[] = {"display.aspect", "display.hud", "display.cutscene_bars", "display.scale", "display.msaa",
-                                       "display.aniso",  "display.timing", "display.fps", "display.vsync",
+    const char *const kPresetKeys[] = {"display.aspect", "display.hud", "display.cutscene_bars", "display.scale",
+                                       "display.upscaler", "display.upscale_sharpness", "display.render_pct",
+                                       "display.msaa", "display.aniso",  "display.timing", "display.fps", "display.vsync",
                                        "graphics.rain_droplets", "graphics.stochastic"};
 
     template <size_t N> void applyPreset(const char *name, const Preset (&values)[N])
@@ -568,6 +570,11 @@ namespace
                 settings::set("world.crowd_bands", gp.bands);
                 settings::set("world.distant_traffic", gp.distTraffic);
                 settings::set("world.distant_crowds", gp.distCrowds);
+                if (std::string_view(gp.key) == "presets.gfx_original")
+                {
+                    settings::set("display.upscaler", 0);
+                    settings::set("display.render_pct", 100);
+                }
                 std::fprintf(stderr, "[settings] graphics preset %s\n", gp.label);
             };
             settings::add(s);
@@ -615,6 +622,11 @@ namespace
             settings::add(s);
         }
 
+        auto syncRenderPercent = [] {
+            const int pct = settings::value("display.scale") == 0 ? settings::value("display.render_pct") : 100;
+            gsHwSetRenderPercent(pct);
+        };
+
         s = {};
         s.key = "display.scale";
         s.alias = "scale";
@@ -629,7 +641,64 @@ namespace
         s.defaultValue = 1;
         s.apply = Apply::Restart;
         s.env = "PS2X_HW_SCALE";
-        s.onChange = [](int v) { setEnv("PS2X_HW_SCALE", std::to_string(v)); }; // read when the renderer starts
+        s.onChange = [syncRenderPercent](int v) {
+            setEnv("PS2X_HW_SCALE", std::to_string(v)); // read when the renderer starts
+            syncRenderPercent();
+        };
+        settings::add(s);
+
+        // [gta-recomp][sa] Spatial upscaler (FSR 1 EASU + RCAS) and Match-window render resolution percentage
+        s = {};
+        s.key = "display.upscaler";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler";
+        s.help = "Enlarges pictures rendered below the window's size with FSR 1 (edge-adaptive EASU + sharpening RCAS) instead "
+                 "of bilinear filtering. Off matches original filtering.";
+        s.type = Type::Choice;
+        s.choices = {{"Off (original bilinear)", 0}, {"FSR 1 (EASU + RCAS)", 1}};
+        s.defaultValue = 0;
+        s.env = "VCS_UPSCALE";
+        s.onChange = [](int v) {
+            const bool fsr = v == static_cast<int>(render::upscale::Mode::Fsr1);
+            render::upscale::setMode(fsr ? render::upscale::Mode::Fsr1 : render::upscale::Mode::Off);
+            gsHwSetDisplayAtFrameSize(fsr);
+        };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.upscale_sharpness";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler sharpness";
+        s.help = "RCAS sharpening after FSR 1 upscaling (0% = plain EASU output, 80% default). Only active when Upscaler is FSR 1.";
+        s.type = Type::Integer;
+        s.min = 0;
+        s.max = 100;
+        s.defaultValue = 80;
+        s.format = "%d%%";
+        s.env = "VCS_UPSCALE_SHARP";
+        s.locked = [] { return settings::value("display.upscaler") == 0; };
+        s.lockedValue = 80;
+        s.lockedNote = "Greyed while Upscaler is Off.";
+        s.onChange = [](int v) { render::upscale::setSharpness(v / 100.0f); };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.render_pct";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Render resolution";
+        s.help = "Renders below the window size when Internal resolution is \"Match window\". Lower is faster and pairs with FSR 1.";
+        s.type = Type::Choice;
+        s.choices = {{"100 %", 100}, {"85 %", 85}, {"77 % (ultra quality)", 77}, {"67 % (quality)", 67},
+                     {"59 % (balanced)", 59}, {"50 % (performance)", 50}};
+        s.defaultValue = 100;
+        s.env = "VCS_RENDER_PCT";
+        s.locked = [] { return settings::value("display.scale") != 0; };
+        s.lockedValue = 100;
+        s.lockedNote = "Greyed because Internal resolution is not \"Match window\": fixed integer scales draw at a multiple of 640x448.";
+        s.onChange = [syncRenderPercent](int) { syncRenderPercent(); };
         settings::add(s);
 
         auto applyVolume = [](int) {
@@ -1119,6 +1188,48 @@ int main(int argc, char *argv[])
                           static_cast<unsigned long long>(gsHwStochasticDraws()),
                           static_cast<unsigned long long>(gsHwStochasticTextures()));
             reply(buf);
+        });
+        ps2control::addCommand("upscale", [](const std::string &args, ps2control::Reply reply) {
+            auto syncSetting = [](const char *key, int val) {
+                if (!settings::overridden(key))
+                    settings::set(key, val);
+            };
+            if (args.empty() || args == "status")
+            {
+            }
+            else if (args == "off" || args == "0")
+            {
+                syncSetting("display.upscaler", 0);
+                render::upscale::setMode(render::upscale::Mode::Off);
+                gsHwSetDisplayAtFrameSize(false);
+            }
+            else if (args == "fsr1" || args == "1")
+            {
+                syncSetting("display.upscaler", 1);
+                render::upscale::setMode(render::upscale::Mode::Fsr1);
+                gsHwSetDisplayAtFrameSize(true);
+            }
+            else if (args.rfind("sharp ", 0) == 0)
+            {
+                const int sharp = std::clamp(std::atoi(args.c_str() + 6), 0, 100);
+                syncSetting("display.upscale_sharpness", sharp);
+                render::upscale::setSharpness(sharp / 100.0f);
+            }
+            else if (args.rfind("pct ", 0) == 0)
+            {
+                if (settings::value("display.scale") != 0)
+                    return reply("error display.render_pct requires display.scale=0");
+                const int pct = std::atoi(args.c_str() + 4);
+                syncSetting("display.render_pct", pct);
+                gsHwSetRenderPercent(pct);
+            }
+            else
+            {
+                return reply("error usage: upscale [status|off|fsr1|sharp <0..100>|pct <100|85|77|67|59|50>]");
+            }
+            char extra[48];
+            std::snprintf(extra, sizeof(extra), " render_pct=%d", gsHwRenderPercent());
+            reply(render::upscale::report(extra));
         });
         vcs::streaming_trace::install(runtime); // streaming pipeline trace (experimental, game/vcs_streaming_trace.h)
         vcs::gameinfo::install(runtime); // the F3 overlay's game-state panel, the `gameinfo` command (debug/game_info.h)

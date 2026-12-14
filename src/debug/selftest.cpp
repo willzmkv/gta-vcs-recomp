@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "render/gs_shaders.h"
+#include "render/presenter.h"
+#include "render/upscaler.h"
 #include "render/world_gpu_types.h"
 #include "rhi/rhi.h"
 #if defined(VCS_HAVE_VULKAN)
@@ -2470,6 +2472,161 @@ namespace vcs
                          edgesOk ? 1 : 0, entryOk ? 1 : 0, decilesOk ? 1 : 0);
             return fails;
         }
+
+        // [gta-recomp][sa] Offline/headfull FSR 1 (EASU + RCAS) and gsHwSetRenderPercent self-test across backends.
+        int checkFsrUpscaler()
+        {
+            int fails = 0;
+            const int prevPct = gsHwRenderPercent();
+            const render::upscale::Mode prevMode = render::upscale::mode();
+            const float prevSharp = render::upscale::sharpness();
+
+            gsHwSetRenderPercent(10);
+            const bool clampLow = (gsHwRenderPercent() == 25);
+            gsHwSetRenderPercent(150);
+            const bool clampHigh = (gsHwRenderPercent() == 100);
+            gsHwSetRenderPercent(67);
+            const bool setMid = (gsHwRenderPercent() == 67);
+            gsHwSetRenderPercent(prevPct);
+            const bool pctOk = clampLow && clampHigh && setMid;
+            if (!pctOk)
+                ++fails;
+
+            auto verifyDevice = [&](rhi::Device &dev, const char *label) -> bool {
+                constexpr int kSrc = 16;
+                constexpr int kDst = 32;
+                std::vector<uint8_t> srcRgba(static_cast<size_t>(kSrc) * kSrc * 4u, 255u);
+                for (int y = 0; y < kSrc; ++y)
+                {
+                    for (int x = 0; x < kSrc; ++x)
+                    {
+                        uint8_t *p = &srcRgba[(static_cast<size_t>(y) * kSrc + x) * 4u];
+                        if (y < 12)
+                        {
+                            const uint8_t v = (x < 8) ? 0u : 255u;
+                            p[0] = p[1] = p[2] = v;
+                        }
+                        else
+                        {
+                            p[0] = 100u;
+                            p[1] = 120u;
+                            p[2] = 140u;
+                        }
+                        p[3] = 255u;
+                    }
+                }
+                auto srcTex = dev.createTexture(
+                    {static_cast<uint32_t>(kSrc), static_cast<uint32_t>(kSrc), rhi::Format::RGBA8, rhi::UsageSampled, "fsr st src"},
+                    srcRgba.data(), static_cast<uint32_t>(kSrc * 4));
+                auto dstTex = dev.createTexture(
+                    {static_cast<uint32_t>(kDst), static_cast<uint32_t>(kDst), rhi::Format::RGBA8,
+                     rhi::UsageRenderTarget | rhi::UsageSampled, "fsr st dst"});
+                if (!srcTex || !dstTex)
+                {
+                    render::upscale::shutdown();
+                    return false;
+                }
+
+                render::upscale::Prepared up;
+                render::upscale::setMode(render::upscale::Mode::Off);
+                const bool offSkipped = !render::upscale::prepare(dev, *srcTex, kSrc, kSrc, 0, 0, kDst, kDst, render::upscale::Slot::Capture, up);
+
+                render::upscale::setMode(render::upscale::Mode::Fsr1);
+                const bool sameSkipped = !render::upscale::prepare(dev, *srcTex, kSrc, kSrc, 0, 0, kSrc, kSrc, render::upscale::Slot::Capture, up);
+                const bool mixedSkipped = !render::upscale::prepare(dev, *srcTex, kSrc, kSrc, 0, 0, kDst, kSrc, render::upscale::Slot::Capture, up);
+
+                auto runStep = [&](float sharp, float exposure, const char *passName, std::vector<uint8_t> &out) -> bool {
+                    render::upscale::setSharpness(sharp);
+                    if (!render::upscale::prepare(dev, *srcTex, kSrc, kSrc, 0, 0, kDst, kDst, render::upscale::Slot::Capture, up) || !up.texture)
+                        return false;
+                    rhi::PassDesc pass{};
+                    pass.color = dstTex.get();
+                    pass.clearColor = true;
+                    pass.name = passName;
+                    dev.beginPass(pass);
+                    render::upscale::draw(dev, up, kDst, kDst, exposure);
+                    dev.endPass();
+                    out.assign(static_cast<size_t>(kDst) * kDst * 4u, 0u);
+                    return dev.readTexture(*dstTex, 0, 0, kDst, kDst, out.data());
+                };
+
+                std::vector<uint8_t> out0, outExp;
+                const bool prep0 = runStep(0.0f, 1.0f, "fsr st0", out0);
+                const auto px = [](const std::vector<uint8_t> &buf, int x, int y) {
+                    return &buf[(static_cast<size_t>(y) * kDst + x) * 4u];
+                };
+                const bool edgeOk = prep0 && px(out0, 2, 4)[0] <= 2u && px(out0, 29, 4)[0] >= 253u &&
+                                    px(out0, 14, 4)[0] <= px(out0, 17, 4)[0] && px(out0, 2, 4)[3] == 255u;
+                const uint8_t *flat0 = prep0 ? px(out0, 16, 28) : srcRgba.data();
+                const bool flatOk = prep0 && std::abs(static_cast<int>(flat0[0]) - 100) <= 2 &&
+                                    std::abs(static_cast<int>(flat0[1]) - 120) <= 2 &&
+                                    std::abs(static_cast<int>(flat0[2]) - 140) <= 2;
+
+                const bool prep1 = runStep(1.0f, 1.5f, "fsr st1", outExp); // exposure^2 = 2.25
+                const uint8_t *flatExp = prep1 ? px(outExp, 16, 28) : srcRgba.data();
+                const bool expOk = prep1 && std::abs(static_cast<int>(flatExp[0]) - 225) <= 6;
+
+                const bool slot0Prep =
+                    render::upscale::prepare(dev, *srcTex, kSrc, kSrc, 0, 0, kDst, kDst, render::upscale::Slot::Window, up) &&
+                    up.texture != nullptr;
+                const std::string repOn = render::upscale::report();
+                render::upscale::setMode(render::upscale::Mode::Off);
+                const std::string repOff = render::upscale::report();
+                const bool repOk = slot0Prep && repOn.find("kind=fsr1 running=fsr1") != std::string::npos &&
+                                   repOff.find("kind=off running=off") != std::string::npos;
+
+                render::upscale::shutdown();
+                const bool ok = offSkipped && sameSkipped && mixedSkipped && edgeOk && flatOk && expOk && repOk;
+                std::fprintf(stderr, "[selftest] %s fsr1 (%s): off=%d one=%d mix=%d edge=%d flat=%d(%u,%u,%u) exp=%d(%u) rep=%d\n",
+                             ok ? "ok  " : "FAIL", label, int(offSkipped), int(sameSkipped), int(mixedSkipped),
+                             int(edgeOk), int(flatOk), flat0[0], flat0[1], flat0[2], int(expOk), flatExp[0], int(repOk));
+                return ok;
+            };
+
+            const char *rhiDebugEnv = std::getenv("PS2X_RHI_DEBUG");
+            const bool rhiDebug = rhiDebugEnv && *rhiDebugEnv && *rhiDebugEnv != '0';
+            int tested = 0;
+            if (rhi::Device *active = present::device(); active && active->backend() != rhi::Backend::Null)
+            {
+                ++tested;
+                if (!verifyDevice(*active, rhi::backendName(active->backend())))
+                    ++fails;
+            }
+            for (rhi::Backend bk : {rhi::Backend::D3D12, rhi::Backend::Vulkan})
+            {
+                if (!rhi::backendBuilt(bk))
+                    continue;
+                std::string err;
+                rhi::DeviceDesc dd{};
+                dd.backend = bk;
+                dd.offscreen = true;
+                dd.width = 64;
+                dd.height = 64;
+                dd.debug = rhiDebug;
+                auto dev = rhi::createDevice(dd, err);
+                if (!dev)
+                {
+                    if (bk == rhi::Backend::Vulkan)
+                        continue;
+                    std::fprintf(stderr, "[selftest] FAIL fsr1(%s): %s\n", rhi::backendName(bk), err.c_str());
+                    ++fails;
+                    continue;
+                }
+                ++tested;
+                if (!verifyDevice(*dev, (std::string(rhi::backendName(bk)) + "-offscreen").c_str()))
+                    ++fails;
+            }
+            if (tested == 0)
+            {
+                std::fprintf(stderr, "[selftest] FAIL fsr1: no backend tested\n");
+                ++fails;
+            }
+
+            render::upscale::setMode(prevMode);
+            render::upscale::setSharpness(prevSharp);
+            std::fprintf(stderr, "[selftest] %s fsr1-pct=%d\n", pctOk ? "ok  " : "FAIL", int(pctOk));
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -2571,6 +2728,7 @@ namespace vcs
         failures += checkPresentDedupAndVkCache();
         failures += checkVu1Untimed(runtime);
         failures += checkFunctionTableSplit(runtime);
+        failures += checkFsrUpscaler();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

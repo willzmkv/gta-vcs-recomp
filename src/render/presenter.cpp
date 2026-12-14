@@ -4,12 +4,14 @@
 #include "platform/platform.h"
 #include "render/gs_shaders.h"
 #include "render/ui_renderer.h"
+#include "render/upscaler.h"
 #include "rhi/rhi.h"
 
 #include "imgui.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -70,21 +72,42 @@ namespace present
             return b;
         }
 
+        // [gta-recomp][sa] Prepare stage 1 (EASU) before the target pass if upscaling applies to this frame.
+        void prepareUpscale(const Picture &picture, int srcWidth, int srcHeight, float aspect, int targetWidth, int targetHeight,
+                            float frameAspect, render::upscale::Slot slot, render::upscale::Prepared &up)
+        {
+            up = render::upscale::Prepared{};
+            if (!picture.texture || srcWidth <= 0 || srcHeight <= 0 || targetWidth <= 0 || targetHeight <= 0 || aspect <= 0.0f)
+                return;
+            float x0 = 0.0f, y0 = 0.0f, w = 0.0f, h = 0.0f;
+            fitRect(aspect, frameAspect, static_cast<float>(targetWidth), static_cast<float>(targetHeight), x0, y0, w, h);
+            const int x = static_cast<int>(std::lround(x0));
+            const int y = static_cast<int>(std::lround(y0));
+            const int ow = std::min(static_cast<int>(std::lround(w)), targetWidth - x);
+            const int oh = std::min(static_cast<int>(std::lround(h)), targetHeight - y);
+            render::upscale::prepare(*g_device, *picture.texture, srcWidth, srcHeight, x, y, ow, oh, slot, up);
+        }
+
         // The bound pass's target is targetWidth x targetHeight; the src region is shown at display aspect `aspect`
         // inside the game's frame (fitRect)
         void drawPicture(const Picture &picture, int srcWidth, int srcHeight, float aspect, int targetWidth, int targetHeight,
-                         float frameAspect = 0.0f)
+                         float frameAspect = 0.0f, const render::upscale::Prepared *up = nullptr)
         {
             if (!picture.texture || srcWidth <= 0 || srcHeight <= 0 || targetWidth <= 0 || targetHeight <= 0 || aspect <= 0.0f)
                 return;
+            const float exposure = g_postProcessEnabled.load(std::memory_order_relaxed)
+                                       ? static_cast<float>(g_exposurePercent.load(std::memory_order_relaxed)) / 100.0f
+                                       : 1.0f;
+            if (up && up->texture)
+            {
+                render::upscale::draw(*g_device, *up, targetWidth, targetHeight, exposure);
+                return;
+            }
             float x0 = 0.0f, y0 = 0.0f, w = 0.0f, h = 0.0f;
             fitRect(aspect, frameAspect, static_cast<float>(targetWidth), static_cast<float>(targetHeight), x0, y0, w, h);
             auto ndcX = [&](float px) { return px / targetWidth * 2.0f - 1.0f; };
             auto ndcY = [&](float py) { return 1.0f - py / targetHeight * 2.0f; };
             const rhi::TextureDesc &td = picture.texture->desc();
-            const float exposure = g_postProcessEnabled.load(std::memory_order_relaxed)
-                                       ? static_cast<float>(g_exposurePercent.load(std::memory_order_relaxed)) / 100.0f
-                                       : 1.0f;
             const Params params{{ndcX(x0), ndcY(y0), ndcX(x0 + w), ndcY(y0 + h)},
                                 {static_cast<float>(srcWidth) / td.width, static_cast<float>(srcHeight) / td.height},
                                 exposure,
@@ -176,6 +199,7 @@ namespace present
 
     void shutdown()
     {
+        render::upscale::shutdown();
         if (g_ui)
             g_ui->shutdown();
         g_ui.reset();
@@ -254,11 +278,14 @@ namespace present
             g_device->resize(static_cast<uint32_t>(windowWidth), static_cast<uint32_t>(windowHeight));
         uint32_t w = 0, h = 0;
         g_device->backbufferSize(w, h);
+        render::upscale::Prepared up;
+        prepareUpscale(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect,
+                       render::upscale::Slot::Window, up);
         rhi::PassDesc pass;
         pass.clearColor = true;
         pass.name = "window";
         g_device->beginPass(pass);
-        drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect);
+        drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
         uiRender(ImGui::GetDrawData());
         g_device->endPass();
     }
@@ -328,12 +355,14 @@ namespace present
             if (!g_captureTarget)
                 return false;
         }
+        render::upscale::Prepared up;
+        prepareUpscale(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, render::upscale::Slot::Capture, up);
         rhi::PassDesc pass;
         pass.color = g_captureTarget.get();
         pass.clearColor = true;
         pass.name = "capture";
         g_device->beginPass(pass);
-        drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect);
+        drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
         if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
         {
             ImDrawData scaled = *data; // the window's UI, stretched to the capture size

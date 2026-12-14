@@ -90,6 +90,9 @@ function(vcs_shader source entry profile name header)
 endfunction()
 vcs_shader(shaders/present.hlsl vs_main vs_5_0 kPresentVS present_vs.h)
 vcs_shader(shaders/present.hlsl ps_main ps_5_0 kPresentPS present_ps.h)
+vcs_shader(shaders/upscale.hlsl vs_main vs_5_0 kUpscaleVS upscale_vs.h)
+vcs_shader(shaders/upscale.hlsl ps_easu ps_5_0 kUpscaleEasuPS upscale_easu_ps.h)
+vcs_shader(shaders/upscale.hlsl ps_rcas ps_5_0 kUpscaleRcasPS upscale_rcas_ps.h)
 vcs_shader(shaders/gs_draw.hlsl vs_main vs_5_0 kGsDrawVS gs_draw_vs.h)
 vcs_shader(shaders/gs_draw.hlsl vs_world vs_5_0 kGsWorldVS gs_world_vs.h)
 vcs_shader(shaders/gs_draw.hlsl vs_lit vs_5_0 kGsLitVS gs_lit_vs.h)
@@ -135,6 +138,8 @@ vcs_shader(shaders/gpu_cull.hlsl cs_update_vis cs_5_1 kGpuUpdateVisCS gpu_update
 add_library(vcs_render STATIC
     presenter.cpp
     gs_shaders.cpp
+    upscaler.cpp
+    upscale_shaders.cpp
     ui_renderer.cpp
     texture_replacements.cpp
     ${VCS_SHADER_HEADERS}
