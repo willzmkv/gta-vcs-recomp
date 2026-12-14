@@ -1468,3 +1468,27 @@ Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`). Addresses
 | `bench_avenue.py` (`3840x2160`, unrestricted `101 peds`, `53 <200m`) | Vulkan | `14.16 ms` (`70.6 fps`, `>25ms 214`, `2026-11-27`) / `13.46 ms` (`74.3 fps`, `>25ms 23`, `2026-11-28`) | **`9.61 ms`** (**`104.1 fps`**, `game=8.26`, `host=1.53`, `p99=13.5`, **`>25ms=0`, `>33ms=0`**) | Across `11,006` frames |
 | Standing spots (`havana` / `police` / `avenue`, `VCS_FPS=100`, `VCS_TIMING=1`) | Vulkan | — | **`99.9` / `99.9` / `99.6 fps`** (`game 7.24 / 6.24 / 8.39 ms`, `>20ms=0/1/0`) | Stable ~`100 fps` lock |
 | Correctness gates (`VCS_SELFTEST=1 PS2X_RHI_DEBUG=1`, Hi-Z freeze, `scenes.py compare`, `cutscene_check.py`, `hdworld_missions.py`, `*_VERIFY=1`) | D3D12 + Vulkan 1.4 | — | **`0` selftest failures, `8/8` scenes, `6/6` missions, `PASS` cutscene/Hi-Z, `0` parity diffs (`col`/`rwframe`/`spheretest`/`vu0`/`rsl`)** | Isolated `VCS_NATIVE_RSL_RENDER_VERIFY=1` (`vcs_rsl_render_native.cpp` untouched): `760/2.88M` diffs |
+
+---
+
+## 2026-12-14 — Frente 2: Port de Arquitetura GS / Sync / Vulkan Cache / VU1 Untimed / `register_split` / FSR 1 (`Tasks 2.1`–`2.7`)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`, commit `a95a72c`). Ports completos das Tasks `2.1`–`2.7` do Master Plan (`docs/superpowers/plans/2026-12-13-sa-improvements-master-plan.md`):
+- **Task 2.1:** deduplicação de texturas independente de `tbp0` (`VCS_TEXKEY_ANYADDR`), preservação de origem `m_uploadAtOrigin` (`VCS_TEXKEY_ORIGIN`), AF somente em 3D (`VCS_ANISO_3D`) e mips `TEX1` em 3D (`VCS_TEX1_MIPS`).
+- **Task 2.2:** contenção `RenderWorker ↔ GsStage` (`PS2X_GS_BATCH=32`, `PS2X_GS_HOLD=32`, cache lines 64B, `producerWaitingFrame`).
+- **Task 2.3:** elimina fences síncronos em `sceGsSyncPath` (`addIoReadAtPc` para `VIF1_STAT`/`GIF_STAT`, fila postada `addIoStorePostedAtPc`, espaço rápido `PS2_FAST_RAM` de 128 MB em `ps2_memory`).
+- **Task 2.4:** deduplicação de present (`ps2ShouldPresentHostTick` incluindo VSync, `VCS_PRESENT_DEDUP_MS=50`, `PS2X_PRESENT_REPEAT_MS=8`) e `VkPipelineCache` persistente (`vk_pipelines.bin`) + submit antecipado Vulkan.
+- **Task 2.5:** compilação de programas VU1 untimed (`vcs_hle_untimed.cpp`, `ERLENG`/`ESADD` host, CFG MAC backward BFS, `MAX`/`MINI` raw-bit).
+- **Task 2.6:** `[general].register_split = 10` em `game/vcs/{overrides,vcs}.toml` (10 partes `~1.20 MB` fora de unity + `PREPEND` no `ps2xRuntime`).
+- **Task 2.7:** upscaling espacial FSR 1 (EASU 12-tap + RCAS 5-tap + `exposure^2`) em D3D11/D3D12/Vulkan e `display.render_pct` (`100/85/77/67/59/50`, `Off` / `100%` por padrão).
+
+### Exit Gate ThinLTO (post-`a95a72c`)
+
+| Medição (`vcs.exe --opt lto`) | Backend / Config | Resultado Observado | Notas |
+|---|---|---|---|
+| `tools/cruise.py run` (`8330 frames`, `138.9 s`) | D3D12, `60 fps` cap | **`60.0 fps`**, `p50 16.7`, `p99 17.0`, `p99.9 18.2`, `max 39.8 ms`, `hitches 3` | **`0/344` (`5+`)**, **`0/114` (`20+`)**, **`0/41` (`50+`)** frames `>20 ms` em rajadas de textura (`decode 0.0–0.3`, `create 0.0 ms`, `112.1 tex/s`) |
+| `tools/bench.py` (`6` cenários) | D3D12, `60 fps` | **`60.0 fps`** em todos (`fortbaxter game 4.0`, `city_575_175 5.5` / `2204 draws`, `drive 7.5` / `3573 draws`) | `worker 1.1–6.3 ms`, `render 0.3–1.1 ms` |
+| `tools/bench_avenue.py --rounds 2` (`4K`, card `user`, pop irrestrita) | Vulkan 1.4 | `frame 16.54 ms`, **`game 8.04 ms`**, `host 16.54 ms`, `p99 21.3 ms`, `>25ms 0`, `>33ms 0` | `84 peds` (`40 <200m`), `vcs.ini` `display.scale=0` (`3840x2160` nativo) |
+| `bench_avenue.py` A/B (`VCS_FPS=0 VCS_VSYNC=0`, `4K`, 1 round) | Vulkan vs D3D12 | Vulkan `frame 16.53` (**`game 8.13`**, `>33ms 0`) / D3D12 `frame 16.81` (**`game 8.33`**, `>33ms 0`) | Host limitado pelo pass de pixel em `3840x2160` nativo |
+| `bench_avenue.py` A/B FSR 1 (`4K`, `VCS_UPSCALE=1`, `VCS_RENDER_PCT=100,67`) | Vulkan 1.4 (`100%` bypass vs `67% -> 4K`) | `100%`: `frame 16.82 ms` (`59.5 fps`, `game 8.76`, `host 16.61`, `p99 22.3`, `>25ms 26`, `>33ms 7`) → **`67%` FSR 1: `frame 10.99 ms` (`91.0 fps`, `game 9.61`, `host 1.66`, `p99 15.8`, `>25ms 4`, `>33ms 1`)** | **`2573x1447 -> 3840x2160` (`+53%` fps / `-34.7%` frame time)** com `93 peds` (`47 <200m`) |
+| Portões de corretude (`--opt lto`) | D3D11 + D3D12 + Vulkan + Null | **`0` falhas selftest (4 backends)**, **`8/8` scenes (Vulkan e D3D12)**, **`6/6` `hdworld_missions`**, **`96/96` `controls_check`**, **`40/40` `menu_check`**, `cutscene_check` `PASS`, `saves.py` `ok`, `check_upscale` `PASS` (3 backends + lock) | `recompile.py --check` current; `vu1_recomp.py --self-test` ok |
