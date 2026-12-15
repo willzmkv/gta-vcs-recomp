@@ -4,9 +4,12 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_host_std.h"
+#include "util/env.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +64,22 @@ namespace vcs::carcam
         bool g_carcamOn = true;
         bool g_bmxCamOn = true;
         std::atomic<float> g_delay{1.5f};
+        std::atomic<bool> g_steady{false};
+        // [vcs][sa] CARAIM / CARAIM2 heading carry & return between FollowVehicle and drive-by / mounted aim.
+        std::atomic<bool> g_carAimCarry{true};
+        std::atomic<bool> g_carAimReturn{true};
+        std::atomic<uint32_t> g_carAimReturned{0};
+        float g_lastFwdYaw = 0.0f;
+        int64_t g_lastFwdNs = 0;
+        bool g_retPending = false;
+        float g_retFwdYaw = 0.0f;
+        int64_t g_retNs = 0;
+        constexpr int64_t kCarAimReturnMs = 500;
+
+        int64_t nowNs()
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow().time_since_epoch()).count();
+        }
 
         // game thread
         enum class State
@@ -229,6 +248,15 @@ namespace vcs::carcam
                 if (!usable)
                     return;
             }
+            // [vcs][sa] CARAIM: remember current FollowVehicle forward heading for any drive-by aim that follows.
+            {
+                const float fx = rdf(cam + 0x10u), fy = rdf(cam + 0x14u);
+                if (std::isfinite(fx) && std::isfinite(fy) && (fx * fx + fy * fy) > 1e-4f)
+                {
+                    g_lastFwdYaw = std::atan2(fy, fx);
+                    g_lastFwdNs = nowNs();
+                }
+            }
 
             const float step = rdf(kTimeStep);
             const float dt = std::clamp(step, 0.0f, 5.0f) / 50.0f;
@@ -243,6 +271,24 @@ namespace vcs::carcam
             // bike moved along its lean by the update, which is measured from the last one)
             const float p[3] = {rdf(cam + kCamTarget) + moved[0], rdf(cam + kCamTarget + 4) + moved[1],
                                 rdf(cam + kCamTarget + 8) + moved[2]};
+
+            // [vcs][sa] CARAIM2: on first FollowVehicle update after drive-by/mounted aim, preserve the aim heading.
+            if (g_retPending)
+            {
+                g_retPending = false;
+                if (g_carAimReturn.load(std::memory_order_relaxed) &&
+                    nowNs() - g_retNs < kCarAimReturnMs * 1000000ll)
+                {
+                    const float targetBeta = wrap(g_retFwdYaw + 3.14159265f);
+                    const float delta = std::remainder(targetBeta - rdf(cam + kCamBeta), kTwoPi);
+                    if (g_state != State::Hold)
+                        g_pitch = pitchOf(cam + kCamPoints[0], p);
+                    setState(State::Hold);
+                    g_idle = 0.0f;
+                    turnCamera(cam, p, delta, 0.0f);
+                    g_carAimReturned.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
 
             if (turn != 0.0f || tilt != 0.0f)
             {
@@ -261,7 +307,7 @@ namespace vcs::carcam
             else if (g_state == State::Hold)
             {
                 g_idle += dt;
-                const float delay = g_delay.load(std::memory_order_relaxed);
+                const float delay = g_steady.load(std::memory_order_relaxed) ? -1.0f : g_delay.load(std::memory_order_relaxed);
                 if (delay >= 0.0f && g_idle >= delay)
                 {
                     setState(State::Return);
@@ -355,6 +401,8 @@ namespace vcs::carcam
         if (!g_orig)
             return;
         runtime.replaceFunction(kFollowCar, &followCar);
+        g_carAimCarry.store(vcs_env::defaultOn("VCS_CARAIM_CARRY"), std::memory_order_relaxed);
+        g_carAimReturn.store(vcs_env::defaultOn("VCS_CARAIM_RETURN"), std::memory_order_relaxed);
         if (g_carcamOn)
         {
             g_installed = true;
@@ -362,6 +410,18 @@ namespace vcs::carcam
             ps2control::addCommand("carcam", [](const std::string &, ps2control::Reply reply) {
                 static const char *const names[] = {"idle", "hold", "return"};
                 reply(std::string("ok state=") + names[g_stateShown.load(std::memory_order_relaxed)]);
+            });
+            ps2control::addCommand("caraim", [](const std::string &args, ps2control::Reply reply) {
+                if (args == "0" || args == "1")
+                    g_carAimCarry.store(args[0] == '1', std::memory_order_relaxed);
+                else if (args == "ret 0" || args == "ret 1")
+                    g_carAimReturn.store(args[4] == '1', std::memory_order_relaxed);
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "ok carry=%d return=%d returned=%u",
+                              g_carAimCarry.load(std::memory_order_relaxed) ? 1 : 0,
+                              g_carAimReturn.load(std::memory_order_relaxed) ? 1 : 0,
+                              g_carAimReturned.load(std::memory_order_relaxed));
+                reply(buf);
             });
         }
     }
@@ -377,4 +437,25 @@ namespace vcs::carcam
     void stickMoved() { g_stick = true; }
 
     void setReturnDelay(float seconds) { g_delay.store(seconds, std::memory_order_relaxed); }
+
+    void setSteady(bool on) { g_steady.store(on, std::memory_order_relaxed); }
+
+    bool recentHeading(float &forwardYaw, int64_t maxAgeMs)
+    {
+        if (!g_carAimCarry.load(std::memory_order_relaxed) || g_lastFwdNs == 0)
+            return false;
+        if (nowNs() - g_lastFwdNs >= maxAgeMs * 1000000ll)
+            return false;
+        forwardYaw = g_lastFwdYaw;
+        return true;
+    }
+
+    void returnFromAim(float forwardYaw)
+    {
+        if (!g_carAimReturn.load(std::memory_order_relaxed) || !std::isfinite(forwardYaw))
+            return;
+        g_retFwdYaw = forwardYaw;
+        g_retNs = nowNs();
+        g_retPending = true;
+    }
 }

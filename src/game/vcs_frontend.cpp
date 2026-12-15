@@ -20,6 +20,7 @@
 // the Im2D primitives drawn inside it make up its box, in the 640x448 picture (what the player sees, text widths and
 // alignment included). The map is panned by its own offset (+0xE4 / +0xE8, menu units).
 #include "game/vcs_frontend.h"
+#include "util/env.h"
 
 #include "game/vcs_stream.h"
 #include "platform/platform.h"
@@ -63,12 +64,13 @@ namespace vcs::frontend
 
         // the pad word as game/vcs_input.cpp builds it (pressed = 1)
         constexpr uint16_t kUp = 0x0010, kRight = 0x0020, kDown = 0x0040, kLeft = 0x0080, kL1 = 0x0400, kR1 = 0x0800,
-                           kTriangle = 0x1000, kCross = 0x4000;
+                           kTriangle = 0x1000, kCross = 0x4000, kSquare = 0x8000;
         constexpr uint16_t kDirButton[4] = {kLeft, kRight, kUp, kDown}; // the menu's directions 0..3
         constexpr int kSelectList = 4;
 
         uint8_t *g_rdram = nullptr;
-        bool g_mouseOn = true; // VCS_MENU_MOUSE
+        bool g_mouseOn = true;  // VCS_MENU_MOUSE
+        bool g_mapClick = true; // VCS_MAP_CLICK (click on pause map -> center + pulse Square waypoint)
 
         bool inRam(uint32_t a, uint32_t n = 4) { return a >= 0x100000u && (a & kRamMask) + n <= 0x02000000u; }
         uint32_t rd32(uint32_t a)
@@ -439,6 +441,9 @@ namespace vcs::frontend
             bool cursorKnown = false;
             float cx = 0.0f, cy = 0.0f; // the cursor at the last frame
             uint32_t dragSlider = 0, dragMap = 0;
+            bool mapPressed = false;
+            float mapPressX = 0.0f, mapPressY = 0.0f;
+            float mapDragAccum = 0.0f;
             bool publishedOpen = true; // "menustate" last said the menu is open
         } g;
 
@@ -705,6 +710,8 @@ namespace vcs::frontend
                 g.taps.clear();
                 g.rest = false;
                 g.dragSlider = g.dragMap = 0;
+                g.mapPressed = false;
+                g.mapDragAccum = 0.0f;
                 g.escArmed = g.enterArmed = false;
                 g.cursorKnown = false;
                 if (!m.open)
@@ -750,7 +757,34 @@ namespace vcs::frontend
             if (g_mouseOn && !user && !sticks && !hold)
             {
                 if (!left)
+                {
+                    // [vcs][sa] Short left click (< 4 px total travel) on the pause map centers on the clicked spot
+                    // and pulses Square (kSquare = 0x8000) to place/toggle the waypoint (VCS_MAP_CLICK=0 disables).
+                    if (g.mapPressed && g_mapClick && g.dragMap && g.dragMap == m.focused && focusClass == kMap &&
+                        g.mapDragAccum < 4.0f)
+                    {
+                        if (const Drawn *map = drawn(m.focused); map && map->box.any())
+                        {
+                            float ux = 1.0f, uy = 1.0f;
+                            unitsPerPixel(m.active, ux, uy);
+                            const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
+                            if (std::isfinite(reach) && reach < 2000.0f)
+                            {
+                                const float centerX = (map->box.x0 + map->box.x1) * 0.5f;
+                                const float centerY = (map->box.y0 + map->box.y1) * 0.5f;
+                                float nx = 240.0f, ny = 114.0f;
+                                computeMapClickOffset(rdf(g.dragMap + 0xE4), rdf(g.dragMap + 0xE8), g.mapPressX,
+                                                      g.mapPressY, centerX, centerY, ux, uy, reach, nx, ny);
+                                wrf(g.dragMap + 0xE4, nx);
+                                wrf(g.dragMap + 0xE8, ny);
+                                g.taps.push_back({kSquare, 2});
+                            }
+                        }
+                    }
+                    g.mapPressed = false;
+                    g.mapDragAccum = 0.0f;
                     g.dragSlider = g.dragMap = 0;
+                }
                 // pointing at an item gives it the focus (on the tab bar: shows its page, as the D-pad does)
                 if (moved && !left && !right && g.goal.act == Goal::Go)
                     if (const uint32_t item = hit(m.active, x, y); item && item != m.focused && item != g.goal.item)
@@ -762,7 +796,13 @@ namespace vcs::frontend
                     g.heldFrames = 0;
                     const Drawn *map = focusClass == kMap ? drawn(m.focused) : nullptr;
                     if (map && map->box.contains(x, y, 0.0f))
-                        g.dragMap = m.focused; // dragged: the map moves with the cursor
+                    {
+                        g.dragMap = m.focused; // dragged: the map moves with the cursor; short click: waypoint
+                        g.mapPressed = true;
+                        g.mapPressX = x;
+                        g.mapPressY = y;
+                        g.mapDragAccum = 0.0f;
+                    }
                     else if (const uint32_t item = hit(m.active, x, y))
                     {
                         g.goal = clickGoal(m.active, item, x);
@@ -784,15 +824,19 @@ namespace vcs::frontend
                         g.goal.level = level;
                 if (left && g.dragMap && g.dragMap == m.focused && (dx != 0.0f || dy != 0.0f))
                 {
-                    // in the range the D-pad scrolls it: the offset from the middle (240, 114) at most the zoom (+0xF0)
-                    // over its smallest (+0x104) - measured at three zooms; past it the game draws the map wrong
-                    float ux = 1.0f, uy = 1.0f;
-                    unitsPerPixel(m.active, ux, uy);
-                    const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
-                    if (std::isfinite(reach) && reach < 2000.0f)
+                    g.mapDragAccum += std::fabs(dx) + std::fabs(dy);
+                    if (!g_mapClick || g.mapDragAccum >= 4.0f)
                     {
-                        wrf(g.dragMap + 0xE4, std::clamp(rdf(g.dragMap + 0xE4) + dx * ux, 240.0f - reach, 240.0f + reach));
-                        wrf(g.dragMap + 0xE8, std::clamp(rdf(g.dragMap + 0xE8) + dy * uy, 114.0f - reach, 114.0f + reach));
+                        // in the range the D-pad scrolls it: the offset from the middle (240, 114) at most the zoom (+0xF0)
+                        // over its smallest (+0x104) - measured at three zooms; past it the game draws the map wrong
+                        float ux = 1.0f, uy = 1.0f;
+                        unitsPerPixel(m.active, ux, uy);
+                        const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
+                        if (std::isfinite(reach) && reach < 2000.0f)
+                        {
+                            wrf(g.dragMap + 0xE4, std::clamp(rdf(g.dragMap + 0xE4) + dx * ux, 240.0f - reach, 240.0f + reach));
+                            wrf(g.dragMap + 0xE8, std::clamp(rdf(g.dragMap + 0xE8) + dy * uy, 114.0f - reach, 114.0f + reach));
+                        }
                     }
                 }
                 if (rightPress && over)
@@ -1135,6 +1179,7 @@ namespace vcs::frontend
         g_tabsSpacingEnabled = !(tabsEnv && tabsEnv[0] == '0');
         const char *env = std::getenv("VCS_MENU_MOUSE");
         g_mouseOn = !(env && env[0] == '0');
+        g_mapClick = vcs_env::defaultOn("VCS_MAP_CLICK");
         const char *hide = std::getenv("VCS_HIDE_WIDESCREEN"), *wide = std::getenv("VCS_WIDESCREEN");
         g_hideWidescreen = !(hide && hide[0] == '0') && !(wide && *wide && *wide != '0');
         if (g_mouseOn)
@@ -1187,5 +1232,13 @@ namespace vcs::frontend
                 return reply("error usage: menumouse <x> <y> | menumouse window <x> <y> | menumouse off");
             reply("ok");
         });
+    }
+
+    void computeMapClickOffset(float curX, float curY, float clickX, float clickY, float centerX, float centerY,
+                               float ux, float uy, float reach, float &outX, float &outY) noexcept
+    {
+        const float r = std::max(0.0f, reach);
+        outX = std::clamp(curX + (centerX - clickX) * ux, 240.0f - r, 240.0f + r);
+        outY = std::clamp(curY + (centerY - clickY) * uy, 114.0f - r, 114.0f + r);
     }
 }

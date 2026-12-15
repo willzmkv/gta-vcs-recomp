@@ -33,8 +33,11 @@ namespace present
         std::unique_ptr<rhi::Buffer> g_params;
         std::unique_ptr<rhi::Sampler> g_nearest, g_linear;
         std::unique_ptr<rhi::Texture> g_captureTarget;
+        std::unique_ptr<rhi::Texture> g_grabTarget; // present::grab (gameplay recording)
         std::unique_ptr<rhi::Texture> g_lumaTarget; // frameLuma
         std::vector<uint8_t> g_captureRgba;
+        const void *g_captureHidden = nullptr;
+        FrameHook g_frameHook = nullptr;
         // Dear ImGui: the backend's own renderer (D3D11) or render::UiRenderer through the RHI (Vulkan)
         std::unique_ptr<render::UiRenderer> g_ui;
 
@@ -204,7 +207,10 @@ namespace present
             g_ui->shutdown();
         g_ui.reset();
         g_captureTarget.reset();
+        g_grabTarget.reset();
         g_lumaTarget.reset();
+        g_captureHidden = nullptr;
+        g_frameHook = nullptr;
         g_pipeline.reset();
         g_params.reset();
         g_nearest.reset();
@@ -288,6 +294,8 @@ namespace present
         drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
         uiRender(ImGui::GetDrawData());
         g_device->endPass();
+        if (g_frameHook)
+            g_frameHook(picture, srcWidth, srcHeight, aspect, frameAspect);
     }
 
     rhi::Device::PresentMode g_presentMode = rhi::Device::PresentMode::Immediate;
@@ -338,38 +346,72 @@ namespace present
         return true;
     }
 
+    namespace
+    {
+        bool renderCapture(std::unique_ptr<rhi::Texture> &target, const char *name, const Picture &picture, int srcWidth,
+                           int srcHeight, float aspect, int width, int height, float frameAspect)
+        {
+            if (width <= 0 || height <= 0)
+                return false;
+            if (!target || target->desc().width != static_cast<uint32_t>(width) ||
+                target->desc().height != static_cast<uint32_t>(height))
+            {
+                rhi::TextureDesc desc;
+                desc.width = static_cast<uint32_t>(width);
+                desc.height = static_cast<uint32_t>(height);
+                desc.usage = rhi::UsageRenderTarget | rhi::UsageSampled;
+                desc.name = name;
+                target = g_device->createTexture(desc);
+                if (!target)
+                    return false;
+            }
+            render::upscale::Prepared up;
+            prepareUpscale(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, render::upscale::Slot::Capture, up);
+            rhi::PassDesc pass;
+            pass.color = target.get();
+            pass.clearColor = true;
+            pass.name = name;
+            g_device->beginPass(pass);
+            drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
+            if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
+            {
+                ImDrawData scaled = *data; // the window's UI, stretched to the capture size
+                scaled.FramebufferScale = ImVec2(width / data->DisplaySize.x, height / data->DisplaySize.y);
+                if (g_captureHidden)
+                {
+                    for (int i = 0; i < scaled.CmdLists.Size; ++i)
+                        if (scaled.CmdLists[i] == g_captureHidden)
+                        {
+                            scaled.TotalVtxCount -= scaled.CmdLists[i]->VtxBuffer.Size;
+                            scaled.TotalIdxCount -= scaled.CmdLists[i]->IdxBuffer.Size;
+                            scaled.CmdLists.erase(scaled.CmdLists.Data + i);
+                            scaled.CmdListsCount = scaled.CmdLists.Size;
+                            break;
+                        }
+                }
+                uiRender(&scaled);
+            }
+            g_device->endPass();
+            return true;
+        }
+    } // namespace
+
+    void setCaptureHiddenList(const void *drawList) { g_captureHidden = drawList; }
+    void setFrameHook(FrameHook hook) { g_frameHook = hook; }
+
+    std::shared_ptr<rhi::Readback> grab(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height,
+                                        float frameAspect)
+    {
+        if (!renderCapture(g_grabTarget, "record", picture, srcWidth, srcHeight, aspect, width, height, frameAspect))
+            return nullptr;
+        return g_device->readTextureAsync(*g_grabTarget, 0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+
     bool capture(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height, std::vector<uint8_t> &rgb,
                  float frameAspect)
     {
-        if (width <= 0 || height <= 0)
+        if (!renderCapture(g_captureTarget, "capture", picture, srcWidth, srcHeight, aspect, width, height, frameAspect))
             return false;
-        if (!g_captureTarget || g_captureTarget->desc().width != static_cast<uint32_t>(width) ||
-            g_captureTarget->desc().height != static_cast<uint32_t>(height))
-        {
-            rhi::TextureDesc desc;
-            desc.width = static_cast<uint32_t>(width);
-            desc.height = static_cast<uint32_t>(height);
-            desc.usage = rhi::UsageRenderTarget | rhi::UsageSampled;
-            desc.name = "capture";
-            g_captureTarget = g_device->createTexture(desc);
-            if (!g_captureTarget)
-                return false;
-        }
-        render::upscale::Prepared up;
-        prepareUpscale(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, render::upscale::Slot::Capture, up);
-        rhi::PassDesc pass;
-        pass.color = g_captureTarget.get();
-        pass.clearColor = true;
-        pass.name = "capture";
-        g_device->beginPass(pass);
-        drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
-        if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
-        {
-            ImDrawData scaled = *data; // the window's UI, stretched to the capture size
-            scaled.FramebufferScale = ImVec2(width / data->DisplaySize.x, height / data->DisplaySize.y);
-            uiRender(&scaled);
-        }
-        g_device->endPass();
         g_captureRgba.resize(static_cast<size_t>(width) * height * 4);
         if (!g_device->readTexture(*g_captureTarget, 0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
                                    g_captureRgba.data()))

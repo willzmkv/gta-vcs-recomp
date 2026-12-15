@@ -69,6 +69,18 @@ namespace rhi
         TextureDesc m_desc;
     };
 
+    // [vcs][sa] Device::readTextureAsync's result: RGBA8 rows top-down, rowPitch() bytes apart, valid once done().
+    class Readback
+    {
+    public:
+        virtual ~Readback() = default;
+        virtual bool done() const = 0;
+        virtual bool failed() const { return false; }
+        virtual const uint8_t *data() const = 0;
+        virtual uint32_t rowPitch() const = 0;
+        uint32_t width = 0, height = 0;
+    };
+
     enum class BufferUsage : uint8_t
     {
         Vertex = 1u << 0,
@@ -365,6 +377,10 @@ namespace rhi
         // Waits for the GPU and copies a region out (RGBA8 / R32F only). Slow: screenshots, dumps, tests.
         virtual bool readTexture(Texture &texture, uint32_t x, uint32_t y, uint32_t width, uint32_t height, void *out,
                                  uint32_t rowPitch = 0) = 0;
+        // [vcs][sa] Asynchronous RGBA8 texture readback (D3D12 submits without GPU wait; other backends fall back to
+        // synchronous readTexture in rhi.cpp). Safe to poll done() and read data() from a worker thread once done().
+        virtual std::shared_ptr<Readback> readTextureAsync(Texture &texture, uint32_t x, uint32_t y, uint32_t width,
+                                                           uint32_t height);
         virtual void copyTexture(Texture &dst, uint32_t dstX, uint32_t dstY, Texture &src, uint32_t srcX, uint32_t srcY,
                                  uint32_t width, uint32_t height) = 0;
         // a multisampled texture averaged into a single-sampled one of the same size and format

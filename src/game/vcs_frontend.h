@@ -38,4 +38,9 @@ namespace vcs::frontend
     // Game thread, inside a 2D draw: the menu item being drawn (its draw entered at a higher stack pointer than `sp`, the
     // caller's), 0 outside one or with the menu's mouse off (VCS_MENU_MOUSE=0). The button prompts' help-bar buttons.
     uint32_t drawingItem(uint32_t sp);
+
+    // Pure map click-to-waypoint helper (tested in selftest.cpp): converts a click at (clickX, clickY) inside a map box
+    // centered at (centerX, centerY) into clamped (map+0xE4, map+0xE8) offset around (240, 114) within +-reach.
+    void computeMapClickOffset(float curX, float curY, float clickX, float clickY, float centerX, float centerY,
+                               float ux, float uy, float reach, float &outX, float &outY) noexcept;
 }

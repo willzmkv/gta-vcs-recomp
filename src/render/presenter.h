@@ -9,6 +9,7 @@
 namespace rhi
 {
     class Device;
+    class Readback;
     class Texture;
 }
 
@@ -62,6 +63,17 @@ namespace present
     // The same picture and Dear ImGui output (scaled) rendered off-screen at width x height; RGB rows top-down.
     bool capture(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height, std::vector<uint8_t> &rgb,
                  float frameAspect = 0.0f);
+
+    // [vcs][sa] Gameplay recording (game/vcs_record.h): capture()'s picture drawn into the recording target at
+    // width x height and copied out asynchronously (rhi::Device::readTextureAsync). Null on failure.
+    std::shared_ptr<rhi::Readback> grab(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height,
+                                        float frameAspect = 0.0f);
+    // [vcs][sa] A Dear ImGui ImDrawList* excluded from captures/grabs/screenshots while still drawn in the window
+    // (e.g. the recording indicator). Main thread, set each frame it is drawn (nullptr = none).
+    void setCaptureHiddenList(const void *drawList);
+    // [vcs][sa] Hook invoked on the main thread right after drawWindow() finishes its backbuffer pass (before present()).
+    using FrameHook = void (*)(const Picture &picture, int srcWidth, int srcHeight, float aspect, float frameAspect);
+    void setFrameHook(FrameHook hook);
 
     // Where a picture of display aspect `aspect` goes in a width x height target: as large as fits inside the game's
     // frame - the target letterboxed at frameAspect (0: the whole target) - and centred. A 4:3 menu in a 32:9 game on a

@@ -2,10 +2,51 @@
 // mouse camera and vibration - all turned into the one DualShock 2 the game reads.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 class PS2Runtime;
 
 namespace vcs::input
 {
+    // [vcs][sa] Exponential mouse count smoother for slow pans at >100 Hz (VCS_MOUSE_SMOOTH=0 disables,
+    // VCS_MOUSE_SMOOTH_MS=<ms> sets fixed tau). Conserves total counts and flushes sub-0.05 slivers when still.
+    struct MouseSmoother
+    {
+        float qx = 0.0f, qy = 0.0f;
+        float dtAvg = 8.33f;
+
+        void step(float &px, float &py, float dtMs, bool enabled, float fixedMs) noexcept
+        {
+            const bool moved = (px != 0.0f || py != 0.0f);
+            dtMs = std::clamp(dtMs, 0.5f, 100.0f);
+            dtAvg += 0.1f * (std::min(dtMs, 50.0f) - dtAvg);
+            if (!enabled)
+            {
+                px += qx;
+                py += qy;
+                qx = qy = 0.0f;
+                return;
+            }
+            const float tau = fixedMs > 0.0f ? fixedMs : std::clamp(dtAvg, 1.0f, 10.0f);
+            qx += px;
+            qy += py;
+            const float take = 1.0f - std::exp(-dtMs / tau);
+            px = qx * take;
+            py = qy * take;
+            qx -= px;
+            qy -= py;
+            if (!moved && std::fabs(qx) < 0.05f && std::fabs(qy) < 0.05f)
+            {
+                px += qx;
+                py += qy;
+                qx = qy = 0.0f;
+            }
+        }
+
+        void clear() noexcept { qx = qy = 0.0f; }
+    };
     // The settings of the "Keyboard & mouse" and "Gamepad" pages (settings/settings.h), the menu keys included.
     void registerSettings();
 
@@ -21,6 +62,7 @@ namespace vcs::input
 
     // Game thread, at each game frame: holds the game while it is paused in the background.
     void holdInBackground(PS2Runtime *runtime);
+    bool backgroundPaused() noexcept;
 
     // Stops any vibration now (the game paused in the background).
     void stopVibration();

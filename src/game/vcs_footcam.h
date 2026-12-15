@@ -13,4 +13,10 @@ namespace vcs::footcam
 
     // Right stick or camera keys moved this frame -> yield to the game's own follow camera.
     void stickMoved();
+
+    // Steady camera (controls.steady_camera): keeps auto-swing suppressed even on gamepad.
+    void setSteady(bool on);
+
+    // Wall-collision direction stabilization (VCS_CAM_COLAIM=0 disables).
+    void setColAim(bool on);
 }

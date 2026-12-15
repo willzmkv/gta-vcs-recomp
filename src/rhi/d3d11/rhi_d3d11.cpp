@@ -360,6 +360,12 @@ namespace rhi
                 adapter->GetDesc(&adapterDesc);
                 m_adapterName = narrow(adapterDesc.Description);
                 m_videoMemory = adapterDesc.DedicatedVideoMemory;
+                if (desc.offscreen)
+                {
+                    m_width = std::max(1u, desc.width);
+                    m_height = std::max(1u, desc.height);
+                    return true;
+                }
                 if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))))
                 {
                     error = "no IDXGIFactory2";
@@ -1040,6 +1046,12 @@ namespace rhi
             {
                 if (!width || !height || (width == m_width && height == m_height))
                     return;
+                if (!m_swapchain)
+                {
+                    m_width = width;
+                    m_height = height;
+                    return;
+                }
                 m_context->OMSetRenderTargets(0, nullptr, nullptr);
                 m_backRtv.Reset();
                 m_context->Flush();
@@ -1056,6 +1068,12 @@ namespace rhi
 
             void present(PresentMode mode) override
             {
+                if (!m_swapchain)
+                {
+                    m_context->Flush();
+                    drainDebugMessages();
+                    return;
+                }
                 const bool tearing = mode == PresentMode::Tearing && (m_swapFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
                 const HRESULT hr = m_swapchain->Present(mode == PresentMode::Vsync ? 1u : 0u, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
                 if ((hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) && !m_lostReported)

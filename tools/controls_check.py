@@ -121,10 +121,19 @@ class Check:
             trig = (press("a"), press("x"))
             g.cmd("gamepad rt 1")
             rt = self.pad()["buttons"]
+            g.cmd("gamepad rt 0.5")
+            rt_half = self.pad()
             g.cmd("gamepad rt 0")
+            g.cmd("gamepad lt 0.5")
+            lt_half = self.pad()
+            g.cmd("gamepad lt 0")
             g.wait_frames(3)
             self.ok("Drive with the triggers: the pad's Cross / Square do not drive, R2 does", trig == (R1, 0) and rt == CROSS,
                     "cross %04x square %04x r2 %04x" % (trig + (rt,)))
+            self.ok("Analog trigger pressure: half RT/LT gives ~128 on Cross/Square",
+                    rt_half["buttons"] == CROSS and 120 <= rt_half.get("pcross", 0) <= 136 and
+                    lt_half["buttons"] == SQUARE and 120 <= lt_half.get("psquare", 0) <= 136,
+                    "rt=%s lt=%s" % (rt_half, lt_half))
             sides = (press("lb"), press("rb"))
             self.ok("GTA V buttons: L1 / R1 look left / right", sides == (L2, R2), "l1 %04x r1 %04x" % sides)
             # Drive with the triggers alone: the D-pad looks left / right and, down, behind
@@ -1436,6 +1445,18 @@ class Check:
             self.ok("screenshot key", saved is not None and len(pngs) == 1 and p["buttons"] == 0 and
                     os.path.getsize(os.path.join(shots, pngs[0])) > 10000,
                     "%s, %s, pad %s" % (saved.group(0) if saved else "no [screenshot] line", pngs, p))
+
+            # Task 4.1: mousecap & toolkeys control telemetry (hidden mode stays uncaptured, Chord mode labels Ctrl+Shift+F8)
+            mc = g.cmd("mousecap")
+            self.ok("mousecap state machine reports uncaptured in hidden run",
+                    "want=0" in mc and "captured=0" in mc, mc)
+            tk0 = g.cmd("toolkeys")
+            self.setting("controls.tool_keys", 1)
+            tk1 = g.cmd("toolkeys")
+            self.setting("controls.tool_keys", 2)
+            self.ok("toolkeys switches Plain <-> Chord",
+                    "mode=2" in tk0 and "screenshot=F8/" in tk0 and "mode=1" in tk1 and "screenshot=Ctrl+Shift+F8/" in tk1,
+                    "plain=[%s] chord=[%s]" % (tk0, tk1))
 
             # the settings menu's pages
             for page in ("Display", "Graphics", "Audio", "Game", "Keyboard", "Gamepad", "Enhancements", "Advanced"):

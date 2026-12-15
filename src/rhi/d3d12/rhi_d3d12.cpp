@@ -1340,6 +1340,86 @@ namespace rhi
                 return true;
             }
 
+            // [vcs][sa] Zero-stall asynchronous RGBA8 texture readback on D3D12: copies into a persistently mapped
+            // D3D12_HEAP_TYPE_READBACK buffer on m_cmd and stamps targetFence when submit() signals m_fence.
+            struct DxReadback final : Readback
+            {
+                ComPtr<ID3D12Resource> buffer;
+                ComPtr<ID3D12Fence> fence;
+                uint8_t *mapped = nullptr;
+                uint32_t pitch = 0;
+                std::atomic<uint64_t> targetFence{0};
+
+                ~DxReadback() override
+                {
+                    const uint64_t f = targetFence.load(std::memory_order_acquire);
+                    if (f != 0u && fence && fence->GetCompletedValue() < f)
+                    {
+                        if (HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr))
+                        {
+                            if (SUCCEEDED(fence->SetEventOnCompletion(f, ev)))
+                                WaitForSingleObject(ev, 5000);
+                            CloseHandle(ev);
+                        }
+                    }
+                    if (buffer && mapped)
+                    {
+                        const D3D12_RANGE none{0, 0};
+                        buffer->Unmap(0, &none);
+                        mapped = nullptr;
+                    }
+                }
+                bool done() const override
+                {
+                    const uint64_t f = targetFence.load(std::memory_order_acquire);
+                    return f != 0u && fence && fence->GetCompletedValue() >= f;
+                }
+                const uint8_t *data() const override { return mapped; }
+                uint32_t rowPitch() const override { return pitch; }
+            };
+
+            std::shared_ptr<Readback> readTextureAsync(Texture &texture, uint32_t x, uint32_t y, uint32_t width,
+                                                       uint32_t height) override
+            {
+                auto &t = static_cast<DxTexture &>(texture);
+                if (!width || !height || t.samples != 1u || !m_recording || !m_cmd || !m_fence)
+                    return Device::readTextureAsync(texture, x, y, width, height);
+                if (x + width > t.desc().width || y + height > t.desc().height)
+                    return nullptr;
+                const UINT64 pitch = alignUp(UINT64(width) * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                const UINT64 bytes = pitch * height;
+                const D3D12_HEAP_PROPERTIES props = heapProps(D3D12_HEAP_TYPE_READBACK);
+                const D3D12_RESOURCE_DESC bd = bufferDesc(bytes);
+                auto rb = std::make_shared<DxReadback>();
+                if (FAILED(m_core->device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &bd,
+                                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                   IID_PPV_ARGS(&rb->buffer))))
+                    return nullptr;
+                void *ptr = nullptr;
+                if (FAILED(rb->buffer->Map(0, nullptr, &ptr)))
+                    return nullptr;
+                rb->width = width;
+                rb->height = height;
+                rb->pitch = static_cast<uint32_t>(pitch);
+                rb->mapped = static_cast<uint8_t *>(ptr);
+                rb->fence = m_fence;
+
+                endPassInternal();
+                transition(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                flushBarriers();
+                D3D12_TEXTURE_COPY_LOCATION dst{rb->buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                dst.PlacedFootprint.Offset = 0;
+                dst.PlacedFootprint.Footprint = {t.format, width, height, 1, static_cast<UINT>(pitch)};
+                D3D12_TEXTURE_COPY_LOCATION src{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                src.SubresourceIndex = 0;
+                const D3D12_BOX box{x, y, 0, x + width, y + height, 1};
+                m_cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+                transition(t, homeState(t));
+                flushBarriers();
+                m_pendingReadbacks.push_back(rb);
+                return rb;
+            }
+
             void copyTexture(Texture &dst, uint32_t dstX, uint32_t dstY, Texture &src, uint32_t srcX, uint32_t srcY, uint32_t width,
                              uint32_t height) override
             {
@@ -2806,10 +2886,14 @@ namespace rhi
                 m_queue->ExecuteCommandLists(1, lists);
                 ++m_submitSerial; // buffers decay back to D3D12_RESOURCE_STATE_COMMON across ExecuteCommandLists
                 m_freeLists.push_back(std::move(m_cmd));
-                if (final)
+                if (final || !m_pendingReadbacks.empty())
                 {
                     m_queue->Signal(m_fence.Get(), ++m_fenceValue);
-                    frame().fence = m_fenceValue;
+                    if (final)
+                        frame().fence = m_fenceValue;
+                    for (auto &rb : m_pendingReadbacks)
+                        rb->targetFence.store(m_fenceValue, std::memory_order_release);
+                    m_pendingReadbacks.clear();
                 }
                 m_recording = false;
             }
@@ -4141,6 +4225,7 @@ namespace rhi
             D3D12_GPU_VIRTUAL_ADDRESS m_zeroVa = 0;
             ComPtr<ID3D12Resource> m_readback; // readTexture's
             UINT64 m_readbackSize = 0;
+            std::vector<std::shared_ptr<DxReadback>> m_pendingReadbacks; // readTextureAsync's
 
             FrameSlot m_frames[kFrames];
             uint64_t m_frameSerial = 0;

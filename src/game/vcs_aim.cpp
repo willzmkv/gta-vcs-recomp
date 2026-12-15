@@ -1,6 +1,8 @@
 // See vcs_aim.h and game-internals.md 12c.
 #include "game/vcs_aim.h"
 
+#include "game/vcs_carcam.h"
+#include "game/vcs_overlaysync.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
@@ -364,6 +366,7 @@ namespace vcs::aim
                         wr32(at, std::min(rd32(at), g_blendMs));
             }
             g_origCamera(rdram, ctx, runtime);
+            vcs::overlaysync::recordCameraFrame(rdram);
         }
 
         // Does the ped's weapon let him move while aiming (FUN_001F1698, a0 the ped)? CCamera::CamControl asks when the
@@ -517,8 +520,12 @@ namespace vcs::aim
             {
                 if (g_state == State::Active)
                     stop("a script's free aim");
-                // aim where the camera looks, level
-                g_yaw = std::atan2(rdf(cam + 0x14), rdf(cam + 0x10));
+                // aim where the camera looks, level (CARAIM: prefer recent FollowVehicle heading if available)
+                float carryYaw = 0.0f;
+                if (car && carcam::recentHeading(carryYaw, 1500))
+                    g_yaw = carryYaw;
+                else
+                    g_yaw = std::atan2(rdf(cam + 0x14), rdf(cam + 0x10));
                 g_pitch = 0.0f;
                 g_dummy = rd32(ped + kPedTarget);
                 g_state = State::Script;
@@ -605,6 +612,9 @@ namespace vcs::aim
             return mounted(ped, in);
         if (g_state == State::Script || g_state == State::Mounted)
         {
+            // [vcs][sa] CARAIM2: hand the aim heading back to FollowVehicle when leaving vehicle drive-by/mounted aim.
+            if (ped && rd32(ped + kPedVehicle) != 0u)
+                carcam::returnFromAim(g_yaw);
             std::fprintf(stderr, g_state == State::Script ? "[aim] the game's free aim off\n" : "[aim] the gun on a vehicle off\n");
             g_state = State::Idle;
             g_active = false;
@@ -639,6 +649,9 @@ namespace vcs::aim
         }
         switch (g_state)
         {
+        case State::Script:
+        case State::Mounted:
+            return out;
         case State::Released:
             g_wait -= ps2Step;
             if (g_wait <= 0.0f)

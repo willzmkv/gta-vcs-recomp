@@ -5,8 +5,11 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
+#include "util/env.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,7 +44,10 @@ namespace vcs::footcam
 
         // Game thread state
         std::atomic<bool> g_enabled{true};
+        std::atomic<bool> g_steady{false};
+        std::atomic<bool> g_colAim{true};
         std::atomic<bool> g_stick{false};
+        std::atomic<uint64_t> g_colAligned{0};
 
         uint32_t g_frame = 0;
         float g_lastTarget[3] = {};
@@ -104,6 +110,7 @@ namespace vcs::footcam
                 g_lastTarget[i] = p;
             }
 
+            const bool steady = g_steady.load(std::memory_order_relaxed);
             const uint32_t ped = rd32(kPlayerPed);
             if (cam != kCams + g_rdram[kActiveCam] * kCamSize ||
                 (rd32(cam) & 0xFFFFu) != kModeFollowPed ||
@@ -111,7 +118,7 @@ namespace vcs::footcam
                 rd32(cam + kCamRestart) != 0 ||
                 rd32(kBehindPlayer) != 0 || rd32(kInFrontOfPlayer) != 0 ||
                 rd32(kLooksAtPlayer) != 1 ||
-                !g_enabled.load(std::memory_order_relaxed) ||
+                (!g_enabled.load(std::memory_order_relaxed) && !steady) ||
                 rd16(kPad0 + 0x96u) != 0 ||
                 rd32(kCamStickLocked) != 0 || g_rdram[kUserPause] ||
                 g_rdram[kCodePause] || rd16(kPad0 + 0xAu) != 0 || stick || gap)
@@ -126,6 +133,25 @@ namespace vcs::footcam
             for (uint32_t off : kCamPoints)
                 for (int i = 0; i < 3; ++i)
                     wrf(cam + off + i * 4, rdf(cam + off + i * 4) + moved[i]);
+            // [vcs][sa] VCS_CAM_COLAIM: keep Source (+0x20) aligned along the wanted (beta, alpha) direction at the
+            // same target distance before FollowPed's collision test to stop high-FPS wall "breathing".
+            if (g_colAim.load(std::memory_order_relaxed))
+            {
+                const float alpha = rdf(cam + 0x78u);
+                const float beta = rdf(cam + 0x7Cu);
+                const float tx = rdf(target), ty = rdf(target + 4u), tz = rdf(target + 8u);
+                const float sx = rdf(cam + 0x20u), sy = rdf(cam + 0x24u), sz = rdf(cam + 0x28u);
+                const float dx = sx - tx, dy = sy - ty, dz = sz - tz;
+                const float dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (std::isfinite(alpha) && std::isfinite(beta) && std::isfinite(dl) && dl > 0.1f && dl < 25.0f)
+                {
+                    const float ca = std::cos(alpha);
+                    wrf(cam + 0x20u, tx + dl * ca * std::cos(beta));
+                    wrf(cam + 0x24u, ty + dl * ca * std::sin(beta));
+                    wrf(cam + 0x28u, tz - dl * std::sin(alpha));
+                    g_colAligned.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             wrf(cam + kCamHeadingSpeed, 0.0f);
             wrf(cam + kCamPitchSpeed, 0.0f);
             wr32(kCentring, 0);
@@ -146,6 +172,7 @@ namespace vcs::footcam
             std::fprintf(stderr, "[footcam] off (VCS_FOOTCAM=0)\n");
             return;
         }
+        g_colAim.store(vcs_env::defaultOn("VCS_CAM_COLAIM"), std::memory_order_relaxed);
         g_origCamera = runtime.lookupFunction(kFollowPed);
         if (!g_origCamera)
         {
@@ -155,14 +182,28 @@ namespace vcs::footcam
         runtime.replaceFunction(kFollowPed, &followPed);
         g_installed = true;
         ps2control::addCommand("footcam", [](const std::string &, ps2control::Reply reply) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "ok enabled=%d swingoff=%d",
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "ok enabled=%d steady=%d colaim=%d aligned=%llu swingoff=%d",
                           g_enabled.load(std::memory_order_relaxed) ? 1 : 0,
+                          g_steady.load(std::memory_order_relaxed) ? 1 : 0,
+                          g_colAim.load(std::memory_order_relaxed) ? 1 : 0,
+                          static_cast<unsigned long long>(g_colAligned.load(std::memory_order_relaxed)),
                           g_swingOff ? 1 : 0);
+            reply(buf);
+        });
+        ps2control::addCommand("camcol", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "0" || args == "1")
+                g_colAim.store(args[0] == '1', std::memory_order_relaxed);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "ok colaim=%d aligned=%llu",
+                          g_colAim.load(std::memory_order_relaxed) ? 1 : 0,
+                          static_cast<unsigned long long>(g_colAligned.load(std::memory_order_relaxed)));
             reply(buf);
         });
     }
 
     void enable(bool on) { g_enabled.store(on, std::memory_order_relaxed); }
     void stickMoved() { g_stick.store(true, std::memory_order_relaxed); }
+    void setSteady(bool on) { g_steady.store(on, std::memory_order_relaxed); }
+    void setColAim(bool on) { g_colAim.store(on, std::memory_order_relaxed); }
 }
