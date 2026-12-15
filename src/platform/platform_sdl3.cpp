@@ -1,5 +1,7 @@
 // SDL3 implementation of platform.h.
 #include "platform/platform.h"
+#include "platform/wheel_decode.h"
+#include "util/env.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -19,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace platform
@@ -87,6 +90,7 @@ namespace platform
         bool g_captured = false;
         std::mutex g_motionMutex;
         float g_motionX = 0.0f, g_motionY = 0.0f;
+        std::vector<std::string> g_droppedFiles;
         struct WheelPulses // one direction's notches, played out as short presses
         {
             int pending = 0;
@@ -94,6 +98,7 @@ namespace platform
             bool down = false;
         };
         WheelPulses g_wheel[2]; // up, down
+        wheeldecode::Decoder g_wheelDecoder; // [vcs][sa] fractional + Shift+X wheel decoder
         constexpr uint64_t kWheelHalfNs = 50000000ull;
 
         // vibration (gamepadRumble): wanted motor levels 0..65535, applied by pumpEvents
@@ -484,6 +489,26 @@ namespace platform
         SDL_Quit();
     }
 
+    void startQuitWatchdog(uint32_t timeoutMs)
+    {
+        if (const char *env = std::getenv("VCS_QUIT_WATCHDOG_MS"))
+        {
+            const int v = std::atoi(env);
+            if (v <= 0)
+                return;
+            timeoutMs = static_cast<uint32_t>(std::clamp(v, 250, 30000));
+        }
+        static std::atomic<bool> armed{false};
+        if (armed.exchange(true))
+            return;
+        std::thread([timeoutMs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
+            std::fprintf(stderr, "[platform] shutdown exceeded %u ms; forcing clean exit\n", timeoutMs);
+            std::fflush(stderr);
+            std::_Exit(0);
+        }).detach();
+    }
+
     bool ready() { return g_window != nullptr; }
 
     void *nativeWindow()
@@ -571,8 +596,12 @@ namespace platform
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
             {
-                const float y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-                const int notches = static_cast<int>(y > 0.0f ? std::ceil(y - 0.01f) : std::floor(y + 0.01f));
+                static const bool wheelShiftX = vcs_env::defaultOn("VCS_WHEEL_SHIFTX");
+                static const bool wheelAccum = vcs_env::defaultOn("VCS_WHEEL_ACCUM");
+                const bool shiftHeld = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                const int notches =
+                    g_wheelDecoder.decode(e.wheel.x, e.wheel.y, e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED, shiftHeld,
+                                          SDL_GetTicksNS(), wheelShiftX, wheelAccum);
                 if (notches != 0)
                 {
                     WheelPulses &p = g_wheel[notches > 0 ? 0 : 1];
@@ -586,6 +615,10 @@ namespace platform
                     SDL_SetWindowRelativeMouseMode(g_window, false);
                     g_captured = false;
                 }
+                break;
+            case SDL_EVENT_DROP_FILE:
+                if (e.drop.data && e.drop.data[0])
+                    g_droppedFiles.emplace_back(e.drop.data);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 openGamepad(e.gdevice.which);
@@ -747,6 +780,9 @@ namespace platform
         const uint64_t kPeriodNs = g_framePeriodNs.load(std::memory_order_relaxed);
         const uint64_t now = SDL_GetTicksNS();
         g_nextFrameNs = g_nextFrameNs ? g_nextFrameNs + kPeriodNs : now + kPeriodNs;
+        // Guard against runaway future target after sleep/clock jump (preserves g_atLead bool return).
+        if (g_nextFrameNs > now + kPeriodNs * 4u)
+            g_nextFrameNs = now + kPeriodNs;
         g_leadRan = false;
         g_slept = false;
         if (g_nextFrameNs < now)
@@ -1113,5 +1149,61 @@ namespace platform
     uint64_t framePeriodNs()
     {
         return g_framePeriodNs.load(std::memory_order_relaxed);
+    }
+
+    bool inflate(const uint8_t *data, size_t size, size_t limit, std::vector<uint8_t> &out)
+    {
+        out.clear();
+        if (!data && size > 0)
+            return false;
+        z_stream zs{};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
+            return false;
+        zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(data));
+        zs.avail_in = static_cast<uInt>(size);
+        out.resize(std::min<size_t>(limit, std::max<size_t>(size * 2u, 4096u)));
+        size_t total = 0;
+        int rc = Z_OK;
+        while (rc != Z_STREAM_END)
+        {
+            if (total == out.size())
+            {
+                if (out.size() >= limit)
+                {
+                    inflateEnd(&zs);
+                    out.clear();
+                    return false;
+                }
+                out.resize(std::min<size_t>(limit, out.size() * 2u));
+            }
+            zs.next_out = reinterpret_cast<Bytef *>(out.data() + total);
+            zs.avail_out = static_cast<uInt>(out.size() - total);
+            rc = ::inflate(&zs, Z_NO_FLUSH);
+            total = zs.total_out;
+            if (rc == Z_BUF_ERROR && zs.avail_out == 0 && out.size() < limit)
+                continue;
+            if (rc != Z_OK && rc != Z_STREAM_END)
+            {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+            if (rc == Z_OK && zs.avail_in == 0 && zs.avail_out > 0)
+            {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+        }
+        inflateEnd(&zs);
+        out.resize(total);
+        return true;
+    }
+
+    std::vector<std::string> takeDroppedFiles()
+    {
+        std::vector<std::string> out;
+        out.swap(g_droppedFiles);
+        return out;
     }
 }

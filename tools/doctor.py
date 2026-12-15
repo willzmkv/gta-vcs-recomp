@@ -292,6 +292,12 @@ def newest_input():
     return newest, which
 
 
+def not_game_changes(info):
+    """True when the recorded game_inputs hash still matches the working tree (only docs/launcher/tools changed)."""
+    recorded = (info or {}).get("game_inputs")
+    return bool(recorded) and recorded == tc.game_inputs_hash()
+
+
 def check_build(cpu_level=None):
     import recompile
     source = tc.source_version()
@@ -311,7 +317,7 @@ def check_build(cpu_level=None):
             reasons.append(why_recompile)
         if not info:
             reasons.append("no build/build_info.json (built before the launcher existed)")
-        elif info.get("source") != source:
+        elif info.get("source") != source and not not_game_changes(info):
             reasons.append("the source changed since the last build")
         else:
             stamp = recompile.read_stamp() or {}

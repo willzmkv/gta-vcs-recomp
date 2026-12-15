@@ -8,6 +8,7 @@
   `check_linux_deps()` lists the packages the build needs (docs/LINUX.md).
 """
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -181,6 +182,48 @@ def source_version():
     except OSError:
         pass
     return {"version": version, "commit": git_commit()}
+
+
+# [vcs][sa] Inputs that affect the compiled game executable (excluding docs/, launcher/, tools/).
+GAME_INPUTS = [
+    "src",
+    "third_party/PS2Recomp/ps2xRuntime",
+    "third_party/PS2Recomp/ps2xIOP",
+    "third_party/lua",
+    "third_party/audio_decoders",
+    "assets",
+    "CMakeLists.txt",
+]
+
+
+def game_inputs_hash():
+    """Deterministic SHA-256 of all source files that feed vcs.exe (Master Plan Task 6.4)."""
+    h = hashlib.sha256()
+    paths = []
+    for rel in GAME_INPUTS:
+        full = os.path.join(ROOT, rel)
+        if os.path.isfile(full):
+            paths.append((rel.replace(os.sep, "/"), full))
+        elif os.path.isdir(full):
+            for dirpath, dirnames, filenames in os.walk(full):
+                dirnames.sort()
+                for fn in sorted(filenames):
+                    if fn.endswith((".pyc", ".o", ".obj", ".pdb")):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    rp = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+                    paths.append((rp, fp))
+    paths.sort(key=lambda x: x[0])
+    for rp, fp in paths:
+        try:
+            with open(fp, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        h.update(rp.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256(data).digest())
+    return h.hexdigest()
 
 
 def git_commit():

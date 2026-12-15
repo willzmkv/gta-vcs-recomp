@@ -19,6 +19,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bugreport  # noqa: E402
 import toolchain as tc  # noqa: E402
 
 KEEP = 2 << 20
@@ -72,13 +73,29 @@ def main():
     files = [p for p in files if os.path.isfile(p)]
     doctor = subprocess.run(tc.PY + [tc.tool("doctor.py"), "--json"], capture_output=True, cwd=tc.ROOT,
                             encoding="utf-8", errors="replace")  # the tools print UTF-8 (toolchain)
+    homes, user = bugreport.env_rules()
+    iso_paths = []
+    ini_path = os.path.join(tc.BUILD, "vcs.ini")
+    if os.path.isfile(ini_path):
+        try:
+            with open(ini_path, "r", encoding="utf-8", errors="replace") as f:
+                iso_paths = bugreport.iso_paths_from_ini(f.read())
+        except OSError:
+            pass
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for path in files:
             # the build folder's files under build/ in the zip, wherever it is
             name = os.path.relpath(path, tc.BUILD) if os.path.normcase(path).startswith(os.path.normcase(tc.BUILD)) else None
-            z.writestr(("build/" + name if name else tc.show(path)).replace(os.sep, "/"), tail_bytes(path))
-        z.writestr("doctor.json", doctor.stdout or doctor.stderr)
-        z.writestr("system.json", json.dumps(system_info(), indent=1))
+            arc = ("build/" + name if name else tc.show(path)).replace(os.sep, "/")
+            if not bugreport.allowed_name(arc):
+                continue
+            raw_text = tail_bytes(path).decode("utf-8", errors="replace")
+            scrubbed = (bugreport.scrub_ini(raw_text, homes=homes, user=user, iso_paths=iso_paths)
+                        if arc.lower().endswith(".ini")
+                        else bugreport.scrub_text(raw_text, homes=homes, user=user, iso_paths=iso_paths))
+            z.writestr(arc, scrubbed.encode("utf-8"))
+        z.writestr("doctor.json", bugreport.scrub_text(doctor.stdout or doctor.stderr, homes=homes, user=user, iso_paths=iso_paths).encode("utf-8"))
+        z.writestr("system.json", bugreport.scrub_text(json.dumps(system_info(), indent=1), homes=homes, user=user, iso_paths=iso_paths).encode("utf-8"))
         z.writestr("source.json", json.dumps(tc.source_version(), indent=1))
     print("[report] %s (%d files): attach it to your bug report" % (out, len(files) + 3))
     tc.event(result="ok", path=os.path.abspath(out))

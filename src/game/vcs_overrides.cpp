@@ -16,6 +16,11 @@
 #include "game/vcs_driveby.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_loading.h"
+#include "game/vcs_physguard.h"
+#include "game/vcs_rwcheck.h"
+#include "game/vcs_spawnguard.h"
+#include "game/vcs_timecyc.h"
+#include "game/vcs_timing_scriptcam.h"
 #include "game/vcs_movie.h"
 #include "game/vcs_input.h"
 #include "game/vcs_volume.h"
@@ -583,9 +588,12 @@ namespace
             g_origRwFrameUpdate(rdram, ctx, runtime);
             return;
         }
-        auto runNative = [&](uint8_t *mem) -> bool {
+        const vcs_guest::ExtendedLayout ramLayout = vcs::rwcheck::activeGuestLayout();
+        auto runNative = [&](uint8_t *mem, uint32_t stepCap, uint32_t startDirty, bool allowNullParent) -> bool {
             if (root == 0u)
                 return true;
+            const bool loopGuard = vcs::rwcheck::loopGuardEnabled();
+            uint32_t visited = 0u;
             constexpr size_t kInlineCap = 64u;
             RwFrameItem localBuf[kInlineCap];
             size_t sp = 0;
@@ -603,7 +611,7 @@ namespace
                     g_rwFrameOverflow.push_back({n, d});
                 }
             };
-            push(root, rootDirty);
+            push(root, startDirty);
             while (useOverflow ? !g_rwFrameOverflow.empty() : (sp > 0))
             {
                 RwFrameItem cur;
@@ -617,8 +625,15 @@ namespace
                 uint32_t node = cur.node, pd = cur.dirty;
                 while (node != 0u)
                 {
-                    const uint32_t p = node & 0x1FFFFFFFu;
-                    if (p >= PS2_RAM_SIZE - 0xA0u)
+                    if (loopGuard && ++visited > stepCap)
+                    {
+                        if (useOverflow)
+                            g_rwFrameOverflow.clear();
+                        return false;
+                    }
+                    uint32_t p = 0u;
+                    if ((node & 3u) != 0u || !vcs_guest::unmaskRam(node, p) ||
+                        !vcs_guest::inRam(p, vcs::rwcheck::kRslNodeSize, ramLayout))
                     {
                         if (useOverflow)
                             g_rwFrameOverflow.clear();
@@ -630,15 +645,25 @@ namespace
                     {
                         uint32_t parent;
                         std::memcpy(&parent, mem + p + 4u, 4);
-                        const uint32_t parentM = (parent + 0x50u) & 0x1FFFFFFFu;
-                        if (parentM >= PS2_RAM_SIZE - 0x40u)
+                        uint32_t parentPhys = 0u;
+                        if (parent == 0u && allowNullParent)
+                        {
+                            // Sanitized node whose corrupt parent was cleared to 0: copy modelling -> ltm and continue.
+                            std::memcpy(mem + p + 0x50u, mem + p + 0x10u, 64u);
+                            mem[p + 3u] = static_cast<uint8_t>(flags & 0xFDu);
+                        }
+                        else if (parent == 0u || (parent & 3u) != 0u || !vcs_guest::unmaskRam(parent, parentPhys) ||
+                                 !vcs_guest::inRam(parentPhys, 0x90u, ramLayout))
                         {
                             if (useOverflow)
                                 g_rwFrameOverflow.clear();
                             return false;
                         }
-                        rwMatrixMulDirect(mem, p + 0x50u, p + 0x10u, parentM);
-                        mem[p + 3u] = static_cast<uint8_t>(flags & 0xFDu);
+                        else
+                        {
+                            rwMatrixMulDirect(mem, p + 0x50u, p + 0x10u, parentPhys + 0x50u);
+                            mem[p + 3u] = static_cast<uint8_t>(flags & 0xFDu);
+                        }
                     }
                     uint32_t child = 0u, sibling = 0u;
                     std::memcpy(&child, mem + p + 0x90u, 4);
@@ -685,7 +710,7 @@ namespace
             }
             const R5900Context savedCtx = *ctx;
             const uint32_t expectedRa = GPR_U32(ctx, 31);
-            const bool ok = runNative(rdram);
+            const bool ok = runNative(rdram, vcs::rwcheck::kFastStepCap, rootDirty, false);
             for (auto &s : snaps)
             {
                 std::memcpy(s.nativeAfter.data(), rdram + s.phys, 0x98);
@@ -721,8 +746,15 @@ namespace
                 std::fprintf(stderr, "[rwframe-verify] 0x1B4FB8 checked=%llu diffs=%llu\n", (unsigned long long)checked, (unsigned long long)diffs);
             return;
         }
-        if (!runNative(rdram))
+        if (!runNative(rdram, vcs::rwcheck::kFastStepCap, rootDirty, false))
         {
+            if (vcs::rwcheck::loopGuardEnabled())
+            {
+                if (vcs::rwcheck::sanitizeFrameUpdateAnomaly(rdram, root))
+                    (void)runNative(rdram, vcs::rwcheck::kMaxSanitizeNodes, rootDirty | 2u, true);
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
             g_origRwFrameUpdate(rdram, ctx, runtime);
             return;
         }
@@ -1920,7 +1952,7 @@ namespace
             if (g_origIdentity)
                 runtime.replaceFunction(0x003F9E50u, &identityMatrix);
         }
-        if (!std::getenv("VCS_NATIVE_RWFRAME") || std::getenv("VCS_NATIVE_RWFRAME")[0] != '0')
+        if (!vcs_env::off("VCS_NATIVE_RWFRAME"))
         {
             g_origRwMatrixMul = runtime.lookupFunction(0x002C0A40u);
             if (g_origRwMatrixMul)
@@ -1948,6 +1980,11 @@ namespace
                 runtime.replaceFunction(0x0039E050u, &transformPointsNative<0x0039E050u, &g_origXformE050>);
         }
         vcs::col::install(runtime);
+        vcs::physguard::install(runtime);  // physics NaN/Inf/bounds & sector/entry list cycle guard (game/vcs_physguard.h)
+        vcs::spawnguard::install(runtime); // CWorld::Add / CPhysical::Add vtable & AddPed args guard (after physguard & distance)
+        vcs::rwcheck::install(runtime);    // RSL hierarchy & RslObject ownership/delete guard (game/vcs_rwcheck.h)
+        vcs::timing_scriptcam::install(runtime); // high-uptime float32 spline clock guard (game/vcs_timing_scriptcam.h)
+        vcs::timecyc::install(runtime);          // timecycle +/-1 ULP flicker hysteresis guard (game/vcs_timecyc.h)
         vcs::rslnative::install(runtime); // before the RSL tools: they wrap whatever the flush is then
         vcs::rsltrace::install(runtime);
         vcs::rslshadow::install(runtime);

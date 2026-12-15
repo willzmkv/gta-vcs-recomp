@@ -37,6 +37,10 @@ namespace launcher
     void revealFile(const std::filesystem::path &file);  // the file manager with the file selected
     void openUrl(const std::string &url);
     void openFile(const std::filesystem::path &file);     // its default program (a log in a text editor)
+    // [vcs][sa] Copy UTF-8 text to the OS clipboard (Windows: CF_UNICODETEXT; Linux: wl-copy / xclip / xsel).
+    bool copyText(const std::string &utf8);
+    // [vcs][sa] OS UI language tag (e.g. "pt-BR", "en-US").
+    std::string systemLanguage();
     // Windows: a .lnk at `link`. Linux: a .desktop entry at `link` (its folder: the Desktop) and in the applications
     // menu, with the launcher's icon
     bool createShortcut(const std::filesystem::path &link, const std::filesystem::path &target,

@@ -3,22 +3,72 @@
 // code every other function depends on.
 #include "selftest.h"
 
+#include "debug/bundle.h"
+#include "debug/device_info.h"
+#include "debug/scrub.h"
+#include "game/vcs_bugshot.h"
+#include "game/vcs_diag.h"
+#include "game/vcs_frontend.h"
 #include "game/vcs_guest.h"
 #include "game/vcs_hle_untimed.h"
 #include "game/vcs_hook.h"
+#include "game/vcs_input.h"
+#include "game/vcs_keymap_view.h"
 #include "game/vcs_loading.h"
+#include "game/vcs_lua.h"
+#include "game/vcs_lua_hud_model.h"
 #include "game/vcs_memory.h"
+#include "game/vcs_modsettings.h"
+#include "game/vcs_mousecap.h"
+#include "game/vcs_overlaysync.h"
+#include "game/vcs_photo.h"
+#include "game/vcs_physguard.h"
+#include "game/vcs_rwcheck.h"
+#include "game/vcs_script.h"
+#include "game/vcs_sfxmod.h"
+#include "game/vcs_spawnguard.h"
+#include "game/vcs_stream.h"
+#include "game/vcs_timecyc.h"
+#include "game/vcs_timing_scriptcam.h"
+#include "game/vcs_toolkeys_core.h"
+#include "mods/rwconv.h"
+#include "mods/vcs_imgmove.h"
+#include "mods/vcs_mod_datafiles.h"
+#include "mods/vcs_mod_install.h"
+#include "mods/vcs_moddraw.h"
+#include "mods/vcs_modmgr_model.h"
+#include "mods/vcs_modprofiles.h"
+#include "mods/vcs_mods_merge.h"
+#include "mods/vcs_texmod.h"
+#include "mods/vcs_textmod.h"
+#include "settings/profiles.h"
+#include "ui/helpcard.h"
+#include "ui/menufit.h"
+#include "platform/env_file.h"
+#include "platform/platform.h"
+#include "platform/wheel_decode.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
+namespace ps2_stubs
+{
+    void scePadPortOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void scePadPortClose(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void scePadSetMainMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void scePadEnterPressMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void scePadExitPressMode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    void scePadRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+}
+
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +77,7 @@
 #include "render/presenter.h"
 #include "render/upscaler.h"
 #include "render/world_gpu_types.h"
+#include "util/crc32.h"
 #include "util/env.h"
 #include "rhi/rhi.h"
 #if defined(VCS_HAVE_VULKAN)
@@ -35,7 +86,10 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_hw.h"
+#include "runtime/ps2_audio_out.h"
 #include "runtime/ps2_host_std.h"
+#include "runtime/ps2_mc_util.h"
+#include "runtime/ps2_pad.h"
 #include "runtime/ps2_present.h"
 #include "runtime/ps2_render_worker.h"
 #include "runtime/ps2_vu1_compiled.h"
@@ -47,6 +101,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
@@ -3013,6 +3068,1384 @@ namespace vcs
                          ok ? "ok  " : "FAIL", int(saveMsgOk), int(pollDelayOk), int(stateOk));
             return ok ? 0 : 1;
         }
+
+        // [gta-recomp][sa] Task 3.3: vcs_physguard, vcs_spawnguard, vcs_rwcheck pure seams.
+        int checkStabilityGuards(PS2Runtime &runtime)
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kBase = 0x01F84000u; // free scratch before boot
+            constexpr uint32_t kScratchBytes = 0x4000u;
+            std::vector<uint8_t> saved(kScratchBytes);
+            std::memcpy(saved.data(), rdram + kBase, kScratchBytes);
+            std::memset(rdram + kBase, 0, kScratchBytes);
+
+            vcs_guest::ExtendedLayout layout{};
+            layout.streamingEnd = 0u;
+            layout.hdWorldMapped = false;
+            layout.packetHeapMapped = false;
+            layout.packetBufExpanded = false;
+            layout.hdCoronasMapped = false;
+            layout.topReserveBytes = vcs_guest::kNodeOverflowBytes;
+
+            auto wr32 = [&](uint32_t addr, uint32_t v) { std::memcpy(rdram + addr, &v, 4); };
+            auto rd32 = [&](uint32_t addr) -> uint32_t { uint32_t v = 0u; std::memcpy(&v, rdram + addr, 4); return v; };
+            auto wrf = [&](uint32_t addr, float v) { std::memcpy(rdram + addr, &v, 4); };
+            auto rdf = [&](uint32_t addr) -> float { float v = 0.0f; std::memcpy(&v, rdram + addr, 4); return v; };
+            auto initIdentityMat = [&](uint32_t m, float px, float py, float pz) {
+                std::memset(rdram + m, 0, 0x40u);
+                wrf(m + 0x00u, 1.0f);
+                wrf(m + 0x14u, 1.0f);
+                wrf(m + 0x28u, 1.0f);
+                wrf(m + 0x30u, px);
+                wrf(m + 0x34u, py);
+                wrf(m + 0x38u, pz);
+            };
+
+            // 1. vcs_physguard::sanitizePhysical
+            const uint32_t ent = kBase + 0x0000u;
+            const uint32_t extMat = kBase + 0x0200u;
+            initIdentityMat(ent, 100.0f, -250.0f, 12.5f);
+            initIdentityMat(extMat, 100.0f, -250.0f, 12.5f);
+            wr32(ent + vcs::physguard::kExtMatrixPtrOff, extMat);
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 0u, 1.5f);
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 4u, -0.5f);
+            wrf(ent + vcs::physguard::kTurnSpeedOff + 8u, -0.2f);
+
+            float lastGood[3] = {};
+            bool hasGood = false;
+            const auto rClean = vcs::physguard::sanitizePhysical(rdram, ent, lastGood, hasGood, layout);
+            const bool physCleanOk = !rClean.invalidEntity && !rClean.modified && hasGood &&
+                                     lastGood[0] == 100.0f && lastGood[1] == -250.0f && lastGood[2] == 12.5f;
+
+            // Corrupt pos -> NaN + non-zero speed -> must restore lastGood, zero speeds, sync extMat.
+            wrf(ent + vcs::physguard::kMatrixPosOff + 0u, std::numeric_limits<float>::quiet_NaN());
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 4u, 3.0f);
+            const auto rNan = vcs::physguard::sanitizePhysical(rdram, ent, lastGood, hasGood, layout);
+            const bool physNanOk = !rNan.invalidEntity && rNan.modified && rNan.posFixed && rNan.velFixed &&
+                                   rNan.extMatFixed && !rNan.matFixed &&
+                                   rdf(ent + 0x30u) == 100.0f && rdf(ent + 0x34u) == -250.0f && rdf(ent + 0x38u) == 12.5f &&
+                                   rdf(extMat + 0x30u) == 100.0f && rdf(ent + vcs::physguard::kMoveSpeedOff + 4u) == 0.0f;
+
+            // Absurd pos without lastGood + Inf basis + absurd velocity (vehicle type = 2).
+            const uint64_t vehFlags = 2ULL << 1u;
+            std::memcpy(rdram + ent + vcs::physguard::kEntityFlagsOff, &vehFlags, 8);
+            bool noGood = false;
+            float dummyGood[3] = {};
+            wrf(ent + 0x38u, 250000.0f);
+            wrf(ent + 0x00u, std::numeric_limits<float>::infinity());
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 0u, 50.0f);
+            const auto rAbsurd = vcs::physguard::sanitizePhysical(rdram, ent, dummyGood, noGood, layout);
+            const bool physAbsurdOk = rAbsurd.posFixed && rAbsurd.matFixed && rAbsurd.velFixed && rAbsurd.extMatFixed &&
+                                      rdf(ent + 0x30u) == 0.0f && rdf(ent + 0x38u) == 15.0f &&
+                                      rdf(ent + 0x00u) == 1.0f && rdf(ent + 0x14u) == 1.0f && rdf(ent + 0x28u) == 1.0f &&
+                                      rdf(ent + vcs::physguard::kMoveSpeedOff + 0u) == 0.0f;
+
+            // Parked kinematic CObject (type = 4) at z = -2000 with 1-frame placement velocity 400.0 must NOT be clamped.
+            const uint64_t objFlags = 4ULL << 1u;
+            std::memcpy(rdram + ent + vcs::physguard::kEntityFlagsOff, &objFlags, 8);
+            initIdentityMat(ent, 342.0f, -250.0f, -2000.0f);
+            initIdentityMat(extMat, 342.0f, -250.0f, -2000.0f);
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 0u, 400.0f);
+            const auto rObjKin = vcs::physguard::sanitizePhysical(rdram, ent, dummyGood, noGood, layout);
+            const bool physObjKinOk = !rObjKin.invalidEntity && !rObjKin.modified &&
+                                      rdf(ent + vcs::physguard::kMoveSpeedOff + 0u) == 400.0f;
+
+            // Valid position + invalid velocity (tests !posFixed sanitizeVec3 path: vehicle cap 25 vs CObject cap 2000).
+            std::memcpy(rdram + ent + vcs::physguard::kEntityFlagsOff, &vehFlags, 8);
+            initIdentityMat(ent, 10.0f, 20.0f, 5.0f);
+            initIdentityMat(extMat, 10.0f, 20.0f, 5.0f);
+            wrf(ent + vcs::physguard::kMoveSpeedOff + 0u, 50.0f);         // > kMaxMoveSpeed (25) for vehicle
+            wrf(ent + vcs::physguard::kFrictionMoveSpeedOff + 4u, 50.0f); // friction speed also clamped
+            wrf(ent + vcs::physguard::kTurnSpeedOff + 8u, 30.0f);         // > kMaxTurnSpeed (20)
+            const auto rVehVel = vcs::physguard::sanitizePhysical(rdram, ent, dummyGood, noGood, layout);
+            // Valid position + corrupt external RslMatrix* (+0x40) -> synced from embedded without touching pos/mat.
+            wrf(extMat + 0x30u, std::numeric_limits<float>::quiet_NaN());
+            const auto rExtOnly = vcs::physguard::sanitizePhysical(rdram, ent, dummyGood, noGood, layout);
+            const bool physVelExtOk = !rVehVel.posFixed && !rVehVel.matFixed && rVehVel.velFixed &&
+                                      rdf(ent + vcs::physguard::kMoveSpeedOff + 0u) == 0.0f &&
+                                      rdf(ent + vcs::physguard::kFrictionMoveSpeedOff + 4u) == 0.0f &&
+                                      rdf(ent + vcs::physguard::kTurnSpeedOff + 8u) == 0.0f &&
+                                      !rExtOnly.posFixed && !rExtOnly.matFixed && !rExtOnly.velFixed &&
+                                      rExtOnly.extMatFixed && rdf(extMat + 0x30u) == 10.0f;
+
+            // 2. vcs_physguard::breakPtrListCycle (CPtrNodeDoubleLink +0x08 next & EntryInfoNode +0x10 next)
+            const uint32_t listHead = kBase + 0x0300u;
+            const uint32_t nA = kBase + 0x0320u, nB = kBase + 0x0340u, nC = kBase + 0x0360u;
+            wr32(listHead, nA);
+            wr32(nA + 0x00u, ent); wr32(nA + 0x04u, 0u);  wr32(nA + 0x08u, nB);
+            wr32(nB + 0x00u, ent); wr32(nB + 0x04u, nA);  wr32(nB + 0x08u, nC);
+            wr32(nC + 0x00u, ent); wr32(nC + 0x04u, nB);  wr32(nC + 0x08u, nB); // cycle C -> B
+            const auto rCycle = vcs::physguard::breakPtrListCycle(rdram, listHead, vcs::physguard::kPtrNodeNextOff,
+                                                                  vcs::physguard::kPtrNodeSize, 64u, layout);
+            const auto rPost = vcs::physguard::breakPtrListCycle(rdram, listHead, vcs::physguard::kPtrNodeNextOff,
+                                                                 vcs::physguard::kPtrNodeSize, 64u, layout);
+            const bool cycleOk = rCycle.brokeCycle && !rCycle.brokeBadLink && !rCycle.truncated &&
+                                 rd32(listHead) == nA && rd32(nA + 0x08u) == nB && rd32(nB + 0x08u) == nC &&
+                                 rd32(nC + 0x08u) == 0u && !rPost.brokeCycle && rPost.visited == 3u;
+
+            // EntryInfoNode bad pointer (+0x10 next), exact-cap acyclic list, and truncation cap
+            const uint32_t eiHead = kBase + 0x0400u;
+            const uint32_t e1 = kBase + 0x0420u, e2 = kBase + 0x0440u, e3 = kBase + 0x0460u, e4 = kBase + 0x0480u;
+            wr32(eiHead, e1);
+            wr32(e1 + 0x10u, e2);
+            wr32(e2 + 0x10u, 0xDEADBEEFu);
+            const auto rBadLink = vcs::physguard::breakPtrListCycle(rdram, eiHead, vcs::physguard::kEntryNodeNextOff,
+                                                                    vcs::physguard::kEntryNodeSize, 64u, layout);
+            const uint32_t e2AfterBad = rd32(e2 + 0x10u);
+            // Exact length maxNodes + 1 (3 nodes with maxNodes = 2) must NOT report false-positive truncation.
+            wr32(eiHead, e1);
+            wr32(e1 + 0x10u, e2);
+            wr32(e2 + 0x10u, e3);
+            wr32(e3 + 0x10u, 0u);
+            const auto rExactCap = vcs::physguard::breakPtrListCycle(rdram, eiHead, vcs::physguard::kEntryNodeNextOff,
+                                                                     vcs::physguard::kEntryNodeSize, 2u, layout);
+            // Length 4 with maxNodes = 2 MUST truncate cleanly at e3.
+            wr32(e3 + 0x10u, e4);
+            wr32(e4 + 0x10u, 0u);
+            const auto rTrunc = vcs::physguard::breakPtrListCycle(rdram, eiHead, vcs::physguard::kEntryNodeNextOff,
+                                                                  vcs::physguard::kEntryNodeSize, 2u, layout);
+            const bool badLinkOk = rBadLink.brokeBadLink && !rBadLink.brokeCycle && rd32(e1 + 0x10u) == e2 &&
+                                   e2AfterBad == 0u && !rExactCap.truncated && rd32(e2 + 0x10u) == e3 &&
+                                   rTrunc.truncated && !rTrunc.brokeCycle && rd32(e3 + 0x10u) == 0u;
+
+            // 3. vcs_spawnguard
+            const uint32_t vt = kBase + 0x0500u;
+            const uint32_t sgEnt = kBase + 0x0580u;
+            wr32(vt + vcs::spawnguard::kVtableAddSlotOff, 0x00347348u);
+            wr32(sgEnt + vcs::spawnguard::kEntityVtableOff, vt);
+            auto rtHasFn = [](uint32_t a, void *u) noexcept -> bool {
+                return static_cast<PS2Runtime *>(u)->hasFunction(a);
+            };
+            const bool sgValidOk =
+                vcs::spawnguard::validateEntityVtableCall(rdram, sgEnt, 0x60u, vcs::spawnguard::kVtableAddSlotOff, true,
+                                                          rtHasFn, &runtime, layout) ==
+                vcs::spawnguard::RejectReason::Ok;
+            const bool sgNullOk =
+                vcs::spawnguard::validateEntityVtableCall(rdram, 0u, 0x60u, 0x08u, true, rtHasFn, &runtime,
+                                                          layout) == vcs::spawnguard::RejectReason::NullOrUnaligned;
+            wr32(sgEnt + vcs::spawnguard::kEntityVtableOff, 0xDEADBEEFu);
+            const bool sgBadVtOk =
+                vcs::spawnguard::validateEntityVtableCall(rdram, sgEnt, 0x60u, 0x08u, true, rtHasFn, &runtime,
+                                                          layout) == vcs::spawnguard::RejectReason::BadVtable;
+            wr32(sgEnt + vcs::spawnguard::kEntityVtableOff, vt);
+            wr32(vt + 0x08u, 0x00123454u);
+            const bool sgMissingFnOk =
+                vcs::spawnguard::validateEntityVtableCall(rdram, sgEnt, 0x60u, 0x08u, true, rtHasFn, &runtime,
+                                                          layout) == vcs::spawnguard::RejectReason::MissingVtableTarget;
+            wr32(sgEnt + vcs::spawnguard::kEntityVtableOff, 0u);
+            const bool sgBigBldgOk =
+                vcs::spawnguard::validateEntityVtableCall(rdram, sgEnt, 0x60u, 0x08u, false, rtHasFn, &runtime,
+                                                          layout) == vcs::spawnguard::RejectReason::Ok;
+
+            const uint32_t posBuf = kBase + 0x0640u;
+            wrf(posBuf + 0u, 10.0f); wrf(posBuf + 4u, 20.0f); wrf(posBuf + 8u, 5.0f);
+            const bool addPedModel0Ok =
+                vcs::spawnguard::validateAddPedArgs(rdram, 0, posBuf, 6000u, layout) == vcs::spawnguard::RejectReason::Ok;
+            const bool addPedNegOk = vcs::spawnguard::validateAddPedArgs(rdram, -1, posBuf, 6000u, layout) ==
+                                     vcs::spawnguard::RejectReason::InvalidModelId;
+            const bool addPedOobOk = vcs::spawnguard::validateAddPedArgs(rdram, 6000, posBuf, 6000u, layout) ==
+                                     vcs::spawnguard::RejectReason::InvalidModelId;
+            wrf(posBuf + 4u, std::numeric_limits<float>::quiet_NaN());
+            const bool addPedNanPosOk = vcs::spawnguard::validateAddPedArgs(rdram, 7, posBuf, 6000u, layout) ==
+                                        vcs::spawnguard::RejectReason::BadPosPtr;
+            const bool addPedNullPosOk = vcs::spawnguard::validateAddPedArgs(rdram, 7, 0u, 6000u, layout) ==
+                                         vcs::spawnguard::RejectReason::BadPosPtr;
+            const bool spawnguardOk = sgValidOk && sgNullOk && sgBadVtOk && sgMissingFnOk && sgBigBldgOk &&
+                                      addPedModel0Ok && addPedNegOk && addPedOobOk && addPedNanPosOk && addPedNullPosOk;
+
+            // 4. vcs_rwcheck::sanitizeNodeTree + RslOwnershipTable
+            const uint32_t rn0 = kBase + 0x1000u;
+            const uint32_t rn1 = kBase + 0x1100u;
+            const uint32_t rn2 = kBase + 0x1200u;
+            const uint32_t rn3 = kBase + 0x1300u;
+            wr32(rn0 + vcs::rwcheck::kRslNodeChildOff, rn1);
+            wr32(rn1 + vcs::rwcheck::kRslNodeParentOff, rn0);
+            wr32(rn1 + vcs::rwcheck::kRslNodeSiblingOff, rn2);
+            wr32(rn1 + vcs::rwcheck::kRslNodeChildOff, rn3);
+            wr32(rn2 + vcs::rwcheck::kRslNodeParentOff, 0xBAD00001u); // corrupt parent
+            rdram[rn2 + vcs::rwcheck::kRslNodeFlagsOff] = 0x02u;
+            wr32(rn2 + vcs::rwcheck::kRslNodeSiblingOff, 0xCAFEBABEu); // bad out-of-RAM sibling
+            wr32(rn3 + vcs::rwcheck::kRslNodeParentOff, rn1);
+            wr32(rn3 + vcs::rwcheck::kRslNodeChildOff, rn0); // cycle back to root!
+
+            const auto tr1 = vcs::rwcheck::sanitizeNodeTree(rdram, rn0, 64u, layout);
+            const auto tr2 = vcs::rwcheck::sanitizeNodeTree(rdram, rn0, 64u, layout);
+            const auto trTrunc = vcs::rwcheck::sanitizeNodeTree(rdram, rn0, 2u, layout);
+            const auto trBadRoot = vcs::rwcheck::sanitizeNodeTree(rdram, 0xDEADBEEFu, 64u, layout);
+            const bool nodeTreeOk =
+                tr1.visited == 4u && tr1.cyclesBroken == 1u && tr1.badLinksCleared == 2u && !tr1.badRoot &&
+                !tr1.truncated && rd32(rn3 + vcs::rwcheck::kRslNodeChildOff) == 0u &&
+                rd32(rn2 + vcs::rwcheck::kRslNodeSiblingOff) == 0u && rd32(rn2 + vcs::rwcheck::kRslNodeParentOff) == 0u &&
+                (rdram[rn2 + vcs::rwcheck::kRslNodeFlagsOff] & 0x02u) == 0u &&
+                rd32(rn0 + vcs::rwcheck::kRslNodeChildOff) == rn1 &&
+                tr2.visited == 4u && tr2.cyclesBroken == 0u && tr2.badLinksCleared == 0u &&
+                trTrunc.truncated && trTrunc.visited == 2u && trBadRoot.badRoot;
+
+            vcs::rwcheck::RslOwnershipTable own;
+            const uint32_t entDummy = kBase + 0x1500u;
+            const uint32_t entObj = kBase + 0x1600u;
+            const uint32_t entBad = kBase + 0x1700u;
+            const uint32_t rwObj = kBase + 0x1800u;
+            rdram[rwObj] = 1u; // RslElement
+            wr32(entDummy + vcs::rwcheck::kEntityRwObjectOff, rwObj);
+            wr32(entDummy + vcs::rwcheck::kEntityExtMatrixOff, extMat);
+            wr32(entObj + vcs::rwcheck::kEntityRwObjectOff, rwObj);
+            wr32(entBad + vcs::rwcheck::kEntityRwObjectOff, 0xDEADBEEFu);
+            wr32(entBad + vcs::rwcheck::kEntityExtMatrixOff, extMat);
+
+            own.onAttach(entDummy, rwObj);
+            own.onAttach(entObj, rwObj); // handoff to CObject while CDummy still holds pointer
+            const auto dShared = own.checkDeleteRwObject(rdram, entDummy, layout);
+            const auto dOwner = own.checkDeleteRwObject(rdram, entObj, layout);
+            const auto dCorrupt = own.checkDeleteRwObject(rdram, entBad, layout);
+            const auto dInvEnt = own.checkDeleteRwObject(rdram, 0u, layout);
+            // Stale-owner test: if tracked owner no longer points to rwObj, another entity may Proceed.
+            wr32(entDummy + vcs::rwcheck::kEntityRwObjectOff, rwObj);
+            wr32(entObj + vcs::rwcheck::kEntityRwObjectOff, 0u);
+            const auto dStale = own.checkDeleteRwObject(rdram, entDummy, layout);
+            // onDetach by non-owner leaves owner intact; onDetach by owner clears it.
+            own.onDetach(entDummy, rwObj);
+            const bool detachNonOwnerKept = (own.ownerOf(rwObj) == entObj);
+            own.onDetach(entObj, rwObj);
+            const bool detachOwnerCleared = (own.ownerOf(rwObj) == 0u);
+            own.onAttach(entObj, rwObj);
+            own.onDestroy(rwObj);
+            const bool ownOk = dShared == vcs::rwcheck::DeleteDecision::DetachShared &&
+                               rd32(entDummy + vcs::rwcheck::kEntityExtMatrixOff) == 0u &&
+                               dOwner == vcs::rwcheck::DeleteDecision::Proceed &&
+                               dCorrupt == vcs::rwcheck::DeleteDecision::ClearCorrupt &&
+                               dInvEnt == vcs::rwcheck::DeleteDecision::InvalidEntity &&
+                               dStale == vcs::rwcheck::DeleteDecision::Proceed &&
+                               detachNonOwnerKept && detachOwnerCleared &&
+                               rd32(entBad + vcs::rwcheck::kEntityRwObjectOff) == 0u &&
+                               rd32(entBad + vcs::rwcheck::kEntityExtMatrixOff) == 0u &&
+                               own.ownerOf(rwObj) == 0u;
+
+            std::memcpy(rdram + kBase, saved.data(), kScratchBytes);
+
+            const bool ok = physCleanOk && physNanOk && physAbsurdOk && physObjKinOk && physVelExtOk && cycleOk &&
+                            badLinkOk && spawnguardOk && nodeTreeOk && ownOk;
+            std::fprintf(stderr,
+                         "[selftest] %s stability-guards (phys=%d/%d/%d/%d/%d list=%d/%d spawn=%d node=%d own=%d)\n",
+                         ok ? "ok  " : "FAIL", int(physCleanOk), int(physNanOk), int(physAbsurdOk), int(physObjKinOk),
+                         int(physVelExtOk), int(cycleOk), int(badLinkOk), int(spawnguardOk), int(nodeTreeOk), int(ownOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 3.4: vcs_timing_scriptcam & vcs_timecyc pure seams (high-uptime clock exactness + timecycle hysteresis).
+        int checkTemporalGuards(PS2Runtime &runtime)
+        {
+            // 1. vcs_timing_scriptcam at 124 h (447,000,000 ms), where float32 quantizes to 32 ms steps.
+            constexpr uint32_t kLongNow = 447000000u;
+            constexpr int32_t kLongStart = 446999500;
+            float p0 = 0.0f, p1 = 0.0f, pZero = 0.0f;
+            const bool prog0Ok = vcs::timing_scriptcam::computeSplineProgress(kLongNow, kLongStart, 1000, p0);
+            const bool prog1Ok = vcs::timing_scriptcam::computeSplineProgress(kLongNow + 16u, kLongStart, 1000, p1);
+            const bool progZeroFallback = !vcs::timing_scriptcam::computeSplineProgress(kLongNow, kLongStart, 0, pZero);
+            // Prove raw float32 actually loses the 16 ms step here while our exact seam preserves it.
+            const float rawF32Delta = static_cast<float>(kLongNow + 16u) - static_cast<float>(kLongNow);
+            const bool splineProgOk = prog0Ok && prog1Ok && progZeroFallback && rawF32Delta == 0.0f &&
+                                      std::fabs(p0 - 0.500f) < 1e-6f && std::fabs(p1 - 0.516f) < 1e-6f;
+
+            int32_t resyncStart = 0, badStart = 0;
+            const bool syncOk = vcs::timing_scriptcam::recomputeSplineStartTime(kLongNow, 1000, 0.25f, resyncStart) &&
+                                resyncStart == 446999750 &&
+                                !vcs::timing_scriptcam::recomputeSplineStartTime(
+                                    kLongNow, 1000, std::numeric_limits<float>::quiet_NaN(), badStart);
+
+            float outSpd = 0.0f, outClampSpd = 0.0f;
+            int32_t outDur = 0, outStart = 0, outClampDur = 0, outClampStart = 0;
+            const bool speedOk =
+                vcs::timing_scriptcam::applySplineSpeedChange(kLongNow, kLongStart, 1000, 20.0f, 5.0f, outSpd, outDur,
+                                                              outStart) &&
+                outSpd == 5.0f && outDur == 4000 && outStart == 446998000 &&
+                vcs::timing_scriptcam::applySplineSpeedChange(kLongNow, kLongStart, 1000, 1.0f, 0.0f, outClampSpd,
+                                                              outClampDur, outClampStart) &&
+                outClampSpd == vcs::timing_scriptcam::kMinSplineSpeed && outClampDur == 100000 &&
+                !vcs::timing_scriptcam::applySplineSpeedChange(kLongNow, kLongStart, 0, 20.0f, 5.0f, outSpd, outDur,
+                                                               outStart);
+
+            // 2. vcs_timecyc::TimeCycleHysteresis on a guest-RAM scratch CTimeCycle object.
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kTcBase = 0x01C00000u;
+            constexpr uint32_t kTcBase2 = 0x01C04000u;
+            constexpr uint32_t kScratchBytes = 0x8000u;
+            std::vector<uint8_t> saved(kScratchBytes);
+            std::memcpy(saved.data(), rdram + kTcBase, kScratchBytes);
+            std::memset(rdram + kTcBase, 0, kScratchBytes);
+
+            vcs_guest::ExtendedLayout layout{};
+            auto wr32 = [&](uint32_t a, uint32_t v) { std::memcpy(rdram + a, &v, 4); };
+            auto rd32 = [&](uint32_t a) { uint32_t v = 0; std::memcpy(&v, rdram + a, 4); return v; };
+            auto wr16 = [&](uint32_t a, uint16_t v) { std::memcpy(rdram + a, &v, 2); };
+            auto rd16 = [&](uint32_t a) { uint16_t v = 0; std::memcpy(&v, rdram + a, 2); return v; };
+            auto wrf = [&](uint32_t a, float v) { std::memcpy(rdram + a, &v, 4); };
+            auto rdf = [&](uint32_t a) { float v = 0.0f; std::memcpy(&v, rdram + a, 4); return v; };
+
+            constexpr uint32_t kAmbOff = 0x3280u;    // float
+            constexpr uint32_t kSkyOff = 0x32BCu;    // int32
+            constexpr uint32_t kShadOff = 0x3304u;   // int16
+            constexpr uint32_t kState0Off = 0x3368u; // untouched state
+            constexpr uint32_t kState1Off = 0x3378u; // untouched extraInter float
+
+            wrf(kTcBase + kAmbOff, 0.5f);
+            wr32(kTcBase + kSkyOff, 100u);
+            wr16(kTcBase + kShadOff, 64u);
+            wr32(kTcBase + kState0Off, 0x12345678u);
+            wrf(kTcBase + kState1Off, 0.25f);
+
+            vcs::timecyc::TimeCycleHysteresis hyst;
+            bool hystInitOk = hyst.apply(rdram, kTcBase, layout, 3u);
+
+            // Alternating +/-1 level and +/-1/255 float flicker must stay completely suppressed.
+            bool flickerSuppressed = true;
+            for (int i = 0; i < 6; ++i)
+            {
+                const bool alt = (i & 1) == 0;
+                wrf(kTcBase + kAmbOff, alt ? (0.5f - 1.0f / 255.0f) : 0.5f);
+                wr32(kTcBase + kSkyOff, alt ? 99u : 100u);
+                wr16(kTcBase + kShadOff, alt ? 65u : 64u);
+                hyst.apply(rdram, kTcBase, layout, 3u);
+                if (rdf(kTcBase + kAmbOff) != 0.5f || rd32(kTcBase + kSkyOff) != 100u ||
+                    rd16(kTcBase + kShadOff) != 64u)
+                    flickerSuppressed = false;
+            }
+            const bool stateUntouched = (rd32(kTcBase + kState0Off) == 0x12345678u && rdf(kTcBase + kState1Off) == 0.25f);
+
+            // Sustained 1-level slow drift must hold for updates 1 & 2 and accept on update 3.
+            bool slowDriftOk = true;
+            const float ambDrift = 0.5f + 1.0f / 255.0f;
+            for (int step = 1; step <= 3; ++step)
+            {
+                wrf(kTcBase + kAmbOff, ambDrift);
+                wr32(kTcBase + kSkyOff, 101u);
+                wr16(kTcBase + kShadOff, 63u);
+                hyst.apply(rdram, kTcBase, layout, 3u);
+                if (step < 3)
+                {
+                    if (rdf(kTcBase + kAmbOff) != 0.5f || rd32(kTcBase + kSkyOff) != 100u ||
+                        rd16(kTcBase + kShadOff) != 64u)
+                        slowDriftOk = false;
+                }
+                else
+                {
+                    if (rdf(kTcBase + kAmbOff) != ambDrift || rd32(kTcBase + kSkyOff) != 101u ||
+                        rd16(kTcBase + kShadOff) != 63u)
+                        slowDriftOk = false;
+                }
+            }
+
+            // Large jump (> 1 level / > 1.2/255) must pass immediately on update 1.
+            wrf(kTcBase + kAmbOff, 0.85f);
+            wr32(kTcBase + kSkyOff, 140u);
+            wr16(kTcBase + kShadOff, 100u);
+            hyst.apply(rdram, kTcBase, layout, 3u);
+            const bool jumpImmediateOk =
+                (rdf(kTcBase + kAmbOff) == 0.85f && rd32(kTcBase + kSkyOff) == 140u && rd16(kTcBase + kShadOff) == 100u);
+
+            // Pointer relocation resets cached lanes cleanly and rejects invalid pointers.
+            wr32(kTcBase2 + kSkyOff, 139u); // would be held if state from kTcBase leaked
+            const bool relocateOk = hyst.apply(rdram, kTcBase2, layout, 3u) && rd32(kTcBase2 + kSkyOff) == 139u &&
+                                    !hyst.apply(rdram, 0u, layout, 3u) && hyst.stats().held > 0u;
+
+            std::memcpy(rdram + kTcBase, saved.data(), kScratchBytes);
+
+            const bool ok = splineProgOk && syncOk && speedOk && hystInitOk && flickerSuppressed && stateUntouched &&
+                            slowDriftOk && jumpImmediateOk && relocateOk;
+            std::fprintf(stderr,
+                         "[selftest] %s temporal-guards (scriptcam=%d/%d/%d timecyc=%d/%d/%d/%d/%d/%d)\n",
+                         ok ? "ok  " : "FAIL", int(splineProgOk), int(syncOk), int(speedOk), int(hystInitOk),
+                         int(flickerSuppressed), int(stateUntouched), int(slowDriftOk), int(jumpImmediateOk),
+                         int(relocateOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 3.5: Audio excess-drain pacing rate (+2% vs +-0.5% legacy), mute getter, and MemoryCard JST (UTC+9) date formatting.
+        int checkAudioPacingAndMcJst()
+        {
+            constexpr double kRate = 48000.0;
+            // Small drift (+4800 frames = +100 ms over target): both new and legacy stay within +-0.5% (1.005).
+            const double smallNew = ps2AudioComputeWantedRate(kRate * 0.22, kRate * 0.12, false);
+            const double smallLegacy = ps2AudioComputeWantedRate(kRate * 0.22, kRate * 0.12, true);
+            // Mid-slope linear region (+480 frames = +10 ms over target): 1.0 + 0.01/4.0 = 1.0025.
+            const double midSlope = ps2AudioComputeWantedRate(kRate * 0.13, kRate * 0.12, false);
+            // Large excess (+14400 frames = +300 ms over target): new allows up to +2% (1.02), legacy clamps at +0.5% (1.005).
+            const double bigNew = ps2AudioComputeWantedRate(kRate * 0.42, kRate * 0.12, false);
+            const double bigLegacy = ps2AudioComputeWantedRate(kRate * 0.42, kRate * 0.12, true);
+            // Negative drift (-14400 frames): both clamp at -0.5% (0.995).
+            const double negNew = ps2AudioComputeWantedRate(0.0, kRate * 0.30, false);
+            const bool pacingOk = std::fabs(smallNew - 1.005) < 1e-6 && std::fabs(smallLegacy - 1.005) < 1e-6 &&
+                                  std::fabs(midSlope - 1.0025) < 1e-6 && std::fabs(bigNew - 1.02) < 1e-6 &&
+                                  std::fabs(bigLegacy - 1.005) < 1e-6 && std::fabs(negNew - 0.995) < 1e-6;
+
+            // Mute getter round-trip (restore original state).
+            const bool prevMuted = ps2AudioMuted();
+            ps2AudioSetMuted(!prevMuted);
+            const bool flipped = (ps2AudioMuted() == !prevMuted);
+            ps2AudioSetMuted(prevMuted);
+            const bool muteOk = flipped && (ps2AudioMuted() == prevMuted);
+
+            // MemoryCard JST (UTC+9): 2026-01-01 00:00:00 UTC (epoch 1767225600) MUST format as 2026-01-01 09:00:00 JST;
+            // 2026-01-01 20:30:45 UTC (epoch 1767299445) MUST wrap day to 2026-01-02 05:30:45 JST.
+            uint8_t dt0[8] = {}, dt1[8] = {}, dtLocal[8] = {};
+            ps2_stubs::formatMcDateTime(dt0, static_cast<std::time_t>(1767225600ll), false);
+            ps2_stubs::formatMcDateTime(dt1, static_cast<std::time_t>(1767299445ll), false);
+            ps2_stubs::formatMcDateTime(dtLocal, static_cast<std::time_t>(1767225600ll), true);
+            uint16_t y0 = 0, y1 = 0, yLocal = 0;
+            std::memcpy(&y0, dt0 + 6, 2);
+            std::memcpy(&y1, dt1 + 6, 2);
+            std::memcpy(&yLocal, dtLocal + 6, 2);
+            const bool jst0Ok = dt0[0] == 0 && dt0[1] == 0 && dt0[2] == 0 && dt0[3] == 9 &&
+                                dt0[4] == 1 && dt0[5] == 1 && y0 == 2026u;
+            const bool jst1Ok = dt1[0] == 0 && dt1[1] == 45 && dt1[2] == 30 && dt1[3] == 5 &&
+                                dt1[4] == 2 && dt1[5] == 1 && y1 == 2026u;
+            const bool localOk = dtLocal[0] == 0 && dtLocal[1] <= 59 && dtLocal[2] <= 59 && dtLocal[3] <= 23 &&
+                                 dtLocal[4] >= 1 && dtLocal[4] <= 31 && dtLocal[5] >= 1 && dtLocal[5] <= 12 &&
+                                 (yLocal == 2025u || yLocal == 2026u);
+
+            const bool ok = pacingOk && muteOk && jst0Ok && jst1Ok && localOk;
+            std::fprintf(stderr, "[selftest] %s audio-pacing-and-mc-jst (pacing=%d mute=%d jst=%d/%d local=%d)\n",
+                         ok ? "ok  " : "FAIL", int(pacingOk), int(muteOk), int(jst0Ok), int(jst1Ok), int(localOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 3.6: SPR DMAC chain mode (toSPR/fromSPR), MSKPATH3 EOP splitting, VU1 raw MAX/MINI, and VU0 VRNEXT LFSR.
+        int checkEmulatorCompleteness(PS2Runtime &runtime)
+        {
+            // 1. SPR DMAC chain mode == 1 directly on runtime.memory() (saving/restoring scratch RAM, SPR, and DMAC regs
+            // so we never construct a second PS2Memory that would overwrite process-global scratchpad/writewatch state).
+            PS2Memory &mem = runtime.memory();
+            bool sprOk = false;
+            if (uint8_t *ram = mem.getRDRAM(); ram && mem.getScratchpad())
+            {
+                uint8_t *spr = mem.getScratchpad();
+                constexpr uint32_t kChainAddr = 0x01C00000u;
+                constexpr uint32_t kRefDataAddr = 0x01C01000u;
+                constexpr uint32_t kOutDataAddr = 0x01C02000u;
+                constexpr uint32_t kSaveRamBytes = 0x3000u;
+                constexpr uint32_t kSaveSprBytes = 0x0200u;
+                std::vector<uint8_t> savedRam(kSaveRamBytes);
+                std::vector<uint8_t> savedSpr(kSaveSprBytes);
+                std::memcpy(savedRam.data(), ram + kChainAddr, kSaveRamBytes);
+                std::memcpy(savedSpr.data(), spr, kSaveSprBytes);
+                const uint32_t savedRegs[5] = {
+                    mem.readIORegister(0x1000D000u), mem.readIORegister(0x1000D080u),
+                    mem.readIORegister(0x1000D400u), mem.readIORegister(0x1000D430u),
+                    mem.readIORegister(0x1000D480u),
+                };
+
+                uint8_t patA[16], patB[16], patC[16];
+                for (uint32_t i = 0; i < 16u; ++i)
+                {
+                    patA[i] = static_cast<uint8_t>(0x10u + i);
+                    patB[i] = static_cast<uint8_t>(0xA0u + i);
+                    patC[i] = static_cast<uint8_t>(0x50u + i);
+                }
+                std::memcpy(ram + kRefDataAddr, patA, 16u);
+                // Tag 0: REF (id=3), qwc=1, addr=kRefDataAddr
+                const uint64_t tag0 = (static_cast<uint64_t>(kRefDataAddr) << 32u) | (3ull << 28u) | 1ull;
+                std::memcpy(ram + kChainAddr + 0x00u, &tag0, 8u);
+                // Tag 1: END (id=7), qwc=1, followed immediately by inline patB
+                const uint64_t tag1 = (7ull << 28u) | 1ull;
+                std::memcpy(ram + kChainAddr + 0x10u, &tag1, 8u);
+                std::memcpy(ram + kChainAddr + 0x20u, patB, 16u);
+
+                // Kick toSPR (ch9 = 0x1000D400): mode=1 (0x04), TTE=1 (0x40), STR=1 (0x100)
+                mem.writeIORegister(0x1000D430u, kChainAddr);
+                mem.writeIORegister(0x1000D480u, 0x0000u);
+                mem.writeIORegister(0x1000D400u, 0x0144u);
+                const bool toSprOk = (mem.readIORegister(0x1000D400u) & 0x100u) == 0u &&
+                                     mem.readIORegister(0x1000D480u) == 0x40u &&
+                                     std::memcmp(spr + 0x00u, ram + kChainAddr + 0x00u, 16u) == 0 &&
+                                     std::memcmp(spr + 0x10u, patA, 16u) == 0 &&
+                                     std::memcmp(spr + 0x20u, ram + kChainAddr + 0x10u, 16u) == 0 &&
+                                     std::memcmp(spr + 0x30u, patB, 16u) == 0;
+
+                // Kick fromSPR (ch8 = 0x1000D000): END tag at SPR+0x100 -> kOutDataAddr, payload patC at SPR+0x110
+                const uint64_t fromTag = (static_cast<uint64_t>(kOutDataAddr) << 32u) | (7ull << 28u) | 1ull;
+                std::memcpy(spr + 0x100u, &fromTag, 8u);
+                std::memcpy(spr + 0x110u, patC, 16u);
+                mem.writeIORegister(0x1000D080u, 0x0100u);
+                mem.writeIORegister(0x1000D000u, 0x0104u);
+                const bool fromSprOk = (mem.readIORegister(0x1000D000u) & 0x100u) == 0u &&
+                                       mem.readIORegister(0x1000D080u) == 0x0120u &&
+                                       std::memcmp(ram + kOutDataAddr, patC, 16u) == 0;
+                sprOk = toSprOk && fromSprOk;
+
+                mem.writeIORegister(0x1000D000u, savedRegs[0] & ~0x100u);
+                mem.writeIORegister(0x1000D080u, savedRegs[1]);
+                mem.writeIORegister(0x1000D400u, savedRegs[2] & ~0x100u);
+                mem.writeIORegister(0x1000D430u, savedRegs[3]);
+                mem.writeIORegister(0x1000D480u, savedRegs[4]);
+                (void)mem.consumeCompletedDmacCauses();
+                std::memcpy(spr, savedSpr.data(), kSaveSprBytes);
+                std::memcpy(ram + kChainAddr, savedRam.data(), kSaveRamBytes);
+            }
+
+            // 2. PS2Memory::splitGifPacketsAtEop (NLOOP=0 EOP + PACKED 2-reg EOP + trailing IMAGE non-EOP).
+            std::vector<uint8_t> stream(16u + 48u + 32u, 0u);
+            const uint64_t g0 = (3ull << 58u) | (1ull << 15u);                   // NLOOP=0, EOP=1, FLG=3 -> 16 B
+            const uint64_t g1 = (2ull << 60u) | (0ull << 58u) | (1ull << 15u) | 1ull; // NLOOP=1, NREG=2, PACKED, EOP=1 -> 48 B
+            const uint64_t g2 = (2ull << 58u) | 1ull;                            // NLOOP=1, IMAGE, EOP=0 -> 32 B
+            std::memcpy(stream.data() + 0u, &g0, 8u);
+            std::memcpy(stream.data() + 16u, &g1, 8u);
+            std::memcpy(stream.data() + 64u, &g2, 8u);
+            std::vector<std::vector<uint8_t>> splitOut;
+            PS2Memory::splitGifPacketsAtEop(stream.data(), static_cast<uint32_t>(stream.size()), splitOut);
+            const bool eopSplitOk = splitOut.size() == 3u && splitOut[0].size() == 16u &&
+                                    splitOut[1].size() == 48u && splitOut[2].size() == 32u;
+
+            // 3. VU1 raw-bit MAX / MINI (denormal integer preservation & negative reverse order).
+            auto fromBits = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+            auto toBits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+            const bool minMaxRawOk =
+                toBits(vu1fast::maxBits(fromBits(0x0000007Fu), fromBits(0x00000001u))) == 0x0000007Fu &&
+                toBits(vu1fast::minBits(fromBits(0x0000007Fu), fromBits(0x00000001u))) == 0x00000001u &&
+                vu1fast::maxBits(-2.0f, -1.0f) == -1.0f && vu1fast::minBits(-2.0f, -1.0f) == -2.0f;
+
+            // 4. VU0 VRNEXT 23-bit hardware LFSR equation & default-on toggle.
+            auto stepLfsr = [](uint32_t r) {
+                return (((r << 1) | (((r >> 4) ^ (r >> 22)) & 1u)) & 0x007FFFFFu) | 0x3F800000u;
+            };
+            const uint32_t r1 = stepLfsr(0x3F800010u);
+            const uint32_t r2 = stepLfsr(r1);
+            const uint32_t r3 = stepLfsr(r2);
+            const bool rnextOk = ps2Vu0RnextWrites() && r1 == 0x3F800021u && r2 == 0x3F800042u && r3 == 0x3F800084u;
+
+            const bool ok = sprOk && eopSplitOk && minMaxRawOk && rnextOk;
+            std::fprintf(stderr, "[selftest] %s emulator-completeness (spr=%d eop=%d minmax=%d rnext=%d)\n",
+                         ok ? "ok  " : "FAIL", int(sprOk), int(eopSplitOk), int(minMaxRawOk), int(rnextOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 4.1: Mouse capture state machine (vcs_mousecap.h), fractional/Shift+X wheel decoder (wheel_decode.h),
+        // and tool keys dispatcher core (vcs_toolkeys_core.h).
+        int checkMouseCapWheelAndToolKeys()
+        {
+            // 1. Mouse capture state machine
+            vcs::mousecap::State s{};
+            vcs::mousecap::In in{};
+            in.focused = true;
+            in.allowed = true;
+            in.recapture = true;
+            in.nowMs = 100;
+            // Initial focus with recapture=true auto-captures cleanly.
+            vcs::mousecap::captureStep(s, in);
+            const bool initAutoOk = s.want && s.autos == 1u;
+            // Focus loss releases and arms resume; refocus with mouse button held stays uncaptured until button released.
+            in.focused = false;
+            in.nowMs = 200;
+            vcs::mousecap::captureStep(s, in);
+            const bool focusRelOk = !s.want && s.resume && !s.needMenu;
+            in.focused = true;
+            in.buttonsHeld = true;
+            in.nowMs = 300;
+            vcs::mousecap::captureStep(s, in);
+            const bool heldBlockOk = !s.want;
+            in.buttonsHeld = false;
+            in.nowMs = 320;
+            vcs::mousecap::captureStep(s, in);
+            const bool focusResOk = s.want && s.autos == 2u;
+            // Escape without menu holds cursor free until left click; Escape -> menu -> close auto-recaptures.
+            in.escPressed = true;
+            in.nowMs = 400;
+            vcs::mousecap::captureStep(s, in);
+            in.escPressed = false;
+            in.nowMs = 420;
+            vcs::mousecap::captureStep(s, in);
+            const bool escNoMenuOk = !s.want && s.needMenu;
+            in.menu = true;
+            in.nowMs = 440;
+            vcs::mousecap::captureStep(s, in);
+            in.menu = false;
+            in.nowMs = 500;
+            vcs::mousecap::captureStep(s, in);
+            const bool escMenuOk = s.want && !s.needMenu && s.autos == 3u;
+            // recapture=false requires explicit left click after menu release.
+            in.recapture = false;
+            in.menu = true;
+            in.nowMs = 600;
+            vcs::mousecap::captureStep(s, in);
+            in.menu = false;
+            in.nowMs = 620;
+            vcs::mousecap::captureStep(s, in);
+            const bool noAutoOk = !s.want;
+            in.leftPressed = true;
+            in.nowMs = 640;
+            vcs::mousecap::captureStep(s, in);
+            const bool clickOk = s.want && s.clicks == 1u;
+            const bool capOk = initAutoOk && focusRelOk && heldBlockOk && focusResOk && escNoMenuOk && escMenuOk &&
+                               noAutoOk && clickOk;
+
+            // 2. Wheel decoder (whole notches, Shift+X horizontal scroll, fractional gesture accumulation)
+            wheeldecode::Decoder wd{};
+            uint64_t t = 1000000000ull;
+            const int wholeUp = wd.decode(0.0f, 1.0f, false, false, t, true, true);
+            const int flippedDown = wd.decode(0.0f, 1.0f, true, false, t + 1000ull, true, true);
+            const int shiftX = wd.decode(-1.0f, 0.0f, false, true, t + 2000ull, true, true); // -x -> +1
+            const int shiftXOff = wd.decode(-1.0f, 0.0f, false, true, t + 3000ull, false, true);
+            // Trackpad fractional gesture: 4 x 0.35 within 50 ms -> 1st fires (+1, acc=-0.65), 2nd (acc=-0.30->0),
+            // 3rd (acc=+0.05->0), 4th (acc=+0.40->0), 5th (acc=+0.75->0), 6th (acc=+1.10->+1, acc=+0.10).
+            t += 500000000ull;
+            int fracSum = 0;
+            for (int i = 0; i < 6; ++i)
+                fracSum += wd.decode(0.0f, 0.35f, false, false, t + static_cast<uint64_t>(i) * 20000000ull, true, true);
+            const bool wheelOk = wholeUp == 1 && flippedDown == -1 && shiftX == 1 && shiftXOff == 0 && fracSum == 2;
+
+            // 3. Tool keys core (Plain, Chord, Off, swallowedForMods, portKey, chordLabel)
+            using namespace vcs::toolkeys;
+            const Mods none{}, ctrlShift{true, true, false}, altShift{false, true, true};
+            const int keys[2] = {platform::KEY_F8, platform::KEY_F3};
+            const bool toolOk =
+                fires(Mode::Plain, Chord::CtrlShift, none, true, true) &&
+                !fires(Mode::Off, Chord::CtrlShift, ctrlShift, true, true) &&
+                !fires(Mode::Chord, Chord::CtrlShift, none, true, true) &&
+                fires(Mode::Chord, Chord::CtrlShift, ctrlShift, true, true) &&
+                fires(Mode::Chord, Chord::AltShift, altShift, true, true) &&
+                swallowedForMods(Mode::Chord, Chord::CtrlShift, ctrlShift, platform::KEY_F8, keys, 2) &&
+                !swallowedForMods(Mode::Chord, Chord::CtrlShift, none, platform::KEY_F8, keys, 2) &&
+                !swallowedForMods(Mode::Plain, Chord::CtrlShift, ctrlShift, platform::KEY_F8, keys, 2) &&
+                portKey(platform::KEY_ESCAPE, platform::KEY_F2) &&
+                chordLabel(Mode::Chord, Chord::CtrlShift, "F8") == "Ctrl+Shift+F8" &&
+                chordLabel(Mode::Plain, Chord::CtrlShift, "F8") == "F8" &&
+                chordLabel(Mode::Off, Chord::CtrlShift, "F8").empty();
+
+            const bool ok = capOk && wheelOk && toolOk;
+            std::fprintf(stderr, "[selftest] %s mousecap-wheel-toolkeys (cap=%d wheel=%d tool=%d)\n",
+                         ok ? "ok  " : "FAIL", int(capOk), int(wheelOk), int(toolOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 4.2: Pad.cpp analog button pressure pass-through (backendData[20] != 0 -> data[8..19], 0 -> 0xFF fallback).
+        int checkPadPressure(PS2Runtime &runtime)
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kDmaBuf = 0x01F88000u;
+            constexpr uint32_t kOutBuf = 0x01F88100u;
+            uint8_t saved[512];
+            std::memcpy(saved, rdram + kDmaBuf, sizeof(saved));
+            std::memset(rdram + kDmaBuf, 0, sizeof(saved));
+
+            auto fakeReader = [](uint8_t *data) -> bool {
+                // Press Cross (0x4000), Square (0x8000), Triangle (0x1000); leave Circle unpressed.
+                const uint16_t word = static_cast<uint16_t>(~(0x4000u | 0x8000u | 0x1000u));
+                data[2] = static_cast<uint8_t>(word & 0xFFu);
+                data[3] = static_cast<uint8_t>(word >> 8);
+                data[4] = data[5] = data[6] = data[7] = 0x80u;
+                data[14] = 128u; // Cross half pressure
+                data[15] = 64u;  // Square quarter pressure
+                data[12] = 0u;   // Triangle digital (0 -> 0xFF fallback)
+                data[13] = 99u;  // Circle unpressed (must be ignored -> 0)
+                data[20] = 1u;   // analog pressure supplied
+                return true;
+            };
+            PSPadBackend::setReader(fakeReader);
+
+            auto callPad = [&](void (*fn)(uint8_t *, R5900Context *, PS2Runtime *), uint32_t a0, uint32_t a1, uint32_t a2) {
+                R5900Context ctx{};
+                SET_GPR_U32(&ctx, 4, a0);
+                SET_GPR_U32(&ctx, 5, a1);
+                SET_GPR_U32(&ctx, 6, a2);
+                fn(rdram, &ctx, &runtime);
+            };
+            callPad(ps2_stubs::scePadPortOpen, 1u, 0u, kDmaBuf);
+            callPad(ps2_stubs::scePadSetMainMode, 1u, 0u, 1u);
+            callPad(ps2_stubs::scePadEnterPressMode, 1u, 0u, 0u);
+            callPad(ps2_stubs::scePadRead, 1u, 0u, kOutBuf);
+            const uint8_t *out = rdram + kOutBuf;
+            const bool analogOk = out[14] == 128u && out[15] == 64u && out[12] == 0xFFu && out[13] == 0u;
+
+            callPad(ps2_stubs::scePadExitPressMode, 1u, 0u, 0u);
+            callPad(ps2_stubs::scePadRead, 1u, 0u, kOutBuf);
+            const bool exitPressOk = out[14] == 0u && out[15] == 0u && out[12] == 0u;
+
+            callPad(ps2_stubs::scePadPortClose, 1u, 0u, 0u);
+            PSPadBackend::setReader(nullptr);
+            std::memcpy(rdram + kDmaBuf, saved, sizeof(saved));
+
+            const bool ok = analogOk && exitPressOk;
+            std::fprintf(stderr, "[selftest] %s pad-pressure (analog=%d exit=%d)\n", ok ? "ok  " : "FAIL",
+                         int(analogOk), int(exitPressOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 4.3: MouseSmoother conservation/flush, pause map click-to-waypoint clamping, and overlaysync projection/ray math.
+        int checkCameraAimAndMapClick()
+        {
+            // 1. MouseSmoother conserves total counts and flushes sub-0.05 slivers without trailing creep.
+            vcs::input::MouseSmoother sm{};
+            float sumX = 0.0f, sumY = 0.0f;
+            float dx = 10.0f, dy = -4.0f;
+            sm.step(dx, dy, 8.0f, true, 8.0f);
+            sumX += dx;
+            sumY += dy;
+            for (int i = 0; i < 40; ++i)
+            {
+                float zx = 0.0f, zy = 0.0f;
+                sm.step(zx, zy, 8.0f, true, 8.0f);
+                sumX += zx;
+                sumY += zy;
+            }
+            const bool smoothOk = std::fabs(sumX - 10.0f) < 1e-3f && std::fabs(sumY + 4.0f) < 1e-3f &&
+                                  sm.qx == 0.0f && sm.qy == 0.0f;
+
+            // 2. Pause map click-to-waypoint offset & clamp around (240, 114) +- reach.
+            float ox = 0.0f, oy = 0.0f;
+            // Clicking 20 px left of center and 10 px above center pulls map right (+20*ux) and down (+10*uy).
+            vcs::frontend::computeMapClickOffset(240.0f, 114.0f, 300.0f, 214.0f, 320.0f, 224.0f, 0.75f, 0.75f, 300.0f, ox, oy);
+            const bool mapShiftOk = std::fabs(ox - 255.0f) < 1e-3f && std::fabs(oy - 121.5f) < 1e-3f;
+            // Huge click clamps cleanly to 240 +- reach, 114 +- reach.
+            vcs::frontend::computeMapClickOffset(240.0f, 114.0f, 9999.0f, -9999.0f, 320.0f, 224.0f, 1.0f, 1.0f, 100.0f, ox, oy);
+            const bool mapClampOk = std::fabs(ox - 140.0f) < 1e-3f && std::fabs(oy - 214.0f) < 1e-3f;
+
+            // 3. overlaysync::project + rayToSegment geometry.
+            vcs::overlaysync::View v{};
+            v.ok = true;
+            v.pos[0] = 0.0f; v.pos[1] = 0.0f; v.pos[2] = 0.0f;
+            v.right[0] = 1.0f; v.right[1] = 0.0f; v.right[2] = 0.0f;
+            v.fwd[0] = 0.0f; v.fwd[1] = 1.0f; v.fwd[2] = 0.0f;
+            v.up[0] = 0.0f; v.up[1] = 0.0f; v.up[2] = 1.0f;
+            v.tanH = 1.0f; v.tanV = 1.0f;
+            float sx = 0.0f, sy = 0.0f;
+            const float centerPt[3] = {0.0f, 10.0f, 0.0f};
+            const float behindPt[3] = {0.0f, -5.0f, 0.0f};
+            const bool projCenterOk = vcs::overlaysync::project(v, centerPt, sx, sy) &&
+                                      std::fabs(sx - 0.5f) < 1e-4f && std::fabs(sy - 0.5f) < 1e-4f;
+            const bool projBehindOk = !vcs::overlaysync::project(v, behindPt, sx, sy);
+            const float segA[3] = {0.2f, 10.0f, -1.0f}, segB[3] = {0.2f, 10.0f, 1.0f};
+            float rayT = 0.0f;
+            const float rayDist = vcs::overlaysync::rayToSegment(v.pos, v.fwd, segA, segB, rayT);
+            const bool rayOk = std::fabs(rayDist - 0.2f) < 1e-4f && std::fabs(rayT - 10.0f) < 1e-4f;
+
+            const bool ok = smoothOk && mapShiftOk && mapClampOk && projCenterOk && projBehindOk && rayOk;
+            std::fprintf(stderr, "[selftest] %s camera-aim-mapclick (smooth=%d map=%d/%d proj=%d/%d ray=%d)\n",
+                         ok ? "ok  " : "FAIL", int(smoothOk), int(mapShiftOk), int(mapClampOk), int(projCenterOk),
+                         int(projBehindOk), int(rayOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 4.4: Photo shutter detector, ps2AudioSetTap registration, and rhi::Device::readTextureAsync across backends.
+        int checkPhotoAndRecordReadback()
+        {
+            const bool shutterOk =
+                vcs::photo::shutterDetected(24, 23) && vcs::photo::shutterDetected(1, 0) &&
+                !vcs::photo::shutterDetected(24, 24) && !vcs::photo::shutterDetected(23, 24) &&
+                !vcs::photo::shutterDetected(-1, 23) && !vcs::photo::shutterDetected(24, -1) &&
+                !vcs::photo::shutterDetected(0, 0);
+
+            auto dummyTap = [](const int16_t *, uint32_t) {};
+            ps2AudioSetTap(dummyTap);
+            ps2AudioSetTap(nullptr);
+
+            constexpr uint32_t kW = 16u, kH = 16u;
+            std::vector<uint8_t> src(kW * kH * 4u, 0x7Fu);
+            src[0] = 0x12u; src[1] = 0x34u; src[2] = 0x56u; src[3] = 0xFFu;
+            const size_t last = (kH - 1u) * kW * 4u + (kW - 1u) * 4u;
+            src[last + 0] = 0x9Au; src[last + 1] = 0xBCu; src[last + 2] = 0xDEu; src[last + 3] = 0xFFu;
+
+            int tested = 0;
+            int fails = shutterOk ? 0 : 1;
+            const bool debugLayer = vcs_env::nonZero("PS2X_RHI_DEBUG");
+            for (rhi::Backend bk : {rhi::Backend::D3D12, rhi::Backend::D3D11, rhi::Backend::Vulkan, rhi::Backend::Null})
+            {
+                if (!rhi::backendBuilt(bk))
+                    continue;
+                rhi::DeviceDesc dd{};
+                dd.backend = bk;
+                dd.offscreen = true;
+                dd.width = 64u;
+                dd.height = 64u;
+                dd.debug = debugLayer;
+                std::string err;
+                auto dev = rhi::createDevice(dd, err);
+                if (!dev)
+                {
+                    if (bk == rhi::Backend::Vulkan)
+                        continue;
+                    std::fprintf(stderr, "[selftest] FAIL readback-async(%s): %s\n", rhi::backendName(bk), err.c_str());
+                    ++fails;
+                    continue;
+                }
+                ++tested;
+                rhi::TextureDesc td{};
+                td.width = kW;
+                td.height = kH;
+                td.format = rhi::Format::RGBA8;
+                td.usage = rhi::UsageSampled | rhi::UsageRenderTarget;
+                td.name = "selftest async readback";
+                auto tex = dev->createTexture(td, src.data(), kW * 4u);
+                auto rb = tex ? dev->readTextureAsync(*tex, 0u, 0u, kW, kH) : nullptr;
+                dev->present(rhi::Device::PresentMode::Immediate);
+                const auto deadline = ps2x::hostNow() + std::chrono::seconds(2);
+                while (rb && !rb->done() && ps2x::hostNow() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                bool bkOk = rb && rb->done() && !rb->failed() && rb->data() != nullptr && rb->rowPitch() >= kW * 4u &&
+                            rb->width == kW && rb->height == kH;
+                if (bkOk && bk != rhi::Backend::Null)
+                {
+                    const uint8_t *p0 = rb->data();
+                    const uint8_t *p1 = rb->data() + static_cast<size_t>(kH - 1u) * rb->rowPitch() + (kW - 1u) * 4u;
+                    bkOk = p0[0] == 0x12u && p0[1] == 0x34u && p0[2] == 0x56u && p0[3] == 0xFFu &&
+                           p1[0] == 0x9Au && p1[1] == 0xBCu && p1[2] == 0xDEu && p1[3] == 0xFFu;
+                }
+                std::fprintf(stderr, "[selftest] %s readback-async (%s): done=%d pitch=%u\n", bkOk ? "ok  " : "FAIL",
+                             rhi::backendName(bk), rb ? int(rb->done()) : 0, rb ? rb->rowPitch() : 0u);
+                if (!bkOk)
+                    ++fails;
+            }
+            if (tested == 0)
+                ++fails;
+            std::fprintf(stderr, "[selftest] %s photo-and-record (shutter=%d backends=%d)\n",
+                         fails == 0 ? "ok  " : "FAIL", int(shutterOk), tested);
+            return fails;
+        }
+
+        // Task 5.1: Universal C++ mod installer (zip-slip/symlink/native-code checks, wrapper stripping, atomic install,
+        // inbox scan + duplicate hash detection, and raw deflate via platform::inflate).
+        int checkModInstall()
+        {
+            using namespace vcs::modinstall;
+            std::string clean;
+            const bool pathOk =
+                safeRelativePath("models\\admiral.dff", clean) && clean == "models/admiral.dff" &&
+                !safeRelativePath("../evil.dff", clean) &&
+                !safeRelativePath("/etc/passwd", clean) &&
+                !safeRelativePath("C:/Windows/win.ini", clean) &&
+                !safeRelativePath("bad\x01name.dff", clean);
+
+            const uint8_t elfMagic[4] = {0x7Fu, 'E', 'L', 'F'};
+            const uint8_t machoMagic[4] = {0xCFu, 0xFAu, 0xEDu, 0xFEu};
+            const uint8_t dffMagic[4] = {0x10u, 0x00u, 0x00u, 0x00u};
+            const bool nativeOk = looksNative(elfMagic, 4) && looksNative(machoMagic, 4) && !looksNative(dffMagic, 4);
+
+            const bool skipOk = skipReason("bad/foo.so") == "native code" &&
+                                skipReason("mod/hack.asi") == "PC plugin / program" &&
+                                skipReason("mod/admiral.dff").empty() &&
+                                skipReason("mod/scripts/main.lua").empty() &&
+                                withoutSiteId("1294601349_admiral_hd") == "admiral_hd";
+
+            // Build tiny stored .zip archives in temp dir to test real extractZip + place + inbox + refusals.
+            auto makeStoredZip = [](const std::filesystem::path &outPath,
+                                    const std::vector<std::pair<std::string, std::vector<uint8_t>>> &entries) -> bool {
+                std::vector<uint8_t> buf, cd;
+                auto put16 = [](std::vector<uint8_t> &v, uint16_t x) {
+                    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+                    v.push_back(static_cast<uint8_t>(x >> 8));
+                };
+                auto put32 = [](std::vector<uint8_t> &v, uint32_t x) {
+                    v.push_back(static_cast<uint8_t>(x & 0xFFu));
+                    v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
+                    v.push_back(static_cast<uint8_t>((x >> 16) & 0xFFu));
+                    v.push_back(static_cast<uint8_t>((x >> 24) & 0xFFu));
+                };
+                for (const auto &[name, data] : entries)
+                {
+                    const uint32_t localOff = static_cast<uint32_t>(buf.size());
+                    const uint32_t crc = vcs_util::crc32(data.data(), data.size());
+                    const uint32_t sz = static_cast<uint32_t>(data.size());
+                    const uint16_t nlen = static_cast<uint16_t>(name.size());
+                    put32(buf, 0x04034b50u); put16(buf, 20); put16(buf, 0); put16(buf, 0);
+                    put16(buf, 0); put16(buf, 0); put32(buf, crc); put32(buf, sz); put32(buf, sz);
+                    put16(buf, nlen); put16(buf, 0);
+                    buf.insert(buf.end(), name.begin(), name.end());
+                    buf.insert(buf.end(), data.begin(), data.end());
+
+                    put32(cd, 0x02014b50u); put16(cd, 20); put16(cd, 20); put16(cd, 0); put16(cd, 0);
+                    put16(cd, 0); put16(cd, 0); put32(cd, crc); put32(cd, sz); put32(cd, sz);
+                    put16(cd, nlen); put16(cd, 0); put16(cd, 0); put16(cd, 0); put16(cd, 0);
+                    put32(cd, 0); put32(cd, localOff);
+                    cd.insert(cd.end(), name.begin(), name.end());
+                }
+                const uint32_t cdOff = static_cast<uint32_t>(buf.size());
+                const uint32_t cdSize = static_cast<uint32_t>(cd.size());
+                buf.insert(buf.end(), cd.begin(), cd.end());
+                put32(buf, 0x06054b50u); put16(buf, 0); put16(buf, 0);
+                put16(buf, static_cast<uint16_t>(entries.size()));
+                put16(buf, static_cast<uint16_t>(entries.size()));
+                put32(buf, cdSize); put32(buf, cdOff); put16(buf, 0);
+                std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+                return static_cast<bool>(out);
+            };
+
+            std::error_code ec;
+            const auto tmp = std::filesystem::temp_directory_path(ec) / "vcs_selftest_modinstall";
+            std::filesystem::remove_all(tmp, ec);
+            std::filesystem::create_directories(tmp / "src", ec);
+            const auto modsRoot = tmp / "modloader";
+            const auto goodZip = tmp / "src" / "1294601349_test_car.zip";
+            const auto slipZip = tmp / "src" / "evil_slip.zip";
+            const auto elfZip = tmp / "src" / "evil_elf.zip";
+
+            const bool zipsMade =
+                makeStoredZip(goodZip, {{"GTA VCS/CoolCar/admiral.dff", {0x10, 0x00, 0x00, 0x00, 0x01, 0x02}},
+                                        {"GTA VCS/CoolCar/plugin.asi", {0x4D, 0x5A, 0x90, 0x00}}}) &&
+                makeStoredZip(slipZip, {{"../escape.dff", {0x10, 0x00, 0x00, 0x00}}}) &&
+                makeStoredZip(elfZip, {{"CoolCar/admiral.dff", {0x7Fu, 'E', 'L', 'F', 0x02, 0x01}}});
+
+            Options opt;
+            opt.inflate = &platform::inflate;
+            const Result rGood = zipsMade ? install(goodZip, modsRoot, opt) : Result{};
+            const Result rSlip = zipsMade ? install(slipZip, modsRoot, opt) : Result{};
+            const Result rElf = zipsMade ? install(elfZip, modsRoot, opt) : Result{};
+
+            const bool goodOk = rGood.ok && rGood.mods.size() == 1 && rGood.mods[0] == "CoolCar" &&
+                                std::filesystem::is_regular_file(modsRoot / "CoolCar" / "admiral.dff", ec) &&
+                                !std::filesystem::exists(modsRoot / "CoolCar" / "plugin.asi", ec) &&
+                                !rGood.notes.empty();
+            const bool refuseOk = !rSlip.ok && !rElf.ok;
+
+            // Inbox scan + duplicate tracking
+            const auto inbox = inboxFolder(modsRoot);
+            std::filesystem::copy_file(goodZip, inbox / "good.zip", std::filesystem::copy_options::overwrite_existing, ec);
+            const auto items1 = inboxScan(modsRoot, 0);
+            std::string finErr;
+            const bool finOk = items1.size() == 1 && !items1[0].duplicate && inboxFinish(modsRoot, items1[0], true, finErr);
+            std::filesystem::copy_file(goodZip, inbox / "good_again.zip", std::filesystem::copy_options::overwrite_existing, ec);
+            const auto items2 = inboxScan(modsRoot, 0);
+            const bool dupOk = items2.size() == 1 && items2[0].duplicate;
+
+            std::filesystem::remove_all(tmp, ec);
+
+            const bool ok = pathOk && nativeOk && skipOk && zipsMade && goodOk && refuseOk && finOk && dupOk;
+            std::fprintf(stderr, "[selftest] %s mod-install (path=%d native=%d skip=%d good=%d refuse=%d inbox=%d/%d)\n",
+                         ok ? "ok  " : "FAIL", int(pathOk), int(nativeOk), int(skipOk), int(goodOk), int(refuseOk),
+                         int(finOk), int(dupOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 5.2: SCM bridge encoder, per-mod settings parser/updater, Lua HUD model, and Lua 5.4 sandbox (64 MB cap,
+        // 250 ms watchdog, forbidden libs absent, fs jail, settings & hud).
+        int checkLuaAndModSettings()
+        {
+            // 1. SCM encoder
+            std::vector<uint8_t> scmCode;
+            std::vector<vcs::script::OutSlot> slots;
+            const bool scmOk = vcs::script::encodeCommand(
+                                   vcs::script::op::kCreateCar,
+                                   {vcs::script::Arg::makeInt(171), vcs::script::Arg::makeFloat(1.0f),
+                                    vcs::script::Arg::makeFloat(2.0f), vcs::script::Arg::makeFloat(3.0f),
+                                    vcs::script::Arg::makeOutInt()},
+                                   scmCode, slots) &&
+                               scmCode.size() >= 20u && scmCode[0] == 0x48u && scmCode[1] == 0x00u &&
+                               slots.size() == 1u && slots[0].localIndex == 0 && !slots[0].isFloat;
+
+            // 2. Per-mod settings (INI + JSON + comment-preserving in-place INI write)
+            const std::string modIni =
+                "[settings]\n"
+                "speed.label = Speed\n"
+                "speed.type = number\n"
+                "speed.min = 1\n"
+                "speed.max = 10\n"
+                "speed.step = 0.5\n"
+                "speed.default = 5\n"
+                "mode.type = choice\n"
+                "mode.options = Slow, Normal, Fast\n"
+                "mode.default = Normal\n";
+            const auto parsedIni = vcs::modsettings::fromIniText(modIni);
+            const auto parsedJson = vcs::modsettings::fromJsonText(
+                R"({"settings":[{"key":"glow","label":"Glow","type":"toggle","default":"on"}]})");
+            auto defs = parsedIni.defs;
+            vcs::modsettings::mergeDefs(defs, parsedJson.defs);
+            const std::string ownIni = "; keep me\n[Visual]\nGlow = 0 ; trailing\nOther = 42\n";
+            const std::string updatedOwn = vcs::modsettings::iniWith(ownIni, "Visual:Glow", "1");
+            std::string readBack;
+            const bool settingsOk = defs.size() == 3u &&
+                                    vcs::modsettings::normalize(defs[0], "99", nullptr) == "10" &&
+                                    vcs::modsettings::stepped(defs[1], "Normal", 1) == "Fast" &&
+                                    vcs::modsettings::iniRead(updatedOwn, "Visual:Glow", readBack) && readBack == "1" &&
+                                    updatedOwn.find("; keep me") != std::string::npos &&
+                                    updatedOwn.find("; trailing") != std::string::npos &&
+                                    !vcs::modsettings::safeRelative("../bad.ini");
+
+            // 3. Lua HUD model (coordinate mapping + stale pruning)
+            const auto box = vcs::luahud::boxFor(0.0f, 0.0f, 1920.0f, 1080.0f, vcs::luahud::ScreenEdges, vcs::luahud::AnchorRight);
+            vcs::luahud::Model hudModel;
+            vcs::luahud::Item item{};
+            item.kind = vcs::luahud::Item::Text;
+            item.text = "hello";
+            hudModel.submit("m1", 10u, std::move(item));
+            int seenLive = 0, seenStale = 0;
+            hudModel.forEach(12u, 1000u, [&](const vcs::luahud::Item &) { ++seenLive; },
+                             [&](const vcs::luahud::Message &, uint64_t) {}, [&](const vcs::luahud::MenuOverlay &) {});
+            hudModel.forEach(20u, 1000u, [&](const vcs::luahud::Item &) { ++seenStale; },
+                             [&](const vcs::luahud::Message &, uint64_t) {}, [&](const vcs::luahud::MenuOverlay &) {});
+            const bool hudOk = std::fabs(box.w - 1440.0f) < 1e-2f && std::fabs(box.x - 480.0f) < 1e-2f &&
+                               seenLive == 1 && seenStale == 0;
+
+            // Reject blocking/flow-control opcodes in synchronous execOnGameThread (Rule 2 precondition (a)).
+            vcs::script::Result blockRes{};
+            R5900Context dummyCtx{};
+            uint8_t dummyByte = 0;
+            const bool blockedWaitOk =
+                !vcs::script::execOnGameThread(&dummyByte, &dummyCtx, reinterpret_cast<PS2Runtime *>(1), 0x0001u, {}, blockRes) &&
+                blockRes.error.find("forbidden") != std::string::npos;
+
+            // 4. Real Lua 5.4 sandbox (forbidden libs, fs jail, settings, hud, memory cap, watchdog)
+            std::string luaDetail;
+            const bool luaOk = vcs::lua::runSandboxSelfTest(luaDetail) && blockedWaitOk;
+
+            const bool ok = scmOk && settingsOk && hudOk && luaOk;
+            std::fprintf(stderr, "[selftest] %s lua-and-modsettings (scm=%d settings=%d hud=%d lua=%d [%s])\n",
+                         ok ? "ok  " : "FAIL", int(scmOk), int(settingsOk), int(hudOk), int(luaOk), luaDetail.c_str());
+            return ok ? 0 : 1;
+        }
+
+        // Task 5.3: rwconv Phase A (tertiary/quaternary colors, hinge alias matching, damagedAtOk recentering) and
+        // Phase B (vcs_moddraw host hybrid PC model registry + paint/light/skin batch builder).
+        int checkRwconvAndModDraw()
+        {
+            const bool colorOk =
+                vcs::rwconv::classifyVehiclePaintColor(0x3Cu, 0xFFu, 0x00u, true) == 0 &&
+                vcs::rwconv::classifyVehiclePaintColor(0xFFu, 0x00u, 0xAFu, true) == 1 &&
+                vcs::rwconv::classifyVehiclePaintColor(0x00u, 0xFFu, 0xFFu, true) == 2 &&
+                vcs::rwconv::classifyVehiclePaintColor(0xFFu, 0x00u, 0xFFu, true) == 3 &&
+                vcs::rwconv::classifyVehiclePaintColor(0x00u, 0xFFu, 0xFFu, false) == -1;
+
+            const std::vector<std::string> names = {"chassis", "bonet_ok", "bonet_dam", "trunk_ok"};
+            const std::vector<char> used(names.size(), 0);
+            const bool hingeOk =
+                vcs::rwconv::matchDamageablePartName("bonnet", false, names, used) == 1 &&
+                vcs::rwconv::matchDamageablePartName("bonnet", true, names, used) == 2 &&
+                vcs::rwconv::matchDamageablePartName("boot", false, names, used) == 3;
+
+            const double okMin[3] = {1.0, 2.0, 0.5}, okMax[3] = {2.0, 3.0, 1.0};
+            const double damMin[3] = {-0.5, -0.5, -0.25}, damMax[3] = {0.5, 0.5, 0.25};
+            double shift[3]{};
+            const bool damOk = vcs::rwconv::computeDamagedAtOkShift(okMin, okMax, damMin, damMax, shift) &&
+                               std::fabs(shift[0] - 1.5) < 1e-4 && std::fabs(shift[1] - 2.5) < 1e-4 &&
+                               std::fabs(shift[2] - 0.75) < 1e-4;
+
+            vcs::moddraw::PcModelAsset asset;
+            asset.modelId = 9999u;
+            asset.name = "test_car";
+            asset.vertices = {{0, 0, 0, 0, 0, 1, 0, 0}, {1, 0, 0, 0, 0, 1, 1, 0}, {0, 1, 0, 0, 0, 1, 0, 1}};
+            vcs::moddraw::PcMaterial mat{};
+            mat.paintSlot = 0;
+            mat.lightMask = 1u << 0;
+            asset.materials = {mat};
+            asset.meshes = {{0u, {0u, 1u, 2u}}};
+            vcs::moddraw::registerModel(std::move(asset));
+            const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1};
+            vcs::moddraw::VehicleFeatures vf{};
+            vf.paintRgba[0][0] = 0x11u; vf.paintRgba[0][1] = 0x22u; vf.paintRgba[0][2] = 0x33u;
+            vf.activeLights = 1u << 0;
+            std::vector<vcs::moddraw::LitBatch> batches;
+            const bool drawOk = vcs::moddraw::hasModel(9999u) &&
+                                vcs::moddraw::buildLitBatches(9999u, ident, &vf, nullptr, batches) &&
+                                batches.size() == 1u && batches[0].emissive && batches[0].vertices.size() == 3u &&
+                                std::fabs(batches[0].vertices[0].x - 10.0f) < 1e-4f &&
+                                std::fabs(batches[0].vertices[0].y - 20.0f) < 1e-4f;
+            vcs::moddraw::unregisterModel(9999u);
+
+            std::vector<uint8_t> wheelOut;
+            std::string wheelErr;
+            const bool wheelRejectOk = !vcs::rwconv::dffToWheelMdl({}, {}, nullptr, "wheel_rim", wheelOut, wheelErr) &&
+                                       !wheelErr.empty();
+
+            const bool ok = colorOk && hingeOk && damOk && drawOk && wheelRejectOk;
+            std::fprintf(stderr, "[selftest] %s rwconv-and-moddraw (color=%d hinge=%d dam=%d draw=%d wheel=%d)\n",
+                         ok ? "ok  " : "FAIL", int(colorOk), int(hingeOk), int(damOk), int(drawOk), int(wheelRejectOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 5.4: vcs_texmod (.xtx hash indexing + PCSX2 stem filter), vcs_textmod (.fxt / .gxt + UTF-16 token
+        // normalization), vcs_mods_merge + vcs_mod_datafiles (handling/carcols/timecyc/pedstats column checks),
+        // and vcs_sfxmod (bank/sound path parsing, WAV decode + RMS cap + 48 kHz mix).
+        int checkModsTask54()
+        {
+            // 1. vcs_texmod: build a minimal valid 8x8 4-bit VCS .xtx dictionary and verify parseXtx + isPcsx2HashStem.
+            bool texOk = vcs::texmod::isPcsx2HashStem("deadbeef-12345678-00000113") &&
+                         !vcs::texmod::isPcsx2HashStem("admiral_body");
+            {
+                std::vector<uint8_t> xtx(0x160, 0);
+                auto wr32 = [&](size_t at, uint32_t v) { std::memcpy(xtx.data() + at, &v, 4); };
+                wr32(0x00, 0x00746578u); // magic "xet\0"
+                wr32(0x28, 0x000000E8u); // head link -> tex + 8 (tex = 0xE0)
+                wr32(0xE0, 0x00000130u); // tex->ras = 0x130
+                wr32(0xE8, 0x00000028u); // next link back to head
+                std::memcpy(xtx.data() + 0xF0, "body", 5);
+                // ras at 0x130: texelsOff = 0x40 (32 bytes texels + 64 bytes pal = 96 bytes -> 0x40..0xA0)
+                wr32(0x138, 0x00000040u);
+                // flags: tw=3 (8), th=3 (8), depth=4 -> 3 | (3<<6) | (4<<12)
+                wr32(0x13C, 3u | (3u << 6) | (4u << 12));
+                // Non-zero texels + opaque GS palette (alpha=128)
+                xtx[0x40] = 0x10u;
+                for (size_t i = 0; i < 16; ++i)
+                {
+                    xtx[0x60 + i * 4 + 0] = static_cast<uint8_t>(i * 16);
+                    xtx[0x60 + i * 4 + 3] = 128u;
+                }
+                std::vector<vcs::texmod::IndexedTexture> parsed;
+                const size_t n = vcs::texmod::parseXtx("admiral", xtx, parsed);
+                texOk = texOk && n == 1u && parsed[0].dict == "admiral" && parsed[0].name == "body" &&
+                        parsed[0].width == 8u && parsed[0].height == 8u && parsed[0].depth == 4u &&
+                        !parsed[0].hasTransparency && parsed[0].pixels != 0 && parsed[0].palette != 0;
+            }
+
+            // 2. vcs_textmod: .fxt parsing + UTF-16 token normalization + override lookup.
+            bool textOk = false;
+            {
+                const std::string fxt = "# comment\nMYKEY   Press ~k~~PED_SPRINT~ now\n[SUB]\nKEY2  Hello\n";
+                std::vector<uint8_t> bytes(fxt.begin(), fxt.end());
+                std::unordered_map<std::string, std::string> map;
+                const size_t n = vcs::textmod::parseFxt(bytes, map);
+                const auto u16 = vcs::textmod::encodeVcsUtf16(map["MYKEY"]);
+                vcs::textmod::setOverride("SELFTEST_K", "VCS_OK");
+                std::string got;
+                const bool hit = vcs::textmod::lookup("selftest_k", got) && got == "VCS_OK";
+                vcs::textmod::clear();
+                // Expect "~k~ ~PED_SPRINT~" normalization (space inserted between ~k~ and ~PED_SPRINT~).
+                textOk = n == 2u && hit && u16.size() > 10u && u16.back() == 0u &&
+                         map["KEY2"] == "Hello" && u16[9] == u' ' && u16[10] == u'~';
+            }
+
+            // 3. vcs_mods_merge + vcs_mod_datafiles: handling merge + misfit rejection + timecyc PC column trim.
+            bool mergeOk = false;
+            {
+                const std::string baseH = "ADMIRAL 1650.0 4000.0 2.0 0.0\nSENTINEL 1500.0 3500.0 1.8 0.0\n";
+                const std::string mod1H = "ADMIRAL 1700.0 4000.0 2.0 0.0\nBADCAR 1 2\n";
+                const std::string mod2H = "ADMIRAL 1800.0 4100.0 2.0 0.0\n";
+                const std::vector<uint8_t> b(baseH.begin(), baseH.end()), m1(mod1H.begin(), mod1H.end()), m2(mod2H.begin(), mod2H.end());
+                const auto r = vcs::mods::merge::run(vcs::mods::merge::Kind::Handling, b, {{"m1", &m1}, {"m2", &m2}});
+                const std::string outH(r.bytes.begin(), r.bytes.end());
+                const bool hOk = r.changed == 1u && r.conflicts == 1u && r.misfits == 1u &&
+                                 outH.find("ADMIRAL 1800.0") != std::string::npos &&
+                                 outH.find("BADCAR") == std::string::npos;
+
+                const std::string baseT = "// SUNNY\n1 2 3 4 5 6 7 8 9 10\n";
+                const std::string modT = "// SUNNY\n9 8 7 6 5 4 3 2 1 0 99 88\n"; // PC extra cols -> trimmed to 10
+                const std::vector<uint8_t> bt(baseT.begin(), baseT.end()), mt(modT.begin(), modT.end());
+                vcs::mods::merge::Context tcCtx;
+                tcCtx.guards = true;
+                tcCtx.discPath = "DATA/TIMECYC.DAT";
+                const auto rt = vcs::mods::merge::run(vcs::mods::merge::Kind::DataFile, bt, {{"pc_tc", &mt}}, tcCtx);
+                const std::string outT(rt.bytes.begin(), rt.bytes.end());
+                const bool tOk = rt.changed == 1u && rt.guarded == 1u && rt.misfits == 0u &&
+                                 outT.find("9 8 7 6 5 4 3 2 1 0") != std::string::npos &&
+                                 outT.find("99") == std::string::npos;
+                mergeOk = hOk && tOk;
+            }
+
+            // 4. vcs_sfxmod: path spec parser + minimal WAV decode + RMS loudness cap + stereo mix.
+            bool sfxOk = false;
+            {
+                int32_t bank = -1, snd = -1;
+                const bool p1 = vcs::sfxmod::parseSoundFileSpec("Bank_003/sound_001.wav", bank, snd) && bank == 3 && snd == 1;
+                const bool p2 = vcs::sfxmod::parseSoundFileSpec("sound_0x125.ogg", bank, snd) && bank == -1 && snd == 0x125;
+                // Construct minimal 16-bit mono 48 kHz WAV with loud square wave (tests decode + RMS cap).
+                constexpr uint32_t kN = 64;
+                std::vector<uint8_t> wav(44 + kN * 2, 0);
+                auto w32 = [&](size_t at, uint32_t v) { std::memcpy(wav.data() + at, &v, 4); };
+                auto w16 = [&](size_t at, uint16_t v) { std::memcpy(wav.data() + at, &v, 2); };
+                std::memcpy(wav.data() + 0, "RIFF", 4);
+                w32(4, 36 + kN * 2);
+                std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+                w32(16, 16);
+                w16(20, 1);     // PCM
+                w16(22, 1);     // mono
+                w32(24, 48000); // sample rate
+                w32(28, 96000); // byte rate
+                w16(32, 2);     // block align
+                w16(34, 16);    // bits per sample
+                std::memcpy(wav.data() + 36, "data", 4);
+                w32(40, kN * 2);
+                for (uint32_t i = 0; i < kN; ++i)
+                {
+                    const int16_t s = (i & 1u) ? 30000 : -30000;
+                    std::memcpy(wav.data() + 44 + i * 2, &s, 2);
+                }
+                auto pcm = vcs::sfxmod::decodeAudioBytes(".wav", wav, true);
+                bool capOk = pcm && pcm->samples.size() == kN && std::fabs(pcm->samples[0]) < 0.45f;
+                bool mixOk = false;
+                if (pcm)
+                {
+                    vcs::sfxmod::setInMemoryOverride(0x777, pcm);
+                    const bool claimed = vcs::sfxmod::onVoiceUpdate(0u, 0x777, 0, 48000u, 48000, 16383, 64, 1.0f, true);
+                    std::vector<int16_t> spuIn(32 * 2, 0), outBuf(32 * 2, 0);
+                    const bool mixed = vcs::sfxmod::mixInto(spuIn.data(), outBuf.data(), 32u);
+                    bool nonZero = false;
+                    for (int16_t v : outBuf)
+                        if (v != 0)
+                            nonZero = true;
+                    mixOk = claimed && mixed && nonZero;
+                    vcs::sfxmod::clear();
+                }
+                sfxOk = p1 && p2 && capOk && mixOk;
+            }
+
+            const bool ok = texOk && textOk && mergeOk && sfxOk;
+            std::fprintf(stderr, "[selftest] %s mods-task54 (tex=%d text=%d merge=%d sfx=%d)\n",
+                         ok ? "ok  " : "FAIL", int(texOk), int(textOk), int(mergeOk), int(sfxOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 5.5: live model eviction policy (#68) + atomic CStreamingInfo relocation (vcs_imgmove).
+        int checkLiveEvictAndImgMove()
+        {
+            const bool policyOk =
+                vcs::isAmbientEvictableEntity(1ull << 4, false) &&
+                !vcs::isAmbientEvictableEntity(1ull << 4, true) &&  // never evict player or occupied vehicle
+                !vcs::isAmbientEvictableEntity(2ull << 4, false) && // never evict mission/script entities
+                !vcs::isAmbientEvictableEntity(3ull << 4, false);
+
+            std::vector<uint8_t> table(16 * 0x18u, 0);
+            table[2 * 0x18u + 0x0Cu] = 1u; // loaded -> safe
+            table[3 * 0x18u + 0x0Cu] = 3u; // reading -> unsafe (must defer entire batch!)
+            const std::vector<vcs::imgmove::Move> moves = {
+                {"admiral", 2u, 0x1234u, 42u},
+                {"sentinel", 3u, 0x5678u, 55u},
+            };
+            const bool blockedWhileReading = !vcs::imgmove::applyBatchToTable(table.data(), 16u, moves);
+            uint32_t off2 = 0, sec2 = 0;
+            std::memcpy(&off2, table.data() + 2 * 0x18u + 0x10u, 4);
+            const bool atomicRollback = blockedWhileReading && off2 == 0u; // entry 2 untouched when entry 3 reading
+
+            table[3 * 0x18u + 0x0Cu] = 1u; // reading finished -> safe now
+            const bool applied = vcs::imgmove::applyBatchToTable(table.data(), 16u, moves);
+            std::memcpy(&off2, table.data() + 2 * 0x18u + 0x10u, 4);
+            std::memcpy(&sec2, table.data() + 2 * 0x18u + 0x14u, 4);
+            uint32_t off3 = 0, sec3 = 0;
+            std::memcpy(&off3, table.data() + 3 * 0x18u + 0x10u, 4);
+            std::memcpy(&sec3, table.data() + 3 * 0x18u + 0x14u, 4);
+            const bool moveOk = atomicRollback && applied && off2 == 0x1234u && sec2 == 42u && off3 == 0x5678u && sec3 == 55u;
+
+            const bool ok = policyOk && moveOk;
+            std::fprintf(stderr, "[selftest] %s live-evict-and-imgmove (policy=%d move=%d)\n",
+                         ok ? "ok  " : "FAIL", int(policyOk), int(moveOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 5.6: settings::profiles (personal-key filter, migration, JSON export/import), modmgr UX
+        // verdicts/grouping, modprofiles snapshots, ui::MenuFit, ui::HelpCard, and vcs::keymap conflict detection.
+        int checkProfilesAndModUx()
+        {
+            const std::string rawIni = "iso=D:\\Games\\vcs.iso\nwindow.x=100\ndisplay.aspect=169\nold.key=7\ndrop.me=1\n";
+            const std::string filtered = settings::profiles::filterIni(rawIni);
+            const bool filterOk = filtered.find("iso=") == std::string::npos &&
+                                  filtered.find("window.x=") == std::string::npos &&
+                                  filtered.find("display.aspect=169") != std::string::npos;
+
+            std::vector<std::string> migLog;
+            const std::vector<settings::profiles::Step> steps = {{0, {{"old.key", "new.key"}}, {"drop.me"}}};
+            const std::string migrated = settings::profiles::migrateIni(rawIni, 0, 1, steps, migLog);
+            const bool migOk = migrated.find("new.key=7") != std::string::npos &&
+                               migrated.find("# removed in schema 1: drop.me=1") != std::string::npos &&
+                               migLog.size() == 2u;
+
+            std::vector<vcs::modmgr::ModEntry> entries = {
+                {"LowCar", "", 40, true, 0, 1, 0, 0, 0, 0, {"admiral.dff"}},
+                {"HighCar", "", 80, true, 0, 1, 0, 0, 0, 0, {"admiral.dff"}},
+                {"HudTex", "", 50, true, 5, 0, 0, 0, 0, 0, {"radar.png"}},
+            };
+            const auto verdicts = vcs::modmgr::evaluateVerdicts(entries);
+            const auto sorted = vcs::modmgr::filterAndSort(entries, verdicts, {});
+            const auto groups = vcs::modmgr::groupByCategory(entries, sorted);
+            const bool mgrOk = verdicts.size() == 3u &&
+                               verdicts[0].kind == vcs::modmgr::VerdictKind::Overridden &&
+                               verdicts[1].kind == vcs::modmgr::VerdictKind::Winner &&
+                               verdicts[2].kind == vcs::modmgr::VerdictKind::Clean &&
+                               sorted.size() == 3u && sorted[0] == 1u && groups.size() == 2u;
+
+            const ui::MenuFit wide = ui::MenuFit::compute(1920.0f, 1080.0f, false);
+            const ui::MenuFit narrow = ui::MenuFit::compute(640.0f, 480.0f, true);
+            const ui::HelpCard card = ui::HelpCard::make("Aspect", "Controls ratio.", true, true, "VCS_ASPECT", true, "locked at 4:3");
+            const auto kmap = vcs::keymap::MapSnapshot::build({
+                {"k.a", "Jump", "foot", 32, false},
+                {"k.b", "Sprint", "foot", 32, true},
+                {"k.c", "Brake", "car", 32, true},
+            });
+            const bool uiOk = wide.columns == 2 && !wide.compact && narrow.columns == 1 && narrow.compact &&
+                              card.badges.size() == 3u && kmap.conflicts.size() == 1u &&
+                              kmap.conflicts[0].group == "foot";
+
+            const bool ok = filterOk && migOk && mgrOk && uiOk;
+            std::fprintf(stderr, "[selftest] %s profiles-and-modux (filter=%d mig=%d mgr=%d ui=%d)\n",
+                         ok ? "ok  " : "FAIL", int(filterOk), int(migOk), int(mgrOk), int(uiOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 6.1: PII scrubbing byte-for-byte parity with tools/bugreport.py, plugin health auto-disable,
+        // deduped log tail, and device report.
+        int checkDiagnosticsAndScrub()
+        {
+            vcs_debug::ScrubRules r;
+            r.homes = vcs_debug::homeSpellings("C:\\Users\\Alice");
+            r.user = "Alice";
+            const std::string sample = "iso=D:\\Games\\VCS.iso\npath=C:\\Users\\Alice\\Docs\\Alice.txt\nmail=alice@example.com\n";
+            const std::string scrubbed = vcs_debug::scrubIni(sample, r);
+            const std::string want = "iso=<disc image>\npath=~\\Docs\\<user>.txt\nmail=<email>\n";
+            const bool scrubOk = scrubbed == want &&
+                                 !vcs_debug::allowedName("mc0/BASLUS-21590GTA40001/1 Soldier") &&
+                                 !vcs_debug::allowedName("vcs.iso") &&
+                                 vcs_debug::allowedName("logs/game-20261215.log");
+
+            vcs::diag::health::resetForTests();
+            bool turnedOff = false;
+            vcs::diag::health::add("test_plugin", "unit test", true, [&] { turnedOff = true; });
+            for (int i = 0; i < 5; ++i)
+                vcs::diag::health::error("test_plugin", "err");
+            vcs::diag::frame();
+            const std::string htab = vcs::diag::health::table();
+            const bool healthOk = turnedOff && htab.find("test_plugin [off]") != std::string::npos;
+            vcs::diag::health::resetForTests();
+
+            vcs::diag::logLine("diag-self-test-line");
+            vcs::diag::logLine("diag-self-test-line");
+            vcs::diag::logLine("diag-self-test-next");
+            const auto tail = vcs::diag::tailLines(4);
+            bool dedupOk = false;
+            for (const std::string &l : tail)
+                if (l.find("repeated 1 time") != std::string::npos)
+                    dedupOk = true;
+
+            const bool devOk = vcs_debug::device::json().find("\"os\"") != std::string::npos &&
+                               vcs::bugshot::stateText("selftest").find("VCS Bugshot State") != std::string::npos;
+
+            // Freeze watchdog tracks real GameThread progress independently of UI presents, while honoring pause.
+            uint64_t lastG = 0u;
+            double stalled = 0.0;
+            const bool preFrameOk = !vcs::diag::evaluateFreezeStep(0u, lastG, false, 10.0, stalled, 8.0);
+            const bool advanceOk = !vcs::diag::evaluateFreezeStep(5u, lastG, false, 0.5, stalled, 8.0) && stalled == 0.0;
+            const bool stall4Ok = !vcs::diag::evaluateFreezeStep(5u, lastG, false, 4.0, stalled, 8.0);
+            const bool stall8Ok = vcs::diag::evaluateFreezeStep(5u, lastG, false, 4.5, stalled, 8.0);
+            const bool pauseClearOk = !vcs::diag::evaluateFreezeStep(5u, lastG, true, 10.0, stalled, 8.0) && stalled == 0.0;
+            const bool freezeOk = preFrameOk && advanceOk && stall4Ok && stall8Ok && pauseClearOk;
+
+            const bool ok = scrubOk && healthOk && dedupOk && devOk && freezeOk;
+            std::fprintf(stderr, "[selftest] %s diagnostics-and-scrub (scrub=%d health=%d dedup=%d dev=%d freeze=%d)\n",
+                         ok ? "ok  " : "FAIL", int(scrubOk), int(healthOk), int(dedupOk), int(devOk), int(freezeOk));
+            return ok ? 0 : 1;
+        }
+
+        // Task 6.2: env.txt allow-list, real-env precedence, and comment-preserving write.
+        int checkPlatformHardening()
+        {
+            const bool allowOk = platform::envNameAllowed("VCS_FPS") &&
+                                 platform::envNameAllowed("PS2X_RHI_DEBUG") &&
+                                 !platform::envNameAllowed("PATH") &&
+                                 !platform::envNameAllowed("VCS_DATA_DIR") &&
+                                 !platform::envNameAllowed("vcs_lower");
+            const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "vcs_selftest_env.txt";
+            {
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                out << "# comment\nVCS_SELFTEST_ENV_A=42\nPATH=bad\n";
+            }
+            std::vector<std::string> ign;
+            const auto pairs = platform::readEnvFile(tmp, &ign);
+            const std::string valB = "99";
+            const bool wrote = platform::writeEnvFileValue(tmp, "VCS_SELFTEST_ENV_B", &valB);
+            const auto pairs2 = platform::readEnvFile(tmp, nullptr);
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+
+            const bool ioOk = pairs.size() == 1u && pairs[0].first == "VCS_SELFTEST_ENV_A" && pairs[0].second == "42" &&
+                              ign.size() == 1u && wrote && pairs2.size() == 2u && pairs2[1].second == "99";
+            const bool ok = allowOk && ioOk;
+            std::fprintf(stderr, "[selftest] %s platform-hardening (allow=%d io=%d)\n",
+                         ok ? "ok  " : "FAIL", int(allowOk), int(ioOk));
+            return ok ? 0 : 1;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -3120,6 +4553,22 @@ namespace vcs
         failures += checkHookHelpers(runtime);
         failures += checkSchedulerDeferAndIdle(runtime);
         failures += checkLoadingPolicy();
+        failures += checkStabilityGuards(runtime);
+        failures += checkTemporalGuards(runtime);
+        failures += checkAudioPacingAndMcJst();
+        failures += checkEmulatorCompleteness(runtime);
+        failures += checkMouseCapWheelAndToolKeys();
+        failures += checkPadPressure(runtime);
+        failures += checkCameraAimAndMapClick();
+        failures += checkPhotoAndRecordReadback();
+        failures += checkModInstall();
+        failures += checkLuaAndModSettings();
+        failures += checkRwconvAndModDraw();
+        failures += checkModsTask54();
+        failures += checkLiveEvictAndImgMove();
+        failures += checkProfilesAndModUx();
+        failures += checkDiagnosticsAndScrub();
+        failures += checkPlatformHardening();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }

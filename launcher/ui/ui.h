@@ -63,8 +63,20 @@ namespace ui
         int disabled = 0;         // > 0: drawn without input (a group fading out)
 
         bool animating = false;
+        bool relayout = false;    // [vcs][sa] screen requested an extra layout pass before presenting
         double wakeAt = 0;        // the earliest time something wants a frame (0: none)
         platform::Cursor cursor = platform::Cursor::Arrow;
+
+        struct HitBox
+        {
+            Id id = 0;
+            Rect rect;
+            int layer = 0;
+            bool enabled = true;
+            bool focusable = false;
+        };
+        bool recordHits = false;
+        std::vector<HitBox> hits;
 
         Id tooltipId = 0;
         double tooltipSince = 0;

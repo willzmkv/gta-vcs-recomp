@@ -1859,3 +1859,16 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   (b) `vcs_hook::CheckpointDefer` wraps the guest call;
   (c) post-call code explicitly checks `!g_checkpointUnwind && ctx->pc == ra`;
   (d) the specific hook exception is approved and recorded in this file.
+
+## 2026-12-15 - Approved Rule 2 post-call exceptions for live eviction (`0x003C8618`) and Lua SCM bridge (`0x002560D8`)
+
+- **`src/game/vcs_stream.cpp::callRemoveModelSafe` (`0x003C8618` `CStreaming::RemoveModel`):**
+  - (a) Callee graph (`0x432F08`, `0x3C66B0`, `0x2208D0`, `0x3C6720`, `0x3C8BC8`, `0x3C6510`, `0x476968`, `0x3A5A30`, `0x10CE80`, `0x46FE00`, `0x225610`) performs synchronous pool/list/heap teardown with no blocking syscalls or `DelayThread`;
+  - (b) wrapped in `vcs_hook::CheckpointDefer defer(true)`;
+  - (c) checks `finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kEvictReturnSentinel` before restoring `*ctx = saved`;
+  - (d) approved for `VCS_LIVE_EVICT` (`#68`, disable via `VCS_LIVE_EVICT=0`).
+- **`src/game/vcs_script.cpp::execOnGameThread` (`0x002560D8` `CRunningScript::ProcessOneCommand`):**
+  - (a) Invoked only on a scratch unlinked `CRunningScript` on the game thread with `isUnsafeDirectOpcode()` rejecting blocking/flow-control opcodes (`WAIT`, `GOTO`, `TERMINATE_THIS_SCRIPT`, `START_NEW_SCRIPT`, `DO_FADE`, `LOAD_ALL_MODELS_NOW`, `LOAD_SCENE`, `LAUNCH_MISSION`);
+  - (b) wrapped in `vcs_hook::CheckpointDefer`;
+  - (c) checks `finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kReturnSentinel` before reading outputs or restoring `*ctx = saved`;
+  - (d) approved for `VCS_LUA` (`vcs_lua.cpp`, disable via `VCS_LUA=0`).

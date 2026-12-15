@@ -14,6 +14,7 @@ URL, FETCHCONTENT_FULLY_DISCONNECTED): nothing is downloaded. tools/release.py r
 The pins stay in the CMake files; this reads them, so there is one list.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -96,9 +97,45 @@ def _move(src, dst):
     _remove_tree(src)
 
 
-def download(url, out):
+def sha256_file(path):
+    """SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_tree(root):
+    """Deterministic SHA-256 over all files inside a fetched dependency directory."""
+    h = hashlib.sha256()
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            fp = os.path.join(dirpath, fn)
+            rel = os.path.relpath(fp, root).replace(os.sep, "/")
+            entries.append((rel, fp))
+    entries.sort(key=lambda x: x[0])
+    for rel, fp in entries:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(sha256_file(fp).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def download(url, out, expected_sha256=None):
     tc.download_file(url, out + ".part", timeout=120)
+    got = sha256_file(out + ".part")
+    if expected_sha256 and got.lower() != expected_sha256.lower():
+        os.remove(out + ".part")
+        tc.fail("SHA-256 mismatch for %s: expected %s, got %s" % (url, expected_sha256, got), "download_failed")
     os.replace(out + ".part", out)
+    return got
 
 
 def fetch(out_dir, platform=None):
@@ -125,6 +162,7 @@ def fetch(out_dir, platform=None):
             _move(os.path.join(target + ".x", inner[0]) if len(inner) == 1 else target + ".x", target)
             if os.path.isdir(target + ".x"):
                 _remove_tree(target + ".x")
+            dep["sha256"] = sha256_tree(target)
             continue
         print("[deps] %s %s (%s)" % (dep["name"], dep["tag"], dep["repo"]))
         cmd = ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", dep["tag"],
@@ -132,10 +170,11 @@ def fetch(out_dir, platform=None):
         if subprocess.run(cmd).returncode != 0:
             tc.fail("git clone of %s %s failed" % (dep["repo"], dep["tag"]), "download_failed")
         _remove_tree(os.path.join(target, ".git"))
+        dep["sha256"] = sha256_tree(target)
     if ffmpeg:
         tc.stage("dep_ffmpeg", "Fetching FFmpeg")
         print("[deps] ffmpeg (%s)" % ffmpeg["url"])
-        download(ffmpeg["url"], os.path.join(out_dir, ffmpeg["file"]))
+        ffmpeg["sha256"] = download(ffmpeg["url"], os.path.join(out_dir, ffmpeg["file"]))
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
     print("[deps] %d libraries%s in %s (%s)" % (len(deps), " and FFmpeg" if ffmpeg else "", out_dir, platform))
@@ -153,11 +192,24 @@ def check(out_dir, platform=None):
         return ["no manifest.json (not made by tools/deps.py fetch)"]
     if manifest.get("platform", "windows") != platform:  # older manifests: Windows
         return ["made for %s, not %s" % (manifest.get("platform", "windows"), platform)]
-    have = {(d["name"], d["repo"], d["tag"]) for d in manifest.get("deps", [])}
-    problems = ["%s %s missing or at another pin" % (d["name"], d["tag"]) for d in deps
-                if (d["name"], d["repo"], d["tag"]) not in have or not os.path.isdir(os.path.join(out_dir, d["name"]))]
-    if ffmpeg and not os.path.isfile(os.path.join(out_dir, ffmpeg["file"])):
-        problems.append(ffmpeg["file"] + " missing")
+    have = {(d["name"], d["repo"], d["tag"]): d for d in manifest.get("deps", [])}
+    problems = []
+    for d in deps:
+        rec = have.get((d["name"], d["repo"], d["tag"]))
+        target = os.path.join(out_dir, d["name"])
+        if not rec or not os.path.isdir(target):
+            problems.append("%s %s missing or at another pin" % (d["name"], d["tag"]))
+            continue
+        if rec.get("sha256") and sha256_tree(target) != rec["sha256"]:
+            problems.append("%s SHA-256 mismatch (corrupted or modified)" % d["name"])
+    if ffmpeg:
+        ff_path = os.path.join(out_dir, ffmpeg["file"])
+        if not os.path.isfile(ff_path):
+            problems.append(ffmpeg["file"] + " missing")
+        else:
+            rec_ff = manifest.get("ffmpeg") or {}
+            if rec_ff.get("sha256") and sha256_file(ff_path) != rec_ff["sha256"]:
+                problems.append(ffmpeg["file"] + " SHA-256 mismatch")
     return problems
 
 

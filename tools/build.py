@@ -145,7 +145,8 @@ def write_build_info(iso):
     (tools/doctor.py) to tell "Play" from "Update the build"."""
     import recompile
     stamp = recompile.read_stamp() or {}
-    info = {"source": tc.source_version(), "generated_inputs": stamp.get("inputs", ""), "opt": built_opt(),
+    info = {"source": tc.source_version(), "game_inputs": tc.game_inputs_hash(),
+            "generated_inputs": stamp.get("inputs", ""), "opt": built_opt(),
             "cpu": tc.cached_value(tc.BUILD_DIR, "PS2X_CPU") or "AVX2", "iso": iso or "", "time": int(time.time())}
     with open(BUILD_INFO, "w", encoding="utf-8") as f:
         json.dump(info, f, indent=1)

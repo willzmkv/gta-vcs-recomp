@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gamectl  # noqa: E402
+import slots  # noqa: E402
 import toolchain as tc  # noqa: E402
 
 ROOT = tc.ROOT if hasattr(tc, "ROOT") else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -123,36 +124,42 @@ class Scm:
 
 
 class Game:
-    def __init__(self, proc, log_path, port=gamectl.DEFAULT_PORT):
+    def __init__(self, proc, log_path, port=gamectl.DEFAULT_PORT, slot=None):
         self.proc = proc
         self.log_path = log_path
         self.port = port
+        self._slot = slot
 
     @classmethod
     def start(cls, save=None, name="rig", seconds=3600, env=None, data_dir=None, port=None):
         """port: a control port of its own, so several games can run side by side (each with its own card)."""
         port = port or gamectl.DEFAULT_PORT
         data = data_dir or os.path.join(ROOT, "build", "rig", "data" if port == gamectl.DEFAULT_PORT else "data%d" % port)
-        if save:
-            os.makedirs(data, exist_ok=True)
-            copy_card(os.path.join(save, "mc0"), os.path.join(data, "mc0"))
-        else:
-            if os.path.isdir(data):
-                shutil.rmtree(data)
-            os.makedirs(data)
-        e = dict(os.environ)
-        e["VCS_DATA_DIR"] = os.path.abspath(data)
-        e["PS2X_CONTROL_PORT"] = str(port)
-        e.update(env or {})
-        # run.py logs to build/run/<name>.log; no inherited pipes, so a caller's shell does not wait for the game. Hidden
-        # (test runs; VCS_TEST_VISIBLE=1 shows the window)
-        proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "run.py"), str(int(seconds)), name, "--control",
-                                 "--hidden"],
-                                cwd=ROOT, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, start_new_session=not tc.IS_WINDOWS)
-        gamectl.wait(port=port, timeout=90)
-        # where run.py writes it: the build folder's run/ (tools/build_dir.py may have moved it out of build/)
-        return cls(proc, os.path.join(tc.BUILD, "run", name + ".log"), port)
+        slot = slots.acquire("game", quiet=True)
+        try:
+            if save:
+                os.makedirs(data, exist_ok=True)
+                copy_card(os.path.join(save, "mc0"), os.path.join(data, "mc0"))
+            else:
+                if os.path.isdir(data):
+                    shutil.rmtree(data)
+                os.makedirs(data)
+            e = dict(os.environ)
+            e["VCS_DATA_DIR"] = os.path.abspath(data)
+            e["PS2X_CONTROL_PORT"] = str(port)
+            e.update(env or {})
+            # run.py logs to build/run/<name>.log; no inherited pipes, so a caller's shell does not wait for the game. Hidden
+            # (test runs; VCS_TEST_VISIBLE=1 shows the window)
+            proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "run.py"), str(int(seconds)), name, "--control",
+                                     "--hidden"],
+                                    cwd=ROOT, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=not tc.IS_WINDOWS)
+            gamectl.wait(port=port, timeout=90)
+            # where run.py writes it: the build folder's run/ (tools/build_dir.py may have moved it out of build/)
+            return cls(proc, os.path.join(tc.BUILD, "run", name + ".log"), port, slot=slot)
+        except Exception:
+            slots.release(slot)
+            raise
 
     def alive(self):
         return self.proc is None or self.proc.poll() is None
@@ -332,22 +339,26 @@ class Game:
 
     def quit(self):
         try:
-            gamectl.send("quit", port=self.port, timeout=10)
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=30)
-        except Exception:
-            # the game (a child of tools/run.py) too: killing only run.py left a hung game holding the control port
-            if tc.IS_WINDOWS:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True)
-            else:
-                # run.py and the game share the session started for them (start): the whole group goes
-                import signal
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except OSError:
-                    self.proc.kill()
+            try:
+                gamectl.send("quit", port=self.port, timeout=10)
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=30)
+            except Exception:
+                # the game (a child of tools/run.py) too: killing only run.py left a hung game holding the control port
+                if tc.IS_WINDOWS:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True)
+                else:
+                    # run.py and the game share the session started for them (start): the whole group goes
+                    import signal
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except OSError:
+                        self.proc.kill()
+        finally:
+            slots.release(self._slot)
+            self._slot = None
 
 
 def main():

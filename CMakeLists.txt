@@ -15,7 +15,7 @@ option(VCS_BUILD_TOOLS "Build the PS2Recomp recompiler/analyzer" ON)
 
 set(PS2X_BUILD_RECOMP ${VCS_BUILD_TOOLS} CACHE BOOL "" FORCE)
 set(PS2X_BUILD_ANALYZER ${VCS_BUILD_TOOLS} CACHE BOOL "" FORCE)
-set(PS2X_BUILD_TEST OFF CACHE BOOL "" FORCE)
+option(PS2X_BUILD_TEST "Build PS2Recomp ps2xTest unit tests" OFF)
 set(PS2X_BUILD_STUDIO OFF CACHE BOOL "" FORCE)
 
 # Linux (docs/LINUX.md) and Windows' llvm-mingw (DECISIONS.md 2026-11-03): clang 19+ only - the same compiler as
@@ -114,11 +114,19 @@ set(PS2X_RUNNER_MAIN "${CMAKE_SOURCE_DIR}/src/main.cpp" CACHE FILEPATH "" FORCE)
 
 set(PS2X_PARALLEL_GS_DIR "${CMAKE_SOURCE_DIR}/third_party/parallel-gs" CACHE PATH "" FORCE)
 if(VCS_HAVE_GENERATED)
+    # [vcs][sa] Sandboxed Lua 5.4 runtime for mod scripts (third_party/lua, MIT; no os/io/package/debug libs).
+    file(GLOB VCS_LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/third_party/lua/*.c")
+    add_library(vcs_lua_core STATIC ${VCS_LUA_SOURCES})
+    target_include_directories(vcs_lua_core PUBLIC "${CMAKE_SOURCE_DIR}/third_party/lua")
+    if(NOT MSVC)
+        target_compile_options(vcs_lua_core PRIVATE -Wno-everything)
+    endif()
+
     add_subdirectory(src/platform)
     add_subdirectory(src/rhi)
     add_subdirectory(src/render)
     add_library(vcs_host INTERFACE)
-    target_link_libraries(vcs_host INTERFACE vcs_platform vcs_render)
+    target_link_libraries(vcs_host INTERFACE vcs_platform vcs_render vcs_lua_core)
     set(PS2X_HOST_PLATFORM_TARGET vcs_host CACHE STRING "" FORCE)
 endif()
 add_subdirectory(third_party/PS2Recomp)

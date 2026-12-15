@@ -17,6 +17,7 @@ set(VCS_UI_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/render/d3d11/ui.hlsl")
 
 set(VCS_LAUNCHER_COMMON
     main.cpp
+    core/i18n.cpp
     core/png.cpp
     render/draw.cpp
     render/font.cpp
@@ -33,7 +34,9 @@ set(VCS_LAUNCHER_COMMON
     screens/overlays.cpp
     screens/gallery.cpp
     screens/gamemenu.cpp
+    screens/report.cpp
     model/tasks.cpp
+    model/tasklog.cpp
     model/game_config.cpp
     model/hardware.cpp
     model/scskiller.cpp
@@ -41,7 +44,11 @@ set(VCS_LAUNCHER_COMMON
     model/process.cpp
     model/disc_check.cpp
     model/json.cpp
+    model/mods_native.cpp
+    model/saves_formats.cpp
+    model/saves_native.cpp
     "${VCS_ROOT}/src/disc/iso_image.cpp"
+    "${VCS_ROOT}/src/mods/vcs_mod_install.cpp"
 )
 
 if(WIN32)

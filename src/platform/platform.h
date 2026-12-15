@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace platform
 {
@@ -151,6 +152,9 @@ namespace platform
     // nativeWindow()) and the Dear ImGui context with its input backend; the ImGui renderer belongs to the RHI.
     bool init(const WindowDesc &desc);
     void shutdown();
+    // [vcs][sa] Arms a detached watchdog that forces _Exit(0) if shutdown hangs beyond `timeoutMs`
+    // (default 3000 ms; VCS_QUIT_WATCHDOG_MS=0 disables).
+    void startQuitWatchdog(uint32_t timeoutMs = 3000u);
     bool ready();
     void *nativeWindow(); // HWND on Windows, null elsewhere
 
@@ -266,4 +270,10 @@ namespace platform
 
     // PNG (8-bit RGB, rows top-down) - screenshots.
     bool writePng(const char *path, const uint8_t *rgb, int width, int height);
+
+    // [vcs][sa] Raw RFC-1951 deflate (no zlib header) into `out` (capped at `limit` bytes): used by vcs_mod_install.
+    bool inflate(const uint8_t *data, size_t size, size_t limit, std::vector<uint8_t> &out);
+
+    // [vcs][sa] Files / folders dropped onto the window (SDL_EVENT_DROP_FILE) since the last call (main thread).
+    std::vector<std::string> takeDroppedFiles();
 }

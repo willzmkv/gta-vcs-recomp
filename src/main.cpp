@@ -22,6 +22,9 @@
 #include "disc/iso_image.h"
 #include "disc/vcs_disc_id.h"
 #include "game/vcs_aim.h"
+#include "game/vcs_aimbar.h"
+#include "game/vcs_bugshot.h"
+#include "game/vcs_diag.h"
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
@@ -29,6 +32,12 @@
 #include "game/vcs_movie.h"
 #include "game/vcs_hud.h"
 #include "game/vcs_input.h"
+#include "game/vcs_keymap_view.h"
+#include "game/vcs_lua.h"
+#include "game/vcs_photo.h"
+#include "game/vcs_record.h"
+#include "game/vcs_sfxmod.h"
+#include "game/vcs_toolkeys.h"
 #include "game/vcs_dualsense.h"
 #include "game/vcs_prompts.h"
 #include "game/vcs_volume.h"
@@ -42,11 +51,17 @@
 #include "game/vcs_streaming_trace.h"
 #include "mods/modloader.h"
 #include "mods/rwconv.h"
+#include "mods/vcs_imgmove.h"
+#include "mods/vcs_moddraw.h"
+#include "mods/vcs_texmod.h"
+#include "mods/vcs_textmod.h"
 #include "game/vcs_world_detail.h"
+#include "platform/env_file.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
 #include "render/upscaler.h"
 #include "rhi/rhi.h"
+#include "settings/profiles.h"
 #include "settings/settings.h"
 #include "ui/settings_menu.h"
 #include "ui/trainer_menu.h"
@@ -195,6 +210,7 @@ namespace
     // checked (the horizontal view reaches 124 degrees at 32:9 with the game's 70-degree FOV).
     constexpr float kNarrowestAspect = 4.0f / 3.0f, kWidestAspect = 32.0f / 9.0f;
     float g_appliedAspect = 0.0f;
+    fs::path g_dataDir;
 
     // The window's shape for "Match window", false while there is no window (or it is minimised).
     bool windowAspect(float &aspect)
@@ -276,8 +292,7 @@ namespace
     // menu waits for a key to bind.
     void screenshotKey()
     {
-        const int key = settings::value("controls.screenshot_key");
-        if (ui::settingsMenuWaitingForKey() || !(platform::keyPressed(key) || ps2control::keyPressed(key)))
+        if (!vcs::toolkeys::pressed(vcs::toolkeys::Tool::Screenshot))
             return;
         ui::hideScreenshotNotices();
         const char *env = std::getenv("VCS_SCREENSHOT_DIR");
@@ -934,12 +949,15 @@ namespace
         }
 
         vcs::input::registerSettings(); // the Keyboard & mouse and Gamepad pages (game/vcs_input.h)
+        vcs::toolkeys::registerSettings(); // Tool keys mode / chord / F3 / F4 bindings (game/vcs_toolkeys.h)
+        vcs::record::registerSettings(); // Game > Recording & F12 record key (game/vcs_record.h)
         vcs::dualsense::registerSettings(); // the Gamepad page's DualSense section (game/vcs_dualsense.h)
         vcs::mods::registerSettings(exeDirectory()); // the Mods page: modloader/ and texture packs (mods/modloader.h)
         vcs::prompts::registerSettings(); // the Enhancements page: button prompts by device (game/vcs_prompts.h)
         vcs::world::registerSettings();   // Enhancements > World: density, draw distance (game/vcs_world_detail.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
         vcs::aim::registerSettings();     // Enhancements > Combat: the free-aim reticle (game/vcs_aim.h)
+        vcs::aimbar::registerSettings();  // Enhancements > Combat: free-aim health bar (game/vcs_aimbar.h)
 
         s = {};
         s.key = "graphics.perf_overlay";
@@ -1069,6 +1087,14 @@ int main(int argc, char *argv[])
     vcs::installCrashHandlers();
     try
     {
+        // Load player env.txt overrides before the first getenv() (real environment variables always win).
+        {
+            const fs::path envPath = exeDirectory() / "env.txt";
+            const auto rep = platform::applyEnvFile(envPath);
+            for (const std::string &l : rep.logLines(envPath))
+                std::fprintf(stderr, "%s\n", l.c_str());
+        }
+        vcs::diag::applySafeMode(exeDirectory());
         // the hardware (D3D11) renderer unless PS2X_GS says otherwise: the runtime's own default is the software GS
         // (~5 fps), which only tools/run.py and the test tools used to override - vcs.exe started on its own got it
         if (const char *gs = std::getenv("PS2X_GS"); !gs || !*gs)
@@ -1098,6 +1124,8 @@ int main(int argc, char *argv[])
         }
 
         const fs::path data = dataDirectory();
+        g_dataDir = data;
+        vcs::diag::startRunLog(data);
         const fs::path elfPath = data / "cache" / kElfName;
         std::string error;
         if (const int code = stageElf(iso, elfPath, error))
@@ -1138,12 +1166,18 @@ int main(int argc, char *argv[])
                                         followWindowAspect();
                                         ui::drawSettingsMenu();
                                         ui::drawTrainerMenu();
+                                        vcs::aimbar::frame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
                                         ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput());
                                         vcs::input::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
                                         vcs::dualsense::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
                                         vcs::volume::onHostFrame();
                                         vcs::mods::onHostFrame(); // mod / texture switches, live (mods/modloader.h)
                                         vcs::prompts::onHostFrame();
+                                        vcs::lua::drawScriptHud();
+                                        vcs::photo::frame(g_dataDir);
+                                        vcs::record::frame();
+                                        vcs::bugshot::frame();
+                                        vcs::diag::frame();
                                         drawFrameRateCounter();
                                     },
                                     nullptr, nullptr);
@@ -1168,6 +1202,49 @@ int main(int argc, char *argv[])
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)
         vcs::input::install(runtime);   // the player's bindings feed the pad (game/vcs_input.h)
+        vcs::aimbar::install(runtime);  // free-aim target health bar overlay (game/vcs_aimbar.h)
+        vcs::toolkeys::install();       // unified tool-key dispatcher (F8 / F3 / F4 / F12, game/vcs_toolkeys.h)
+        vcs::photo::install(runtime);   // camera photo PNG saver (game/vcs_photo.h)
+        vcs::record::install(data);     // native MP4 recorder (game/vcs_record.h)
+        vcs::bugshot::install(data);    // F9 Bugshot capture (game/vcs_bugshot.h)
+        vcs::diag::ready(runtime);      // 8s freeze watchdog + health table + `report` command (game/vcs_diag.h)
+        vcs::lua::install(runtime);     // sandboxed Lua 5.4 mod script runtime (game/vcs_lua.h)
+        vcs::moddraw::installControlCommand(); // host hybrid PC model renderer (mods/vcs_moddraw.h)
+        vcs::texmod::installControlCommand();  // name-based texture replacements (mods/vcs_texmod.h)
+        vcs::textmod::install(runtime);        // .fxt / PC .gxt text mods over CText::Get (mods/vcs_textmod.h)
+        vcs::sfxmod::installControlCommand();  // .wav / .ogg / .mp3 SFX mods over native sound (game/vcs_sfxmod.h)
+        vcs::imgmove::installControlCommand(); // dynamic post-boot streaming relocation (mods/vcs_imgmove.h)
+        ps2control::addCommand("profiles", [](const std::string &args, ps2control::Reply reply) {
+            const settings::profiles::Roots roots{exeDirectory(), g_dataDir};
+            if (args.empty() || args == "summary")
+                return reply("ok " + settings::profiles::summary(roots));
+            if (args == "list")
+            {
+                const auto list = settings::profiles::list(roots);
+                std::string out = "ok count=" + std::to_string(list.size());
+                for (const auto &p : list)
+                    out += " " + p.name;
+                return reply(out);
+            }
+            std::string err;
+            if (args.rfind("save ", 0) == 0)
+            {
+                const bool ok = settings::profiles::save(roots, args.substr(5), "0.2.3", err);
+                return reply(ok ? "ok" : "error " + err);
+            }
+            if (args.rfind("load ", 0) == 0)
+            {
+                const bool ok = settings::profiles::load(roots, args.substr(5), err);
+                return reply(ok ? "ok" : "error " + err);
+            }
+            reply("error usage: profiles [summary|list|save <name>|load <name>]");
+        });
+        ps2control::addCommand("keymap", [](const std::string &, ps2control::Reply reply) {
+            const auto snap = vcs::keymap::MapSnapshot::fromSettings();
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "ok keys=%zu conflicts=%zu", snap.byKeyCode.size(), snap.conflicts.size());
+            reply(buf);
+        });
         vcs::dualsense::install(runtime); // the DualSense light bar / adaptive triggers (game/vcs_dualsense.h)
         vcs::volume::install(runtime);  // the game's music / effects levels follow the settings (game/vcs_volume.h)
         vcs::fog::install(runtime);     // the fog settings scale the game's fog range (game/vcs_fog.h)
@@ -1270,11 +1347,21 @@ int main(int argc, char *argv[])
             reply(std::string("ok freeze=") + (gsHwHiZFreeze() ? "1" : "0"));
         });
         vcs::configureWatch(runtime.memory().getRDRAM());
-        vcs::runSelfTest(runtime);
+        const bool selfTestOk = vcs::runSelfTest(runtime);
+        if (const char *st = std::getenv("VCS_SELFTEST"); st && std::strcmp(st, "exit") == 0)
+        {
+            std::cout.flush();
+            std::cerr.flush();
+            std::_Exit(selfTestOk ? 0 : 1);
+        }
         vcs::startWatchdog(runtime);
         vcs::startProfiler(runtime);
         runtime.run();
+        vcs::lua::shutdown();    // unload Lua mod VMs cleanly before exit (game/vcs_lua.h)
+        vcs::record::shutdown(); // finish muxing any active MP4 before exit (game/vcs_record.h)
+        vcs::diag::shutdown();   // drain run log, stop freeze watchdog, remove .running sentinel (game/vcs_diag.h)
         vcs::dualsense::reset(); // dark light bar, triggers released (game/vcs_dualsense.h)
+        platform::startQuitWatchdog(3000u); // force clean exit in 3 s if OS/audio/driver teardown stalls after shutdowns
 #if defined(PS2X_PGO_GEN)
         __llvm_profile_write_file(); // instrumented build: _Exit skips the atexit handler that writes the profile
 #endif

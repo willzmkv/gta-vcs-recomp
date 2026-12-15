@@ -1,6 +1,9 @@
 // See rig.h.
 #include "debug/rig.h"
 #include "game/vcs_freecam.h"
+#include "game/vcs_diag.h"
+#include "game/vcs_lua.h"
+#include "game/vcs_stream.h"
 #include "game/vcs_trainer.h"
 
 #include "ps2_runtime.h"
@@ -741,8 +744,11 @@ namespace vcs::rig
     {
         g_rdram = rdram;
         g_frames.fetch_add(1, std::memory_order_relaxed);
+        vcs::diag::notifyGameProgress();
         checkPendingScripts(rdram);
         cruiseFrame(rdram);
+        vcs::lua::onGameFrame(rdram, ctx, runtime);
+        vcs::onStreamGameFrame(rdram, ctx, runtime);
         if (g_trace)
         {
             std::fprintf(g_trace, "%llu %u %.6g", static_cast<unsigned long long>(g_frames.load()), rd32(rdram, 0x4CD104u),
