@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2_stubs.h"
+#include "runtime/ps2_mc_util.h" // [gta-recomp][sa] formatMcDateTime
 
 #include <array>
 #include <cstdint>

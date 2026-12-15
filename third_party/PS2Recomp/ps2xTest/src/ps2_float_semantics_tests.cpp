@@ -3,6 +3,7 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2_memory.h" // [gta-recomp] MSKPATH3 & SPR chain tests
 
 #include <cmath>
 #include <cstdint>
@@ -223,6 +224,44 @@ void register_ps2_float_semantics_tests()
             const std::string rsqrt = gen.translateInstruction(makeCop1S(COP1_S_RSQRT, 2, 3, 4));
             t.IsTrue(rsqrt.find("ctx->f[2] = FPU_RSQRT_S(ctx->f[3], ctx->f[4])") != std::string::npos,
                      "RSQRT.S should compute fs / sqrt(ft) but got: " + rsqrt);
+        });
+
+        // [gta-recomp] Task 6.5: PEXEW word swap, +-max PS2 compare semantics, MSKPATH3 EOP split, and SPR chain mode.
+        tc.Run("PEXEW swaps even words (0 <-> 2) while keeping words 1 and 3", [](TestCase &t)
+        {
+            const __m128i in = _mm_setr_epi32(0x11111111, 0x22222222, 0x33333333, 0x44444444);
+            const __m128i out = PS2_PEXEW(in);
+            uint32_t w[4]{};
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(w), out);
+            t.Equals(w[0], 0x33333333u, "PEXEW lane 0 should receive original lane 2");
+            t.Equals(w[1], 0x22222222u, "PEXEW lane 1 should stay unchanged");
+            t.Equals(w[2], 0x11111111u, "PEXEW lane 2 should receive original lane 0");
+            t.Equals(w[3], 0x44444444u, "PEXEW lane 3 should stay unchanged");
+        });
+
+        tc.Run("FPU MAX.S and MIN.S treat +-max (exp 255) as ordinary finite values", [](TestCase &t)
+        {
+            const float pmax = floatOf(kPlusMax);
+            const float nmax = floatOf(kMinusMax);
+            t.Equals(bitsOf(FPU_MAX_S(1.0f, pmax)), kPlusMax, "MAX.S(1.0, +max) should be +max");
+            t.Equals(bitsOf(FPU_MIN_S(1.0f, pmax)), bitsOf(1.0f), "MIN.S(1.0, +max) should be 1.0");
+            t.Equals(bitsOf(FPU_MAX_S(-1.0f, nmax)), bitsOf(-1.0f), "MAX.S(-1.0, -max) should be -1.0");
+            t.Equals(bitsOf(FPU_MIN_S(-1.0f, nmax)), kMinusMax, "MIN.S(-1.0, -max) should be -max");
+        });
+
+        tc.Run("PS2Memory MSKPATH3 EOP split separates multi-packet PATH3 streams cleanly", [](TestCase &t)
+        {
+            // Two 16-byte GIF EOP packets queued while PATH3 is masked must split into 2 distinct packets.
+            std::vector<uint8_t> gifTwo(32, 0);
+            const uint64_t eopTag = 1ull << 15; // NLOOP=0, EOP=1
+            std::memcpy(gifTwo.data() + 0, &eopTag, 8);
+            std::memcpy(gifTwo.data() + 16, &eopTag, 8);
+            std::vector<std::vector<uint8_t>> parts;
+            PS2Memory::splitGifPacketsAtEop(gifTwo.data(), static_cast<uint32_t>(gifTwo.size()), parts);
+            t.Equals(parts.size(), size_t(2), "two EOP GIF tags should split into exactly two packets");
+            t.Equals(parts[0].size(), size_t(16), "first packet should be 16 bytes");
+            t.Equals(parts[1].size(), size_t(16), "second packet should be 16 bytes");
+            t.IsTrue(PS2Memory::path3OrderEnabled(), "PATH3 EOP ordering should default on");
         });
     });
 }

@@ -47,6 +47,10 @@ class PS2IopTransport;
 class EeScheduler;
 struct EeEvent;
 
+// [gta-recomp][sa] VRNEXT writes the stepped 23-bit LFSR R into ft (vu_translation_helpers.cpp).
+// PS2X_VU0_RNEXT=0 / VCS_VU0_RNEXT=0 restores the legacy no-write behaviour (Rule 1).
+bool ps2Vu0RnextWrites();
+
 enum PS2Exception
 {
     EXCEPTION_TLB_REFILL = 0x02,          // TLB refill/load exception

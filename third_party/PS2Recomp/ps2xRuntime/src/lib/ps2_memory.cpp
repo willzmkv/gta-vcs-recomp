@@ -2202,54 +2202,221 @@ bool PS2Memory::tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr)
         return false;
 
     const uint32_t mode = (chcr >> 2u) & 0x3u;
-    if (mode != 0u)
-        return false;
-
-    const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
-    const uint32_t byteCount = qwc * 16u;
-    const uint32_t originalMadr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
-    const uint32_t originalSadr = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
-
-    uint32_t mainOffset = 0u;
-    try
-    {
-        mainOffset = translateAddress(originalMadr);
-    }
-    catch (const std::exception &)
-    {
-        return false;
-    }
-
-    if (mainOffset > PS2_RAM_SIZE || byteCount > PS2_RAM_SIZE - mainOffset)
+    // [gta-recomp][sa] PS2X_SPR_CHAIN=0 disables mode==1 chain transfers for toSPR/fromSPR (Rule 1 fallback).
+    static const bool sprChainEnabled = [] {
+        const char *e = std::getenv("PS2X_SPR_CHAIN");
+        return !(e && e[0] == '0');
+    }();
+    if (mode != 0u && !(mode == 1u && sprChainEnabled))
         return false;
 
     const bool fromScratchpad = channelBase == kSprFromChannel;
-    uint32_t scratchOffset = originalSadr;
-    uint32_t bytesLeft = byteCount;
-    uint32_t copied = 0u;
-    while (bytesLeft != 0u)
+    auto copySprSegment = [&](uint32_t ramGuestAddr, uint32_t &scratchOffset, uint32_t byteCount) -> bool
     {
-        const uint32_t scratchChunk = PS2_SCRATCHPAD_SIZE - scratchOffset;
-        const uint32_t chunk = std::min(bytesLeft, scratchChunk);
-        if (fromScratchpad)
+        if (byteCount == 0u)
+            return true;
+        if (isScratchpad(ramGuestAddr))
+            return false;
+        uint32_t mainOffset = 0u;
+        try
         {
-            std::memcpy(m_rdram + mainOffset + copied, m_scratchpad + scratchOffset, chunk);
-            markModified(mainOffset + copied, chunk);
+            mainOffset = translateAddress(ramGuestAddr);
         }
-        else
+        catch (const std::exception &)
         {
-            std::memcpy(m_scratchpad + scratchOffset, m_rdram + mainOffset + copied, chunk);
+            return false;
         }
+        if (mainOffset > PS2_RAM_SIZE || byteCount > PS2_RAM_SIZE - mainOffset)
+            return false;
 
-        copied += chunk;
-        bytesLeft -= chunk;
-        scratchOffset = (scratchOffset + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
+        uint32_t bytesLeft = byteCount;
+        uint32_t copied = 0u;
+        while (bytesLeft != 0u)
+        {
+            const uint32_t scratchChunk = PS2_SCRATCHPAD_SIZE - scratchOffset;
+            const uint32_t chunk = std::min(bytesLeft, scratchChunk);
+            if (fromScratchpad)
+            {
+                std::memcpy(m_rdram + mainOffset + copied, m_scratchpad + scratchOffset, chunk);
+                markModified(mainOffset + copied, chunk);
+            }
+            else
+            {
+                std::memcpy(m_scratchpad + scratchOffset, m_rdram + mainOffset + copied, chunk);
+            }
+            copied += chunk;
+            bytesLeft -= chunk;
+            scratchOffset = (scratchOffset + chunk) & (PS2_SCRATCHPAD_SIZE - 1u);
+        }
+        return true;
+    };
+
+    if (mode == 0u)
+    {
+        const uint32_t qwc = m_ioRegisters[channelBase + 0x20u] & 0xFFFFu;
+        const uint32_t byteCount = qwc * 16u;
+        const uint32_t originalMadr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
+        uint32_t scratchOffset = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
+        if (!copySprSegment(originalMadr, scratchOffset, byteCount))
+            return false;
+
+        m_ioRegisters[channelBase + 0x10u] = (originalMadr + byteCount) & 0x7FFFFFF0u;
+        m_ioRegisters[channelBase + 0x20u] = 0u;
+        m_ioRegisters[channelBase + 0x80u] = scratchOffset;
+        completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
+        return true;
     }
 
-    m_ioRegisters[channelBase + 0x10u] = (originalMadr + byteCount) & 0x7FFFFFF0u;
+    // [gta-recomp][sa] Chain mode (mode == 1) for toSPR (ch9) and fromSPR (ch8).
+    const bool tieEnabled = (chcr & 0x80u) != 0u;
+    const bool tteEnabled = (chcr & 0x40u) != 0u;
+    uint32_t scratchOffset = m_ioRegisters[channelBase + 0x80u] & 0x3FF0u;
+    uint32_t madr = m_ioRegisters[channelBase + 0x10u] & 0x7FFFFFF0u;
+
+    if (fromScratchpad)
+    {
+        for (int tags = 0; tags < 65536; ++tags)
+        {
+            if (scratchOffset > PS2_SCRATCHPAD_SIZE - 16u)
+                break;
+            const uint64_t tag = loadScalar<uint64_t>(m_scratchpad + scratchOffset, 0, 16, "fromSPR chain tag",
+                                                      PS2_SCRATCHPAD_BASE + scratchOffset);
+            const uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFFu);
+            const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+            const bool irq = ((tag >> 31u) & 0x1ull) != 0ull;
+            const uint32_t addr = static_cast<uint32_t>((tag >> 32u) & 0x7FFFFFF0u);
+            scratchOffset = (scratchOffset + 16u) & (PS2_SCRATCHPAD_SIZE - 1u);
+
+            if (id != 0u && id != 1u && id != 7u)
+                break;
+
+            madr = addr & 0x7FFFFFF0u;
+            const uint32_t bytes = static_cast<uint32_t>(tagQwc) * 16u;
+            if (!copySprSegment(madr, scratchOffset, bytes))
+                break;
+            madr = (madr + bytes) & 0x7FFFFFF0u;
+            if (id == 7u || (tieEnabled && irq))
+                break;
+        }
+        m_ioRegisters[channelBase + 0x10u] = madr;
+        m_ioRegisters[channelBase + 0x20u] = 0u;
+        m_ioRegisters[channelBase + 0x80u] = scratchOffset;
+        completeDmacChannel(channelBase, 8u);
+        return true;
+    }
+
+    uint32_t tagAddr = m_ioRegisters[channelBase + 0x30u];
+    uint32_t asr0 = m_ioRegisters[channelBase + 0x40u];
+    uint32_t asr1 = m_ioRegisters[channelBase + 0x50u];
+    uint32_t asp = (chcr >> 4u) & 0x3u;
+    for (int tags = 0; tags < 65536; ++tags)
+    {
+        uint32_t physTag = 0u;
+        try
+        {
+            physTag = translateAddress(tagAddr);
+        }
+        catch (const std::exception &)
+        {
+            break;
+        }
+        if (isScratchpad(tagAddr) || physTag > PS2_RAM_SIZE - 16u)
+            break;
+
+        const uint32_t currentTagAddr = tagAddr;
+        const uint64_t tag = loadScalar<uint64_t>(m_rdram + physTag, 0, 16, "toSPR chain tag", currentTagAddr);
+        const uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFFu);
+        const uint32_t id = static_cast<uint32_t>((tag >> 28u) & 0x7u);
+        const bool irq = ((tag >> 31u) & 0x1ull) != 0ull;
+        const uint32_t addr = static_cast<uint32_t>((tag >> 32u) & 0x7FFFFFF0u);
+
+        uint32_t dataAddr = 0u;
+        bool endChain = false;
+        switch (id)
+        {
+        case 0u: // refe
+            dataAddr = addr;
+            tagAddr = currentTagAddr + 16u;
+            endChain = true;
+            break;
+        case 1u: // cnt
+            dataAddr = currentTagAddr + 16u;
+            tagAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+            break;
+        case 2u: // next
+            dataAddr = currentTagAddr + 16u;
+            tagAddr = addr;
+            break;
+        case 3u: // ref
+        case 4u: // refs
+            dataAddr = addr;
+            tagAddr = currentTagAddr + 16u;
+            break;
+        case 5u: // call
+            dataAddr = currentTagAddr + 16u;
+            {
+                const uint32_t retAddr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
+                if (asp == 0u)
+                {
+                    asr0 = retAddr;
+                    asp = 1u;
+                }
+                else if (asp == 1u)
+                {
+                    asr1 = retAddr;
+                    asp = 2u;
+                }
+            }
+            tagAddr = addr;
+            break;
+        case 6u: // ret
+            dataAddr = currentTagAddr + 16u;
+            if (asp == 2u)
+            {
+                tagAddr = asr1;
+                asp = 1u;
+            }
+            else if (asp == 1u)
+            {
+                tagAddr = asr0;
+                asp = 0u;
+            }
+            else
+            {
+                endChain = true;
+            }
+            break;
+        case 7u: // end
+            dataAddr = currentTagAddr + 16u;
+            endChain = true;
+            break;
+        default:
+            endChain = true;
+            break;
+        }
+
+        if (tteEnabled && !copySprSegment(currentTagAddr, scratchOffset, 16u))
+            break;
+        if (tagQwc > 0u)
+        {
+            const uint32_t bytes = static_cast<uint32_t>(tagQwc) * 16u;
+            madr = dataAddr & 0x7FFFFFF0u;
+            if (!copySprSegment(madr, scratchOffset, bytes))
+                break;
+            madr = (madr + bytes) & 0x7FFFFFF0u;
+        }
+        if (endChain || (tieEnabled && irq))
+            break;
+    }
+
+    m_ioRegisters[channelBase + 0x00u] = (chcr & ~0x30u) | ((asp & 0x3u) << 4u);
+    m_ioRegisters[channelBase + 0x10u] = madr;
     m_ioRegisters[channelBase + 0x20u] = 0u;
-    m_ioRegisters[channelBase + 0x80u] = (originalSadr + byteCount) & 0x3FF0u;
-    completeDmacChannel(channelBase, fromScratchpad ? 8u : 9u);
+    m_ioRegisters[channelBase + 0x30u] = tagAddr;
+    m_ioRegisters[channelBase + 0x40u] = asr0;
+    m_ioRegisters[channelBase + 0x50u] = asr1;
+    m_ioRegisters[channelBase + 0x80u] = scratchOffset;
+    completeDmacChannel(channelBase, 9u);
     return true;
 }
 
@@ -2652,7 +2819,55 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     return causes;
 }
 
-void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+// [gta-recomp][sa] PATH3 arbitration model (PS2X_GIF_PATH3_ORDER=0 restores whole-chain release). A PATH3 DMA chain
+// arriving while MSKPATH3 is set is split at GIF EOP boundaries so each VIF1 MSKPATH3(0) releases only one packet.
+bool PS2Memory::path3OrderEnabled()
+{
+    static const bool enabled = []
+    {
+        const char *e = std::getenv("PS2X_GIF_PATH3_ORDER");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+void PS2Memory::splitGifPacketsAtEop(const uint8_t *data, uint32_t sizeBytes, std::vector<std::vector<uint8_t>> &out)
+{
+    if (!data || sizeBytes == 0u)
+        return;
+    uint32_t pos = 0u, start = 0u;
+    while (pos + 16u <= sizeBytes)
+    {
+        uint64_t lo = 0u;
+        std::memcpy(&lo, data + pos, 8u);
+        const uint32_t nloop = static_cast<uint32_t>(lo & 0x7FFFu);
+        const bool eop = ((lo >> 15) & 1u) != 0u;
+        const uint32_t flg = static_cast<uint32_t>((lo >> 58) & 3u);
+        uint32_t nregs = static_cast<uint32_t>((lo >> 60) & 0xFu);
+        if (nregs == 0u)
+            nregs = 16u;
+        uint64_t payload = nloop;
+        if (nloop == 0u)
+            payload = 0u;
+        else if (flg == 0u)
+            payload = static_cast<uint64_t>(nloop) * nregs;
+        else if (flg == 1u)
+            payload = (static_cast<uint64_t>(nloop) * nregs + 1u) / 2u;
+        const uint64_t next = static_cast<uint64_t>(pos) + 16u + payload * 16u;
+        if (next > sizeBytes) // tag/payload continues in a later chunk: keep remainder intact
+            break;
+        pos = static_cast<uint32_t>(next);
+        if (eop)
+        {
+            out.emplace_back(data + start, data + pos);
+            start = pos;
+        }
+    }
+    if (start < sizeBytes)
+        out.emplace_back(data + start, data + sizeBytes);
+}
+
+void PS2Memory::flushMaskedPath3Packets(bool drainImmediately, size_t maxPackets)
 {
     if (m_path3Masked || m_path3MaskedFifo.empty())
         return;
@@ -2665,12 +2880,16 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
             m_gifPacketCallback(packetData, packetSize);
     };
 
-    for (const auto &packet : m_path3MaskedFifo)
+    size_t released = 0u;
+    while (released < m_path3MaskedFifo.size() && released < maxPackets)
     {
+        const auto &packet = m_path3MaskedFifo[released];
         if (packet.size() >= 16u)
             emit(packet.data(), static_cast<uint32_t>(packet.size()));
+        ++released;
     }
-    m_path3MaskedFifo.clear();
+    m_path3MaskedFifo.erase(m_path3MaskedFifo.begin(),
+                            m_path3MaskedFifo.begin() + static_cast<std::ptrdiff_t>(released));
 
     if (m_gifArbiter && drainImmediately)
         m_gifArbiter->drain();
@@ -2687,10 +2906,13 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     {
         if (m_path3Masked)
         {
-            m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
+            if (path3OrderEnabled())
+                splitGifPacketsAtEop(data, sizeBytes, m_path3MaskedFifo);
+            else
+                m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
             return;
         }
-        flushMaskedPath3Packets(false);
+        flushMaskedPath3Packets(false); // PATH3 data queued earlier goes first
     }
 
     // [gta-recomp] A PATH2 packet drained at once into an empty arbiter queue is processed in place: what submit + drain

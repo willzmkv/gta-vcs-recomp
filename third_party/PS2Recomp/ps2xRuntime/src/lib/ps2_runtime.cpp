@@ -444,6 +444,51 @@ void ps2ReportUnlistedResume(const R5900Context *ctx, uint32_t functionStart)
               << std::dec << std::endl;
 }
 
+// [gta-recomp][sa] Continue VU1 programs that exceed one 65536-cycle slice up to PS2X_VU1_SLICES (default 64, 0 disables).
+extern std::atomic<bool> g_vu1LastRunDone; // ps2_vu1_core.cpp
+static void finishLongVu1Program(VU1Interpreter &vu1, PS2Memory &memory, GS &gs, uint32_t program)
+{
+    static const uint32_t extraSlices = []
+    {
+        const char *e = std::getenv("PS2X_VU1_SLICES");
+        if (!e || !*e || *e == '-')
+            return 64u;
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(e, &end, 10);
+        return end != e ? static_cast<uint32_t>(parsed) : 64u;
+    }();
+    if (g_vu1LastRunDone.load(std::memory_order_relaxed) || extraSlices == 0u)
+        return;
+    uint32_t slices = 0u;
+    while (slices < extraSlices && !g_vu1LastRunDone.load(std::memory_order_relaxed))
+    {
+        const uint32_t pc = vu1.state().pc;
+        const uint64_t cycles = vu1.state().cycles;
+        vu1.resume(memory.getVU1Code(), PS2_VU1_CODE_SIZE, memory.getVU1Data(), PS2_VU1_DATA_SIZE, gs, &memory,
+                   vu1.state().top, vu1.state().itop, 65536);
+        ++slices;
+        if (vu1.state().pc == pc && vu1.state().cycles == cycles)
+            break;
+    }
+    static std::mutex s_logMutex;
+    static std::map<uint32_t, uint32_t> s_mostSlices;
+    std::lock_guard<std::mutex> lock(s_logMutex);
+    auto it = s_mostSlices.find(program);
+    if (it == s_mostSlices.end())
+    {
+        if (s_mostSlices.size() >= 32u)
+            return;
+        it = s_mostSlices.emplace(program, 0u).first;
+    }
+    if (slices > it->second)
+    {
+        it->second = slices;
+        std::fprintf(stderr, "[vu1] program 0x%04x ran past one slice: %u more slice(s), %s (PS2X_VU1_SLICES)\n",
+                     program, slices,
+                     g_vu1LastRunDone.load(std::memory_order_relaxed) ? "ended" : "still running, left as it was");
+    }
+}
+
 // [gta-recomp] the "burst" control command's state (main thread)
 static struct
 {
@@ -1076,6 +1121,16 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
         const char *v = std::getenv("PS2X_IOP_REALTIME");
         return !(v && v[0] == '0');
     }();
+    // [gta-recomp][sa] Keep SPU2 production (native sound driver & emulated IOP) from outrunning the wall clock by
+    // > 30 ms, preventing audio ring bursts/drops. Checked before crediting `given` and gated on `realtime` so
+    // PS2X_IOP_REALTIME=0 restores pure EE-derived time. PS2X_IOP_CAP=0 disables.
+    static const bool cap = []
+    {
+        const char *v = std::getenv("PS2X_IOP_CAP");
+        return !(v && v[0] == '0');
+    }();
+    if (realtime && cap && ps2AudioProducedAheadMs() > 30.0)
+        return;
     if (realtime)
     {
         using Clock = std::chrono::steady_clock;
@@ -1245,6 +1300,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+                                     finishLongVu1Program(m_vu1, m_memory, m_gs, startPC); // [gta-recomp][sa]
                                      traceVu1Program(startPC, g_vu1XgkickCount - kicksBefore, m_vu1.state().pc);
                                      ps2perf::add(ps2perf::Counter::Vu1Programs); // [gta-recomp]
                                      if (cpuContext)
@@ -1274,6 +1330,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
+                                     finishLongVu1Program(m_vu1, m_memory, m_gs, gsDrawSourceProgram(gsCurrentDrawSource())); // [gta-recomp][sa]
                                      if (cpuContext)
                                      cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
@@ -3672,4 +3729,17 @@ void PS2Runtime::run()
     platform::shutdown();
 
     RUNTIME_LOG("[run] exiting loop");
+}
+
+// [gta-recomp][sa] VRNEXT writes stepped 23-bit LFSR R into ft (ps2_runtime.h / vu_translation_helpers.cpp).
+bool ps2Vu0RnextWrites()
+{
+    static const bool on = [] {
+        const char *v = std::getenv("VCS_VU0_RNEXT");
+        if (v && v[0] == '0')
+            return false;
+        const char *e = std::getenv("PS2X_VU0_RNEXT");
+        return !(e && e[0] == '0');
+    }();
+    return on;
 }

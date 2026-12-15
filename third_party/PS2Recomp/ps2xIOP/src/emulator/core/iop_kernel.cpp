@@ -358,7 +358,7 @@ namespace ps2x::iop::detail
         return true;
     }
 
-    bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu)
+    bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
     {
         const auto setV0 = [&](int32_t value)
         {
@@ -403,7 +403,7 @@ namespace ps2x::iop::detail
         case 9:
         {
             const int id = static_cast<int>(cpu.gpr[4]);
-            const auto it = m_semaphores.find(id);
+            auto it = m_semaphores.find(id);
             if (it == m_semaphores.end())
             {
                 setV0(-1);
@@ -416,13 +416,33 @@ namespace ps2x::iop::detail
             }
             else if (ordinal == 9)
                 setV0(-419);
-            else if (m_currentThread != nullptr)
+            else if (m_currentThread != nullptr && &m_currentThread->cpu == &cpu)
             {
                 m_currentThread->state = IopThreadState::Semaphore;
                 m_currentThread->waitId = id;
                 cpu.yielded = true;
                 setV0(0);
             }
+            else if (m_callContextWait)
+            {
+                // [gta-recomp][sa] RPC / callback call context: pump other IOP threads until the semaphore is signaled.
+                pumpCallContextWaitUntil(currentCycle, [&]() {
+                    it = m_semaphores.find(id);
+                    return it == m_semaphores.end() || it->second.current > 0;
+                });
+                it = m_semaphores.find(id);
+                if (it == m_semaphores.end())
+                    setV0(-1);
+                else if (it->second.current > 0)
+                {
+                    --it->second.current;
+                    setV0(0);
+                }
+                else
+                    setV0(-419);
+            }
+            else
+                setV0(-419);
             return true;
         }
         case 11:
@@ -456,6 +476,44 @@ namespace ps2x::iop::detail
         }
         default:
             return false;
+        }
+    }
+
+    void IopKernel::pumpCallContextWaitUntil(uint64_t currentCycle, const std::function<bool()> &ready)
+    {
+        // [gta-recomp][sa] Advance other IOP threads in slices from a call context while preserving caller thread
+        // safely by ID via RAII (immune to DeleteThread erasing the map node or exceptions unwinding).
+        // PS2X_IOP_RPC_WAIT=0 disables pumping (Rule 1 fallback).
+        static const bool pumpEnabled = [] {
+            const char *v = std::getenv("PS2X_IOP_RPC_WAIT");
+            return !(v && v[0] == '0');
+        }();
+        if (!pumpEnabled || !m_callContextWait)
+            return;
+        const int savedId = m_currentThread ? m_currentThread->id : 0;
+        auto restoreCurrent = [&]() {
+            if (savedId == 0)
+                m_currentThread = nullptr;
+            else
+            {
+                const auto it = m_threads.find(savedId);
+                m_currentThread = (it != m_threads.end()) ? &it->second : nullptr;
+            }
+        };
+        struct ScopeRestore
+        {
+            decltype(restoreCurrent) &fn;
+            ~ScopeRestore() { fn(); }
+        } guard{restoreCurrent};
+
+        uint64_t target = currentCycle;
+        for (int i = 0; i < 4096; ++i)
+        {
+            target += 50'000u;
+            m_callContextWait(target);
+            restoreCurrent();
+            if (ready())
+                break;
         }
     }
 
@@ -532,7 +590,7 @@ namespace ps2x::iop::detail
         return true;
     }
 
-    bool IopKernel::dispatchEventImport(uint16_t ordinal, IopCpuState &cpu)
+    bool IopKernel::dispatchEventImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
     {
         const auto setV0 = [&](int32_t value)
         {
@@ -597,7 +655,8 @@ namespace ps2x::iop::detail
         case 10: // WaitEventFlag
         case 11: // PollEventFlag
         {
-            const auto event = m_eventFlags.find(static_cast<int>(cpu.gpr[4]));
+            const int id = static_cast<int>(cpu.gpr[4]);
+            auto event = m_eventFlags.find(id);
             if (event == m_eventFlags.end())
             {
                 setV0(-1);
@@ -605,6 +664,21 @@ namespace ps2x::iop::detail
             }
             const uint32_t bits = cpu.gpr[5];
             const uint32_t mode = cpu.gpr[6];
+            if (!eventSatisfied(event->second, bits, mode) && ordinal == 10 &&
+                !(m_currentThread != nullptr && &m_currentThread->cpu == &cpu) && m_callContextWait)
+            {
+                // [gta-recomp][sa] RPC / callback call context: pump other IOP threads until the event flag is satisfied.
+                pumpCallContextWaitUntil(currentCycle, [&]() {
+                    event = m_eventFlags.find(id);
+                    return event == m_eventFlags.end() || eventSatisfied(event->second, bits, mode);
+                });
+                event = m_eventFlags.find(id);
+            }
+            if (event == m_eventFlags.end())
+            {
+                setV0(-1);
+                return true;
+            }
             if (eventSatisfied(event->second, bits, mode))
             {
                 if (cpu.gpr[7] != 0u)
@@ -615,7 +689,7 @@ namespace ps2x::iop::detail
             }
             else if (ordinal == 11)
                 setV0(-418);
-            else if (m_currentThread != nullptr)
+            else if (m_currentThread != nullptr && &m_currentThread->cpu == &cpu)
             {
                 m_currentThread->state = IopThreadState::EventFlag;
                 m_currentThread->waitId = event->second.id;

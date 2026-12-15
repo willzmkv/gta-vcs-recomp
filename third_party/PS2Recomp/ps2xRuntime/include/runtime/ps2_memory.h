@@ -347,7 +347,9 @@ public:
     const uint8_t *getVU0Data() const { return m_vu0Data; }
 
     bool isPath3Masked() const { return m_path3Masked; }
-    void flushMaskedPath3Packets(bool drainImmediately = true);
+    void flushMaskedPath3Packets(bool drainImmediately = true, size_t maxPackets = static_cast<size_t>(-1)); // [gta-recomp][sa]
+    static bool path3OrderEnabled();                                                                      // [gta-recomp][sa]
+    static void splitGifPacketsAtEop(const uint8_t *data, uint32_t sizeBytes, std::vector<std::vector<uint8_t>> &out); // [gta-recomp][sa]
 
     void submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately = true, bool path2DirectHl = false);
     void processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount);

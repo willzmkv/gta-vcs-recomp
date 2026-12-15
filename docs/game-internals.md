@@ -3552,7 +3552,13 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   save screen; found by diffing RAM in play and in the pause menu), so it tells running frames from paused ones.
   The player's money: `0x4E49CC` (in CPlayerInfo).
 - **Names**: the text (GXT) table is `*(0x48A2A0)` = {entries, count, data, size} (2553 entries); an entry is 12
-  bytes {UTF-16 text pointer (absolute), char key[8]}, sorted by key (corrected 2026-11-03: one dereference, not two). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
+  bytes {UTF-16 text pointer (absolute), char key[8]}, sorted by key (corrected 2026-11-03: one dereference, not two).
+  **`CText` lookup functions** (found 2026-12-15 from `generated/ee/FUN_003fb1a8.cpp` / `FUN_003fa310.cpp` / `FUN_003fb340.cpp`):
+  `FUN_003FB1A8` (`uint16_t *CText::Get(CText *this, const char *key)`) searches `this->mainKeyTable` (`$a0`) via
+  `FUN_003FA310` (`CKeyArray::Search(table, key, &found)`) and, if not found and `this->bHasMissionText (+0x21)` &
+  `this->bMissionTextLoaded (+0x22)` are non-zero, searches `this->missionKeyTable ($a0 + 0x10)`, returning the guest
+  pointer to a NUL-terminated UTF-16LE string in `$v0`; `FUN_003FB340` is `CText::CText()`. Hooked by `src/mods/vcs_textmod.cpp`
+  (Rule 2 before-only override using rotating guest scratch ring `0x00066000..0x00067FFF`). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
   (`*(0x486518)`); a vehicle model info's game name (its text key, e.g. `SENTINL`) is at +0x158. Zones: 56-byte
   records {name[8], min xyz, max xyz, ...} around `0x1a6e3e0`; the main districts' names are text keys (`A_PORT`
   Escobar International, `ARMYB`, `BEACH1..3`, `DOCKS`, `DTOWN`, `GOLFC`, `HAITI`, `HAVANA`, `PORNI`, `STARI`, `JUNKY`).
@@ -4334,6 +4340,40 @@ measured with `tools/melee_check.py`.
   - `0x003BA788` / `0x003BA840` (`$s0 = 69..0`, 70 frames: save-load error messages, intentionally kept full duration).
   Because `FUN_003B6918` saves/restores `$s0` (`0x40($sp)`), `src/game/vcs_loading.cpp` (`VCS_LOADSCREEN=0` disables) uses a Rule 2 before-only hook setting `$s0 = -1` on the three normal loops so 1 full frame renders cleanly (preserving lazy GXT init at `0x48A2A0`) and the loop exits immediately on return, saving 108 frames (~4.16 s wall time on Fort Baxter cold boot).
 - **`DelayThread(1000)` poll call sites (`FUN_00468318` = `CreateSema` + `SetAlarm` + `WaitSema` + `DeleteSema`):** `0x00241208` (`FUN_002411D0` stream wait), `0x002A63F8`/`0x002A6408` (`FUN_002A6330` sound init wait), `0x002207F8` (`FUN_00220778` sync read wait), `0x00221398` (`FUN_00221368` async wait), and `0x00221508` (`FUN_002214B8` stream channel wait). Under `VCS_IDLE=1` (default; `0` original, `2` deadline-jump), `vcs_loading.cpp` executes `EeScheduler::idleStep(mode == 1, min(usec, 1000))` directly and returns `KE_OK`.
+
+## 12m. `CEntity` / `CPhysical`, `CSector`, `CPopulation::AddPed` & RSL object lifecycle (`2026-12-14`, Task 3.3)
+- **`CEntity` & `CPhysical` layout (verified from `FUN_0018F8F8`, `FUN_00346D08`, `FUN_00347348`, `FUN_00347D20`, `FUN_003562C0`, `FUN_003C2B88`):**
+  - `+0x00..+0x3F`: embedded `CMatrix` (`right +0x00`, `forward +0x10`, `up +0x20`, `pos +0x30`); `+0x40`: optional external `RslMatrix *` (`rwObj->node + 0x10`); `+0x48`: `uint64_t` flags (`m_nType = (flags >> 1) & 7`: `1=building, 2=vehicle, 3=ped, 4=object, 5=dummy`; bit `0x00800000` = `bIsBIGBuilding`); `+0x50`: `RslObject *m_pRwObject`; `+0x54`: `uint16_t m_nScanCode`; `+0x56`: `int16_t m_nModelIndex`; **`+0x5C`: `vtable *`** (NOT `+0x00` like SA; `+0x08` = `Add()`, `+0x2C` = `GetBoundRect()`).
+  - `CPhysical` velocities & lists: `+0x70`: `m_vecTurnSpeed`, `+0x80`: `m_vecFrictionMoveSpeed`, `+0x90`: `m_vecFrictionTurnSpeed`, `+0xD0`: `m_fMass`, `+0xE4`: `CEntryInfoNode *m_pEntryInfoList` (`0x14` bytes: `{+0x00 listPtr, +0x04 ptrNode, +0x08 sector, +0x0C prev, +0x10 next}`), `+0xE8`: `CPtrNodeDoubleLink *m_pMovingListNode`, **`+0x140`**: `m_vecMoveSpeed` (clamped `[-4, 4]` in `ApplyMoveForce` `0x00347D20`; kinematic `CObject`s such as the 12 Ferris Wheel carriages briefly receive large 1-frame placement speeds on spawn).
+- **World pointer lists (`FUN_001943B8`, `FUN_0018F8F8`, `FUN_00243350`, `FUN_00347348`, `FUN_00347C28`, `FUN_0035FAE8`):**
+  - **`CPtrNodeDoubleLink` (`0x0C` bytes, `FUN_0010B548(0xC)`):** `{ +0x00 item, +0x04 prev, +0x08 next }` (`next` is `+0x08`, unlike SA's `+0x04`).
+  - `*0x00486464` -> `CWorld::ms_aSectors`: `50 x 50 = 2500` `CSector` structs, stride `0x38` (all 14 `CPtrNodeDoubleLink` list heads at `+0x00..+0x34`, including `+0x04` `m_buildingsOverlap` verified in `FUN_001944B8` -> `FUN_001946B8`).
+  - `*0x0048646C` -> `CWorld::ms_bigBuildingsList[4]` (**4** level lists, verified in `FUN_00243350` at `0x24347C: slti $v0, $a0, 0x4` — NOT 8).
+  - `0x004E4AA0`: `CWorld::ms_listMovingEntityPtrs` (direct `CPtrList` head).
+  - Key entry points: `0x0018F8F8` (`CWorld::Add`), `0x0018FA50` (`CWorld::Remove`), `0x001933C0` (`CWorld::Process`), `0x00347348` (`CPhysical::Add`), `0x00347660` (`CPhysical::Remove`), `0x00347740` (`CPhysical::Move`), `0x0034A220` (`CPhysical::CheckCollision`), `0x0034A2B8` (`CPhysical::CheckCollision_SimpleCar`).
+- **`CPopulation::AddPed` (`0x002B2908`, `pedType $a0, modelId $a1, CVector *pos $a2, bool $a3`):** switch covers `pedType in [4, 20]` (default returns `0` cleanly via `0x2B2FD8`); `modelId == 0` is **valid** (`FUN_002D85C8` substitutes the player model), while `modelId < 0` or `>= *(0x004CD10C)` or invalid `pos` pointer (`$a2`) would fault.
+- **RSL `RslNode` & `RslObject` lifecycle (no global `_rwFrameSyncDirty` list or `ms_rwObjectInstances` LRU in VCS):**
+  - `RslNode` (`0x9C` bytes): `+0x03` dirty flags (`bit 0` root subtree dirty, `bit 1` LTM dirty), `+0x04 parent`, `+0x10..+0x4F modelling`, `+0x50..+0x8F ltm`, `+0x90 child`, `+0x94 sibling`, `+0x98 root`. Sync entries: `0x001B50B0` (`RslNodeGetLtm`) -> `0x001B5040` (`RslNodeSyncRoot`) -> `0x001B4FB8` (`RslNodeSyncRecursive`, natively accelerated by `rwFrameUpdateNative` unless `VCS_NATIVE_RWFRAME=0`).
+  - `RslObject` (`entity + 0x50`) handoff (`CObject::CObject(CDummyObject*)` `0x00102BA8`): `0x003C2B88` (`AttachToRwObject`), `0x003C2CA8` (`DetachFromRwObject`), `0x003C2D98` (`CEntity::DeleteRwObject`), `0x0022C8C8` (`CObject::DeleteRwObject`), `0x0039FAE8` (`RslElementDestroy`), `0x002C0178` (`RslElementGroupDestroy`). Guarded by `src/game/vcs_physguard.{h,cpp}`, `src/game/vcs_spawnguard.{h,cpp}`, and `src/game/vcs_rwcheck.{h,cpp}` (all strictly Rule 2 before-only).
+
+## 12n. Long-session `float32` clock math & `CTimeCycle` layout (`2026-12-14`, Task 3.4)
+- **Camera vs spline `CTimer::m_snTimeInMilliseconds` (`0x004CD104`) arithmetic:**
+  - Unlike San Andreas, VCS's `CCamera::Process` (`0x00378DD8`: `0x379458`, `0x37AC60`) and `CamShake` (`0x00376988`, `0x00376A28`) already perform exact 32-bit unsigned integer subtraction `subu (now - start)` before `cvt.s.w`, so camera blends/shakes do not quantize at high save uptime.
+  - The functions that DO convert `now` and `startTime` to `float32` before subtracting (losing 1 ms precision above `2^24 ms` ~ 4.66 h) are the three pure-leaf scripted spline/path interpolator helpers (object fields: `+0x70` `int32_t startTime`, `+0x74` `int32_t duration`, `+0x84` `float length`, `+0x88` `float speed`, `+0x90` `float progress`):
+    - `0x0047FC60` (`FUN_0047FC60(obj)` -> `$f0`): `(float(now) - float(startTime)) / float(duration)`.
+    - `0x002D1D90` (`FUN_002D1D90(obj)`): `obj->startTime = int(float(now) - float(duration) * obj->progress)`.
+    - `0x002D1230` (`FUN_002D1230(obj, newSpeed)`): clamps `speed = max(0.01f, newSpeed)`, recomputes `duration = int((length / speed) * 1000.0f)` and `startTime = int(float(now) - t * float(newDuration))`.
+    - Inline float32 progress call sites feeding `0x002D16A8` (`FUN_002D16A8(obj, float t, ...)`): `$ra = 0x00433A78` (`FUN_00433918` @ `0x433A70`), `$ra = 0x00431768` (`FUN_00430290` @ `0x431760`), and `$ra = 0x00431C50` (`FUN_00430290` @ `0x431C48`) recompute `$f12 = (float(now) - float(obj+0x70)) / float(obj+0x74)` inline (excluding `0x001545F8` in `FUN_001544E8` which passes a loop float); `FUN_00433918:151-174` also checks segment end via `float(start + dur) <= float(now)` (at most +/-16 ms completion edge shift at 124 h).
+  - Handled by `src/game/vcs_timing_scriptcam.{h,cpp}` (`VCS_SCRIPTCAM60=0` disables; control command `scriptcam [0|1|reset]`) via strictly Rule 2 pure-leaf full replacements (`0x47FC60`, `0x2D1D90`, `0x2D1230`) plus a before-only `$f12` override on `0x2D16A8` gated to those 3 return addresses, using `int64_t`/`double` ONLY when `now >= 2^24 ms` (or `|startTime| >= 2^24`), leaving `< 4.66 h` runs bit-identical to original guest FPU execution.
+- **`CTimeCycle` current colour set (`*0x00486838`, verified from `FUN_001CCEC0`, `FUN_001CCF20`, `FUN_003BA8D8`):**
+  - Called from `CGame::Process` (`0x003BA8D8`) at `0x003BAC10: jal 0x001CCEC0` (`CTimeCycle::Update(*0x00486838)`), immediately followed by `0x003BAC18: jal 0x0040CE30` (`$ra = 0x003BAC20`).
+  - `0x001CCEC0` skips `0x001CCF20` unless `0 < *(float*)(tc + 0x3378) < 1` (interior blend: every frame) or `(*(0x004CD124) & 0xF) == 0` (`CTimer::m_FrameCounter`: every 16 frames).
+  - Exact statically verified current-colour-set fields inside `*0x00486838` (`+0x3280..+0x3364`):
+    - **30 `float`s:** `+0x3280..+0x32B8` (15 ambient/directional RGBs), `+0x32F8..+0x3300` (sun/sprite sizes & brightness), `+0x330C`, `+0x3310`, `+0x331C` (farClip, fogStart, ground light), `+0x3344..+0x3364` (9 water/blur/radiosity floats).
+    - **26 `int32_t`s:** `+0x32BC..+0x32D0` (SkyTop/SkyBottom RGB via `cvt.w.s + swc1`), `+0x32D4..+0x32DC` (FogColour RGB via `sw`: `(SkyTop + 2*SkyBottom)/3`), `+0x32E0..+0x32F4` (SunCore/SunCorona RGB), `+0x3314..+0x3318`, `+0x3320..+0x3340` (LowClouds / FluffyCloudsTop / FluffyCloudsBottom RGB).
+    - **3 `int16_t`s:** `+0x3304`, `+0x3306`, `+0x3308` (ShadowStrength / LightShadowStrength / PoleShadowStrength; `+0x330A` is 2-byte padding).
+    - **State fields left untouched:** `+0x3368` (`m_CurrentStoredValue`), `+0x336C`, `+0x3370`, `+0x3374`, `+0x3378` (`m_ExtraColourInter`).
+  - Handled by `src/game/vcs_timecyc.{h,cpp}` (`VCS_TIMECYC_HYST=0` disables; control command `timecyc [0|1|reset]`) using two strictly Rule 2 before-only hooks (`0x001CCF20` sets per-frame recalc flag; `0x0040CE30` gated on `$ra == 0x003BAC20` applies `TimeCycleHysteresis`).
 
 ## 13. Open questions / next research targets
 

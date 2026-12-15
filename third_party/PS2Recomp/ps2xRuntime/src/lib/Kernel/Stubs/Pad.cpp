@@ -40,6 +40,8 @@ namespace ps2_stubs
             uint8_t ry = kPadAnalogCenter;
             uint8_t lx = kPadAnalogCenter;
             uint8_t ly = kPadAnalogCenter;
+            bool hasPress = false; // [gta-recomp][sa] true when backend supplied analog button pressure (data[8..19])
+            uint8_t press[12]{};   // [gta-recomp][sa] Right, Left, Up, Down, Tri, Cir, Cro, Squ, L1, L2, R1, R2
         };
 
         struct PadPortState
@@ -238,7 +240,24 @@ namespace ps2_stubs
             {
                 return 0u;
             }
-            return ((state.buttons & mask) == 0u) ? 0xFFu : 0u;
+            if ((state.buttons & mask) != 0u)
+            {
+                return 0u;
+            }
+            if (state.hasPress) // [gta-recomp][sa] preserve analog trigger pressure (0 falls back to full digital 0xFF)
+            {
+                static constexpr uint16_t kOrder[12] = {
+                    kPadBtnRight, kPadBtnLeft, kPadBtnUp, kPadBtnDown, kPadBtnTriangle, kPadBtnCircle,
+                    kPadBtnCross, kPadBtnSquare, kPadBtnL1, kPadBtnL2, kPadBtnR1, kPadBtnR2};
+                for (int i = 0; i < 12; ++i)
+                {
+                    if (kOrder[i] == mask)
+                    {
+                        return state.press[i] != 0u ? state.press[i] : 0xFFu;
+                    }
+                }
+            }
+            return 0xFFu;
         }
 
         void fillPadStatus(uint8_t *data, const PadInputState &state, const PadPortState &portState)
@@ -305,6 +324,11 @@ namespace ps2_stubs
                     state.ry = backendData[5];
                     state.lx = backendData[6];
                     state.ly = backendData[7];
+                    if (backendData[20] != 0u) // [gta-recomp][sa] analog button pressure from backend
+                    {
+                        state.hasPress = true;
+                        std::memcpy(state.press, backendData + 8, 12);
+                    }
                     usedBackend = true;
                 }
                 else
@@ -317,15 +341,15 @@ namespace ps2_stubs
             fillPadStatus(outData, state, portState);
             { // [gta-recomp] PS2X_TRACE_PAD=1: log every change of what the game reads
                 static const bool trace = std::getenv("PS2X_TRACE_PAD") != nullptr;
-                static uint8_t last[8] = {};
+                static uint8_t last[20] = {};
                 static uint64_t reads = 0;
                 ++reads;
-                if (trace && std::memcmp(last, outData, 8) != 0)
+                if (trace && std::memcmp(last, outData, 20) != 0)
                 {
-                    std::memcpy(last, outData, 8);
-                    std::fprintf(stderr, "[pad] port %d read #%llu mode=%02x buttons=%02x%02x rx=%u ry=%u lx=%u ly=%u (addr 0x%08x)\n", port,
+                    std::memcpy(last, outData, 20);
+                    std::fprintf(stderr, "[pad] port %d read #%llu mode=%02x buttons=%02x%02x rx=%u ry=%u lx=%u ly=%u p=%u/%u/%u/%u (addr 0x%08x)\n", port,
                                  static_cast<unsigned long long>(reads), outData[1], outData[3], outData[2], outData[4], outData[5], outData[6],
-                                 outData[7], dataAddr);
+                                 outData[7], outData[14], outData[15], outData[17], outData[19], dataAddr);
                 }
             }
 

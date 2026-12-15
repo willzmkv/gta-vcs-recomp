@@ -53,8 +53,8 @@ namespace ps2x::iop::detail
         void reset();
 
         [[nodiscard]] bool dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
-        [[nodiscard]] bool dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu);
-        [[nodiscard]] bool dispatchEventImport(uint16_t ordinal, IopCpuState &cpu);
+        [[nodiscard]] bool dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle = 0); // [gta-recomp][sa]
+        [[nodiscard]] bool dispatchEventImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle = 0);     // [gta-recomp][sa]
 
         [[nodiscard]] int createInternalEventFlag(uint32_t attr, uint32_t option, uint32_t bits);
         [[nodiscard]] bool setInternalEventFlag(int id, uint32_t bits);
@@ -92,6 +92,7 @@ namespace ps2x::iop::detail
         };
 
         [[nodiscard]] bool referThreadStatus(int id, uint32_t outputAddress);
+        void pumpCallContextWaitUntil(uint64_t currentCycle, const std::function<bool()> &ready); // [gta-recomp][sa]
         void wakeOneSemaphore(int id);
         [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
         void wakeEventWaiters(EventFlag &event);

@@ -86,6 +86,8 @@ namespace
 }
 
 void hctpDumpVifTrace(const char *why);
+// [gta-recomp][sa] True when the last VU1 run reached program end (E/D/T) or stop request; false if slice budget ran out.
+std::atomic<bool> g_vu1LastRunDone{true};
 static int g_vu1EntryKind = 0; // HCTP diag: 1 = MSCAL (execute), 2 = MSCNT (resume), 0 = other
 static uint32_t g_vu1PrevStart = 0, g_vu1PrevEndPc = 0;
 
@@ -1205,7 +1207,10 @@ void VU1Interpreter::finishXgkick()
     m_xgkick.active = false;
 }
 
-bool g_vuMinMaxRaw = [] { // [gta-recomp][sa] MAX / MINI on raw bits (ps2_vu1_detail.h); PS2X_VU_MINMAX_RAW=0 = clamped
+bool g_vuMinMaxRaw = [] { // [gta-recomp][sa] MAX / MINI on raw bits; VCS_VU_MINMAX_RAW=0 or PS2X_VU_MINMAX_RAW=0 = clamped
+    const char *v = std::getenv("VCS_VU_MINMAX_RAW");
+    if (v && v[0] == '0')
+        return false;
     const char *e = std::getenv("PS2X_VU_MINMAX_RAW");
     return !(e && e[0] == '0');
 }();
@@ -2431,6 +2436,7 @@ void VU1Interpreter::runVerified(uint8_t *vuCode, uint32_t codeSize,
     auto reference = std::make_unique<VU1Interpreter>(*this);
     reference->m_fastMode = false;
     reference->m_verifying = true;
+    reference->m_decodedCodeCacheValid = false; // [gta-recomp][sa] rebuild per-instance MAC table on verifier copy
     std::vector<uint8_t> referenceData(vuData, vuData + dataSize);
     std::vector<std::vector<uint8_t>> referenceKicks, kicks;
     reference->m_kickCapture = &referenceKicks;
@@ -2829,6 +2835,8 @@ void VU1Interpreter::runLoop(uint8_t *vuCode, uint32_t codeSize,
             break;
     }
 
+    if (m_unit == Unit::VU1)
+        g_vu1LastRunDone.store(programEnded || m_stopRequested, std::memory_order_relaxed); // [gta-recomp][sa]
     if (programEnded)
     {
         flushPipelines();

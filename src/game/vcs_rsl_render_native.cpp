@@ -4,6 +4,7 @@
 #include "game/vcs_collision_native.h"
 #include "game/vcs_hook.h"
 #include "game/vcs_memory.h"
+#include "game/vcs_rwcheck.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -852,6 +853,8 @@ namespace
 
     inline bool frameUpdateRootImpl(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t rootFrame, uint32_t retAddr) noexcept
     {
+        if (!vcs::rwcheck::validateNodeRoot(rootFrame, "frameUpdateRootImpl"))
+            return true;
         const uint32_t flags = rd8(rdram, rootFrame + 3u);
         if (flags & 2u)
             std::memcpy(rdram + ((rootFrame + 0x50u) & kRamMask), rdram + ((rootFrame + 0x10u) & kRamMask), 64u);
@@ -867,7 +870,14 @@ namespace
     inline bool frameGetLtmImpl(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t frame, uint32_t &outLtm,
                                 uint32_t retAddr1B50B0, uint32_t retAddr1B5040) noexcept
     {
+        if (!vcs::rwcheck::validateNodeRoot(frame, "frameGetLtmImpl(frame)"))
+            return false;
         const uint32_t root = rd32(rdram, frame + 0x98u);
+        if (!vcs::rwcheck::validateNodeRoot(root, "frameGetLtmImpl(root)"))
+        {
+            outLtm = frame + 0x50u;
+            return true;
+        }
         if ((rd8(rdram, root + 3u) & 1u) != 0u)
         {
             if (!frameUpdateRootImpl(rdram, ctx, runtime, root, retAddr1B5040))

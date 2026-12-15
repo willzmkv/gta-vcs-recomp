@@ -83,6 +83,7 @@ namespace ps2perf
         // main thread
         bool g_overlay = false;
         uint64_t g_lastHostNs = 0;
+        KeyTest g_keyTest = nullptr; // [gta-recomp][sa]
 
         void openCsv(const std::string &name)
         {
@@ -623,16 +624,22 @@ namespace ps2perf
         g_lastHostNs = now;
     }
 
+    void setKeyTest(KeyTest fn) { g_keyTest = fn; }
+
     void drawOverlay(bool handleKeys)
     {
-        if (handleKeys && ps2control::keyPressed(platform::KEY_F3))
+        auto wantKey = [](bool perfLog) {
+            return g_keyTest ? g_keyTest(perfLog)
+                             : ps2control::keyPressed(perfLog ? platform::KEY_F4 : platform::KEY_F3);
+        };
+        if (handleKeys && wantKey(false))
             g_overlay = !g_overlay;
         bool recording;
         std::string csvName;
         std::vector<Sample> samples;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            if (handleKeys && ps2control::keyPressed(platform::KEY_F4))
+            if (handleKeys && wantKey(true))
             {
                 g_logFromEnv = true; // a manual toggle wins over PS2X_PERF_LOG
                 if (g_csv)

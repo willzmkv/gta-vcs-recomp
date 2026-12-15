@@ -632,7 +632,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
             if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets();
+                flushMaskedPath3Packets(true, path3OrderEnabled() ? 1u : static_cast<size_t>(-1)); // [gta-recomp][sa] one PATH3 packet per window
             continue;
         }
         else if (opcode == VIF_MARK)
