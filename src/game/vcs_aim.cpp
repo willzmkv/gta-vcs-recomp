@@ -2,12 +2,16 @@
 #include "game/vcs_aim.h"
 
 #include "game/vcs_carcam.h"
+#include "game/vcs_guest.h"
+#include "game/vcs_hook.h"
 #include "game/vcs_overlaysync.h"
+#include "game/vcs_rwcheck.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
 #include "game/vcs_display.h"
 #include "settings/settings.h"
+#include "util/env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +28,12 @@ namespace vcs::aim
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
         constexpr uint32_t kPlayerPed = 0x004E4910u; // CWorld::Players[0].m_pPed
         // the ped (game-internals.md 12, 12c)
-        constexpr uint32_t kPedPos = 0x30u, kPedVehicle = 0x480u, kPedState = 0x8C4u, kPedSlot = 0x789u, kPedWeapons = 0x578u;
+        constexpr uint32_t kPedPos = 0x30u, kPedVehicle = 0x480u, kPedHealth = 0x4E4u, kPedState = 0x8C4u,
+                           kPedSlot = 0x789u, kPedWeapons = 0x578u;
+        constexpr uint32_t kPedPoolPtr = 0x00487A94u; // CPools::ms_pPedPool
+        constexpr uint32_t kPedStride = 0xD20u;       // sizeof(CPed)
+        constexpr uint32_t kUserPause = 0x004CD2ACu;  // CTimer::m_UserPause
+        constexpr uint32_t kCodePause = 0x004CD11Cu;  // CTimer::m_CodePause
         constexpr uint32_t kPedTarget = 0x820u;     // what the player is locked on to (the dummy object in free aim)
         constexpr uint32_t kPedAimPoint = 0xC90u;   // the free-aim point (the game keeps the dummy there)
         constexpr uint32_t kPedFreeAimWord = 0xCCCu; // the high word of the flags at +0xCC8: bit 51 = free aim
@@ -53,6 +62,15 @@ namespace vcs::aim
         constexpr uint32_t kMovesAiming = 0x001F1698u;   // the ped's weapon lets him move while aiming (info byte 0 bit 7)
         constexpr uint32_t kMovesAimingCamReturn = 0x00375B44u; // its call in CCamera::CamControl (FUN_00372450)
         constexpr uint32_t kShotLineReturn = 0x002C47A4u; // its call in FireInstantHit (0x2c3e48) for a locked-on shooter
+        // CPed::ProcessControl (0x001F8D98..0x001F8DE8) triggers target->CanSeeEntity(aimer, 120 deg) then
+        // target->ReactToPointGun(aimer) only when m_pPointGunAt (+0x820) has entity type 6 (ped). Free aim keeps
+        // +0x820 on the invisible dummy object (type 8), so free aim calls both on the ped under the reticle line.
+        constexpr uint32_t kCanSeeEntity = 0x002FCE00u;    // CPed::OurPedCanSeeThisEntity(CEntity*, float)
+        constexpr uint32_t kReactToPointGun = 0x0021FB38u; // CPed::ReactToPointGun(CEntity*)
+        constexpr uint32_t kAimReactReturnSentinel = 0x0000FFF4u;
+        constexpr float kCanSeeFovRad = 2.0943952f;        // 120 deg (0x40060A92 at 0x001F8DC4..0x001F8DCC)
+        constexpr float kAimReactRange = 40.0f;
+        constexpr float kAimReactRadius = 0.55f;
         // Guest memory for the shot's start point: the EE kernel's area below the game (0x00000-0x7FFFF), unused by the
         // recompiled runtime and the game (all zero in play, 2026-10-31).
         constexpr uint32_t kScratch = 0x00060000u;
@@ -145,6 +163,8 @@ namespace vcs::aim
         float g_handBeta = 0;
         std::atomic<bool> g_active{false};
         std::atomic<uint32_t> g_shots{0}; // shots sent down the camera ray ("aimstate")
+        std::atomic<uint32_t> g_reacts{0}, g_reactPed{0};
+        std::atomic<int> g_reactSees{0};
 
         uint32_t rd32(uint32_t a)
         {
@@ -338,9 +358,199 @@ namespace vcs::aim
             }
         }
 
+        // Find the nearest live, on-foot ped intersected by the free-aim reticle ray in front of `player`.
+        uint32_t findAimedPed(const uint8_t *rdram, uint32_t player, const vcs_guest::ExtendedLayout &layout)
+        {
+            if (!vcs_guest::inRam(player, kPedStride, layout))
+                return 0u;
+            uint32_t poolAddr = 0u;
+            if (!vcs_guest::readIn(rdram, kPedPoolPtr, poolAddr, layout) ||
+                !vcs_guest::inRam(poolAddr, 0x10u, layout))
+                return 0u;
+            uint32_t objs = 0u, flags = 0u, size = 0u;
+            vcs_guest::readIn(rdram, poolAddr, objs, layout);
+            vcs_guest::readIn(rdram, poolAddr + 4u, flags, layout);
+            vcs_guest::readIn(rdram, poolAddr + 8u, size, layout);
+            if (size == 0u || size >= 0x10000u ||
+                !vcs_guest::inRam(objs, size * kPedStride, layout) ||
+                !vcs_guest::inRam(flags, size, layout))
+                return 0u;
+
+            float pp[3] = {}, dum[3] = {}, src[3] = {};
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                vcs_guest::readIn(rdram, player + kPedPos + 4u * i, pp[i], layout);
+                vcs_guest::readIn(rdram, g_dummy + kPedPos + 4u * i, dum[i], layout);
+            }
+            if (!std::isfinite(pp[0]) || !std::isfinite(pp[1]) || !std::isfinite(pp[2]))
+                return 0u;
+
+            float origin[3] = {pp[0], pp[1], pp[2] + kPivotHeight};
+            const float cp = std::cos(g_pitch);
+            float dir[3] = {cp * std::cos(g_yaw), cp * std::sin(g_yaw), std::sin(g_pitch)};
+            float tMin = 0.5f;
+
+            const uint32_t cam = activeCam();
+            for (uint32_t i = 0; i < 3u; ++i)
+                vcs_guest::readIn(rdram, cam + kCamSource + 4u * i, src[i], layout);
+            if (std::isfinite(src[0]) && std::isfinite(src[1]) && std::isfinite(src[2]) &&
+                std::isfinite(dum[0]) && std::isfinite(dum[1]) && std::isfinite(dum[2]))
+            {
+                const float camToPlSq = (src[0] - pp[0]) * (src[0] - pp[0]) + (src[1] - pp[1]) * (src[1] - pp[1]) +
+                                        (src[2] - pp[2]) * (src[2] - pp[2]);
+                const float raw[3] = {dum[0] - src[0], dum[1] - src[1], dum[2] - src[2]};
+                const float len = std::sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
+                if (camToPlSq < 625.0f && len > 0.1f)
+                {
+                    origin[0] = src[0];
+                    origin[1] = src[1];
+                    origin[2] = src[2];
+                    dir[0] = raw[0] / len;
+                    dir[1] = raw[1] / len;
+                    dir[2] = raw[2] / len;
+                    const float alongPlayer = (pp[0] - src[0]) * dir[0] + (pp[1] - src[1]) * dir[1] +
+                                              (pp[2] - src[2]) * dir[2];
+                    tMin = std::max(0.5f, alongPlayer + 0.3f);
+                }
+            }
+
+            uint32_t best = 0u;
+            float bestT = tMin + kAimReactRange;
+            for (uint32_t i = 0; i < size; ++i)
+            {
+                uint8_t slotFlag = 0x80u;
+                vcs_guest::readIn(rdram, flags + i, slotFlag, layout);
+                if ((slotFlag & 0x80u) != 0u)
+                    continue;
+                const uint32_t cand = objs + i * kPedStride;
+                if (cand == player)
+                    continue;
+                uint64_t eflags = 0u;
+                uint32_t veh = 0u, pstate = 0u;
+                float hp = 0.0f;
+                vcs_guest::readIn(rdram, cand + kEntityFlags, eflags, layout);
+                if ((eflags & 0xEu) != 6u)
+                    continue;
+                vcs_guest::readIn(rdram, cand + kPedVehicle, veh, layout);
+                vcs_guest::readIn(rdram, cand + kPedState, pstate, layout);
+                if (veh != 0u || pstate == 0x37u)
+                    continue;
+                vcs_guest::readIn(rdram, cand + kPedHealth, hp, layout);
+                if (!(hp >= 0.5f))
+                    continue;
+
+                float q[3] = {};
+                vcs_guest::readIn(rdram, cand + kPedPos, q[0], layout);
+                vcs_guest::readIn(rdram, cand + kPedPos + 4u, q[1], layout);
+                vcs_guest::readIn(rdram, cand + kPedPos + 8u, q[2], layout);
+                if (!std::isfinite(q[0]) || !std::isfinite(q[1]) || !std::isfinite(q[2]))
+                    continue;
+
+                const float segA[3] = {q[0], q[1], q[2] - 0.95f};
+                const float segB[3] = {q[0], q[1], q[2] + 0.90f};
+                float t = 0.0f;
+                const float dist = vcs::overlaysync::rayToSegment(origin, dir, segA, segB, t);
+                if (t < tMin || t >= bestT || dist > kAimReactRadius)
+                    continue;
+                best = cand;
+                bestT = t;
+            }
+            return best;
+        }
+
+        // Trigger the aimed ped's reaction (hands up / cower / flee / attack) as PS2 lock-on does inside
+        // CPed::ProcessControl (0x001F8D98). Returns false only if interrupted by unwind or runtime stop.
+        bool reactAimedPed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            static const bool s_enabled = vcs_env::defaultOn("VCS_AIM_REACT");
+            if (!s_enabled || !rdram || !ctx || !runtime)
+                return true;
+            if (g_checkpointUnwind || runtime->isStopRequested())
+                return false;
+
+            auto clearTelemetry = [] {
+                g_reactPed.store(0u, std::memory_order_relaxed);
+                g_reactSees.store(0, std::memory_order_relaxed);
+            };
+            if (rdram[kUserPause & kRamMask] != 0u || rdram[kCodePause & kRamMask] != 0u)
+            {
+                clearTelemetry();
+                return true;
+            }
+            const uint32_t player = rd32(kPlayerPed);
+            const vcs_guest::ExtendedLayout layout = vcs::rwcheck::activeGuestLayout();
+            if (!player || !g_dummy || rd32(player + kPedTarget) != g_dummy ||
+                !vcs_guest::inRam(g_dummy, kPedPos + 12u, layout))
+            {
+                clearTelemetry();
+                return true;
+            }
+
+            const uint32_t target = findAimedPed(rdram, player, layout);
+            if (!target)
+            {
+                clearTelemetry();
+                return true;
+            }
+
+            const PS2Runtime::RecompiledFunction canSeeFn = runtime->lookupFunction(kCanSeeEntity);
+            const PS2Runtime::RecompiledFunction reactFn = runtime->lookupFunction(kReactToPointGun);
+            const uint32_t oldSp = GPR_U32(ctx, 29);
+            if (!canSeeFn || !reactFn || oldSp < 0x00020000u)
+                return true;
+
+            const R5900Context saved = *ctx;
+            bool sees = false;
+            {
+                vcs_hook::CheckpointDefer defer(true);
+                SET_GPR_U32(ctx, 29, oldSp & ~0xFu);
+                SET_GPR_U32(ctx, 4, target);
+                SET_GPR_U32(ctx, 5, player);
+                ctx->f[12] = kCanSeeFovRad;
+                bool ok = vcs_hook::callGuest(canSeeFn, kCanSeeEntity, kAimReactReturnSentinel, rdram, ctx, runtime);
+                if (!ok && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc != 0u)
+                    ok = vcs_hook::finishGuestCall(kAimReactReturnSentinel, rdram, ctx, runtime);
+                // Rule 2 precondition (c): abort immediately without touching saved state if interrupted.
+                if (!ok || g_checkpointUnwind || runtime->isStopRequested() || ctx->pc != kAimReactReturnSentinel)
+                    return false;
+                sees = GPR_U32(ctx, 2) != 0u;
+
+                if (sees)
+                {
+                    SET_GPR_U32(ctx, 29, oldSp & ~0xFu);
+                    SET_GPR_U32(ctx, 4, target);
+                    SET_GPR_U32(ctx, 5, player);
+                    ok = vcs_hook::callGuest(reactFn, kReactToPointGun, kAimReactReturnSentinel, rdram, ctx, runtime);
+                    if (!ok && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc != 0u)
+                        ok = vcs_hook::finishGuestCall(kAimReactReturnSentinel, rdram, ctx, runtime);
+                    if (!ok || g_checkpointUnwind || runtime->isStopRequested() || ctx->pc != kAimReactReturnSentinel)
+                        return false;
+                }
+            }
+            if (g_checkpointUnwind || runtime->isStopRequested())
+                return false;
+
+            *ctx = saved;
+            g_reactPed.store(target, std::memory_order_relaxed);
+            g_reactSees.store(sees ? 1 : 0, std::memory_order_relaxed);
+            if (sees)
+                g_reacts.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+
         PS2_GUEST_CC void gameProcess(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             updateReticle();
+            if (g_state == State::Active || g_state == State::Script)
+            {
+                if (!reactAimedPed(rdram, ctx, runtime))
+                    return;
+            }
+            else
+            {
+                g_reactPed.store(0u, std::memory_order_relaxed);
+                g_reactSees.store(0, std::memory_order_relaxed);
+            }
             if (g_state == State::Active)
                 if (const uint32_t ped = rd32(kPlayerPed))
                     setFreeAimBit(ped, false);
@@ -441,10 +651,12 @@ namespace vcs::aim
         runtime.replaceFunction(kCameraProcess, &cameraProcess);
         runtime.replaceFunction(kShotLine, &shotLine);
         runtime.replaceFunction(kMovesAiming, &movesAiming);
-        // aimstate -> ok active=<0|1> shots=<shots down the camera ray so far> (tools/controls_check.py)
+        // aimstate -> ok active=<0|1> shots=<u32> reacts=<u32> sees=<0|1> reactped=0x<hex> (tools/controls_check.py)
         ps2control::addCommand("aimstate", [](const std::string &, ps2control::Reply reply) {
-            char text[96];
-            std::snprintf(text, sizeof(text), "ok active=%d shots=%u", g_active.load() ? 1 : 0, g_shots.load());
+            char text[128];
+            std::snprintf(text, sizeof(text), "ok active=%d shots=%u reacts=%u sees=%d reactped=0x%x",
+                          g_active.load() ? 1 : 0, g_shots.load(), g_reacts.load(), g_reactSees.load(),
+                          g_reactPed.load());
             reply(text);
         });
     }

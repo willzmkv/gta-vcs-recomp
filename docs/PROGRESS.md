@@ -1261,6 +1261,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_CARCAM=0` | the hook on the camera behind a vehicle not installed: the mouse moves the right stick there, as before 2026-11-03; Car camera return does nothing |
 | `VCS_FOOT_WALL=0` | on foot the mouse's turn does not ask the camera's update for the pull-in at walls: the camera stands at a wall's edge while its heading turns on, as before 2026-11-11 |
 | `VCS_FREEAIM=0` | free aim's hooks not installed (CGame::Process, CCamera::Process, the weapons' line test): the game's aiming untouched, the setting does nothing |
+| `VCS_AIM_REACT=0` | free-aim NPC reaction (`0x002FCE00` `CanSeeEntity` + `0x0021FB38` `ReactToPointGun` on the ped under the reticle ray in `vcs_aim.cpp`) disabled (the pre-fix reference where only PS2 lock-on reacts) |
 | `VCS_INPUT_MAP=0` | the runtime's fixed built-in key / gamepad mapping instead of the player's bindings (`ps2_pad.cpp`; the reference) |
 | `VCS_WANTED_OFF=<hex>` | the offset into the player ped the DualSense police flash reads the wanted level from (default 0x920; game-internals.md 12e). The `dualsense` channel command shows the live value |
 | `VCS_VSYNC=0\|1\|2` | Vertical sync for one run: off, on, off with tearing allowed |

@@ -837,6 +837,41 @@ class Check:
                 "mode %d heading %+.3f" % (mode, dh))
 
         self.sprint_aim()
+
+        # free aim makes the aimed ped react (CanSeeEntity + ReactToPointGun, threat +0x6B4 set to player)
+        g.teleport(605.0, 175.0, -100.0, 0.0)
+        time.sleep(1.5)
+        ped = g.player()[0]
+        r0 = int(dict(re.findall(r"(\w+)=(\d+)", g.cmd("aimstate"))).get("reacts", 0))
+        g.cmd("key mouseright down")
+        time.sleep(1.0)
+        (px, py, pz), dum = g.peekf(ped + 0x30, 3), g.u32(ped + self.PED_TARGET)
+        (tx, ty, tz) = g.peekf(dum + 0x30, 3) if dum else (px, py + 12.0, pz + 0.6)
+        ux, uy = tx - px, ty - py
+        un = math.hypot(ux, uy) or 1.0
+        ux, uy = ux / un, uy / un
+        # Level the aim onto Vic's chest height first, then spawn a civilian 4.5 m directly under the reticle facing Vic
+        g.cmd("mouse 0 %d" % round(math.atan2(tz - (pz + 0.6), math.hypot(tx - px, ty - py)) * 400))
+        g.wait_frames(6)
+        rx, ry = px + ux * 4.5, py + uy * 4.5
+        S = rig.Scm
+        deg = math.degrees(math.atan2(ux, -uy)) % 360.0
+        rints, _ = g.scm_outputs(
+            S.op(S.REQUEST_MODEL, S.i(55)) + S.op(S.LOAD_ALL_MODELS_NOW) +
+            S.op(S.CREATE_CHAR, S.i(4), S.i(55), S.f(rx), S.f(ry), S.f(-100.0), S.LOCAL0) +
+            S.op(S.SET_CHAR_HEADING, S.LOCAL0, S.f(deg)) +
+            S.op(S.MARK_CHAR_AS_NO_LONGER_NEEDED, S.LOCAL0), 1)
+        reactor = g.u32(g.u32(self.PED_POOL)) + (rints[0] >> 8) * self.PED_SIZE
+        time.sleep(1.5)
+        d_react = dict(re.findall(r"(\w+)=(\d+)", g.cmd("aimstate")))
+        r1 = int(d_react.get("reacts", 0))
+        threat = g.u32(reactor + 0x6B4)
+        obj_byte = g.u32(reactor + 0x7B0) & 0xFF
+        g.cmd("key mouseright up")
+        time.sleep(1.0)
+        self.ok("free aim makes the aimed ped react", r1 > r0 and threat == ped and obj_byte == 0x76,
+                "reacts %d->%d threat=0x%x (want 0x%x) obj=0x%02x" % (r0, r1, threat, ped, obj_byte))
+
         self.setting("mouse.free_aim", 0)
 
         # the gamepad: Gamepad > Free aim, RB (R1) aims, the right stick turns it (2 radians a second at full tilt), the

@@ -1872,3 +1872,8 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   - (b) wrapped in `vcs_hook::CheckpointDefer`;
   - (c) checks `finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kReturnSentinel` before reading outputs or restoring `*ctx = saved`;
   - (d) approved for `VCS_LUA` (`vcs_lua.cpp`, disable via `VCS_LUA=0`).
+- **`src/game/vcs_aim.cpp::reactAimedPed` (`0x002FCE00` `CanSeeEntity` + `0x0021FB38` `ReactToPointGun`):**
+  - (a) Called synchronously from the `CGame::Process` entry (`gameProcess`) on the EE game thread (matching `CPed::ProcessControl` `0x001F8DD0`/`0x001F8DE4`), never calling `DelayThread`;
+  - (b) wrapped in `vcs_hook::CheckpointDefer defer(true)`;
+  - (c) checks `!ok || g_checkpointUnwind || runtime->isStopRequested() || ctx->pc != kAimReactReturnSentinel` after each guest call before continuing or restoring `*ctx = saved` (returning `false` immediately so `gameProcess` aborts cleanly without invoking `g_origGame`);
+  - (d) approved for `VCS_AIM_REACT` (free-aim ped reactions, disable via `VCS_AIM_REACT=0`).

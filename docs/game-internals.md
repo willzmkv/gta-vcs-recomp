@@ -3914,8 +3914,18 @@ hidden run (rig `peek` / `poke`, snapshots diffed).
   toward, FUN_00371938) between 70 and 15 (4.8 for the camera, mode 46).
 - **HUD** FUN_00323018 (called from CHud::Draw) draws the scope overlays for modes 7, 8, 34, 40-47 and the binoculars /
   camera / laser-sniper extras; the free-aim circle and the lock-on triangles are drawn elsewhere (not traced).
-- Guest RAM below the game (the EE kernel's 0x00000-0x7FFFF) is all zero in play except a few words at 0x10000,
+- **Guest RAM below the game** (the EE kernel's 0x00000-0x7FFFF) is all zero in play except a few words at 0x10000,
   0x74000 and 0x7C000; vcs_aim.cpp keeps the shot's start point at **0x60000**.
+- **NPC reactions while aiming (`CPed::ProcessControl` `0x001F8D98..0x001F8DE8`)** (2026-12-15): inside `FUN_001F4BF0`,
+  the aiming branch loads `target = *(this + 0x820)` (`m_pPointGunAt`), checks `(target->flags + 0x48) & 0xE == 6` (`CPed`),
+  calls `FUN_002FCE00(target, aimer, 2.0943952f)` (`CanSeeEntity`, 120 deg cone via `0x3690B0` atan2 and `target + 0x8E0`
+  heading), and if true calls `FUN_0021FB38(target, aimer)` (`ReactToPointGun` — checks `IsPlayer` `0x20C310`,
+  `IsPedInControl` `0x1FD9E0`, 2D dist^2 `<= 225.0f` = 15 m, then sets threat `+0x6B4`, speech `0x20ED50`, and objective
+  `0x214A90` / `0x174A90` / `0x30A150`). Because free aim (`State::Active` / `State::Script`) keeps `+0x820` on the
+  invisible dummy object (`flags & 0xE == 8`), peds never reacted while free-aiming. `vcs_aim.cpp::reactAimedPed`
+  (`VCS_AIM_REACT=0` off) finds the nearest live, on-foot ped along the reticle ray (`tMin..tMin + 40 m`, segment
+  `z - 0.95..z + 0.90`, radius `0.55 m`) and runs `0x002FCE00` + `0x0021FB38` via `vcs_hook::callGuest` under
+  `CheckpointDefer` before `CGame::Process`.
 - **Free aim in a car: the drive-by mode** (2026-11-01; Jive Drive, mission 61 `LAN_B1`). The mission puts Vic in
   Lance's Stinger with `WARP_CHAR_INTO_CAR_AS_PASSENGER`, `SET_CHAR_DRIVEBY_MODE(0442) $G2A5 1` and
   **`SET_PLAYER_DRIVEBY_MODE(0481) $G2A5 1`** (0x100377..0x100384, again at 0x101BD8 after its cutscene) - the only
