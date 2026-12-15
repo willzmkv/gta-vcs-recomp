@@ -10,10 +10,16 @@
 // says busy until the copy is done. The game never touches a buffer before its poll says done, as with the IOP.
 #include "game/vcs_stream.h"
 #include "debug/rig.h"
+#include "game/vcs_hook.h"
 #include "mods/rwconv.h"
+#include "mods/vcs_imgmove.h"
+#include "mods/vcs_mods_merge.h"
+#include "mods/vcs_texmod.h"
+#include "util/env.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2_control.h"
 #include "runtime/ps2_disc_image.h"
 #include "runtime/ps2_iop_native.h"
 
@@ -189,10 +195,11 @@ namespace vcs
         {
             if (f.format == StreamFile::Format::Vcs)
                 return readWhole(f.path);
+            const std::string cacheKey = f.path + "#" + std::to_string(index);
             const std::string stamp = stampOf(f.path) + "|" + (f.companion.empty() ? "" : stampOf(f.companion)) + "|" + std::to_string(index);
             {
                 std::lock_guard<std::mutex> lock(g_convertedMutex);
-                const auto cached = g_converted.find(f.path);
+                const auto cached = g_converted.find(cacheKey);
                 if (cached != g_converted.end() && cached->second.stamp == stamp)
                     return cached->second.data;
             }
@@ -217,7 +224,7 @@ namespace vcs
             if (!ok)
                 out.clear();
             std::lock_guard<std::mutex> lock(g_convertedMutex);
-            g_converted[f.path] = {stamp, out};
+            g_converted[cacheKey] = {stamp, out};
             return out;
         }
 
@@ -252,6 +259,7 @@ namespace vcs
             const uint32_t streaming = rd32(rdram, streamingOwner + 200u);
             if (!imgLsn || !streaming)
                 return false;
+            vcs::texmod::indexDiscFromGuestTables(rdram);
             std::vector<StreamFile> files;
             {
                 std::lock_guard<std::mutex> lock(g_filesMutex);
@@ -310,6 +318,8 @@ namespace vcs
                 }
                 else
                 {
+                    if (f.name == "wheels")
+                        return kResources; // VCS wheel models 320..329 are resident in GAME.DTZ (not in GTA3PS2.IMG; FORK.md T10)
                     const uint32_t key = keyOf(f.name);
                     for (uint32_t i = 0; i < kResources && index == kResources; ++i)
                     {
@@ -359,6 +369,7 @@ namespace vcs
                 }
             }
             std::vector<uint32_t> taken;
+            std::vector<vcs::imgmove::Move> deferredMoves;
             bool imgMoved = false;
             for (const StreamFile &f : files)
             {
@@ -390,8 +401,55 @@ namespace vcs
                             std::fprintf(stderr, "[mods] %s: %s is no file on the disc; not used\n", f.mod.c_str(), f.path.c_str());
                         continue;
                     }
-                    std::ifstream in(f.path, std::ios::binary | std::ios::ate);
-                    const auto size = in ? static_cast<uint64_t>(in.tellg()) : 0u;
+                    std::vector<uint8_t> fileData;
+                    const mods::merge::Kind mergeKind = mods::merge::kindOf(f.name);
+                    if (!f.inlineBytes.empty())
+                    {
+                        fileData = f.inlineBytes;
+                    }
+                    else if (mergeKind != mods::merge::Kind::None && vcs_env::defaultOn("VCS_DATA_MERGE"))
+                    {
+                        // Collect every mod overriding this mergeable data file (in ascending priority order: later wins).
+                        std::vector<const StreamFile *> group;
+                        for (const StreamFile &cand : files)
+                        {
+                            if (cand.name.size() == f.name.size() &&
+                                std::equal(cand.name.begin(), cand.name.end(), f.name.begin(), [](char a, char b) {
+                                    return std::toupper(static_cast<unsigned char>(a)) == std::toupper(static_cast<unsigned char>(b));
+                                }))
+                                group.push_back(&cand);
+                        }
+                        std::reverse(group.begin(), group.end()); // files is descending; merge::run expects ascending
+                        std::vector<uint8_t> baseData(bytes);
+                        IPS2DiscImage *disc = ps2_disc::image();
+                        if (disc && bytes > 0 && disc->readBytes(uint64_t(lsn) * 2048u, bytes, baseData.data()))
+                        {
+                            std::vector<std::vector<uint8_t>> modBuffers;
+                            std::vector<mods::merge::Source> sources;
+                            modBuffers.reserve(group.size());
+                            sources.reserve(group.size());
+                            for (const StreamFile *sf : group)
+                            {
+                                modBuffers.push_back(readWhole(sf->path));
+                                if (!modBuffers.back().empty())
+                                    sources.push_back({sf->mod, &modBuffers.back()});
+                            }
+                            if (!sources.empty())
+                            {
+                                mods::merge::Context mctx;
+                                mctx.guards = true;
+                                mctx.discPath = f.name;
+                                const mods::merge::Result mr = mods::merge::run(mergeKind, baseData, sources, mctx);
+                                fileData = mr.bytes;
+                                std::fprintf(stderr, "[mods] merged %s (%s): %zu changed, %zu added, %zu conflicts, %zu misfits, %zu guarded\n",
+                                             f.name.c_str(), mods::merge::kindName(mergeKind), mr.changed, mr.added, mr.conflicts,
+                                             mr.misfits, mr.guarded);
+                            }
+                        }
+                    }
+                    if (fileData.empty())
+                        fileData = readWhole(f.path);
+                    const uint64_t size = fileData.size();
                     if (!size)
                         continue;
                     if (size > bytes) // larger: the file table's record moved past the disc
@@ -402,9 +460,7 @@ namespace vcs
                         patch(record, lsn);
                         patch(record + 4u, bytes);
                     }
-                    Overlay o{lsn, (bytes + 2047u) / 2048u, std::vector<uint8_t>(static_cast<size_t>(size))};
-                    in.seekg(0);
-                    in.read(reinterpret_cast<char *>(o.data.data()), static_cast<std::streamsize>(size));
+                    Overlay o{lsn, (bytes + 2047u) / 2048u, std::move(fileData)};
                     std::fprintf(stderr, "[mods] %s: %s -> disc file %s (LSN %u, %u bytes)\n", f.mod.c_str(), f.path.c_str(), f.name.c_str(),
                                  lsn, bytes);
                     overlays.push_back(std::move(o));
@@ -439,8 +495,17 @@ namespace vcs
                     span = static_cast<uint32_t>((size + 2047u) / 2048u);
                     first = virtualLsn;
                     virtualLsn += span;
-                    patch(at + 0x10u, first - imgLsn);
-                    patch(at + 0x14u, span);
+                    const uint8_t loadState = rdram[(at + 0x0Cu) & PS2_RAM_MASK];
+                    if (g_servedOnce && vcs::imgmove::enabled() && !vcs::imgmove::isStateSafeToMove(loadState))
+                    {
+                        // Entry is actively streaming right now: defer CStreamingInfo update to the game thread.
+                        deferredMoves.push_back(vcs::imgmove::Move{f.name, index, first - imgLsn, span});
+                    }
+                    else
+                    {
+                        patch(at + 0x10u, first - imgLsn);
+                        patch(at + 0x14u, span);
+                    }
                     imgMoved = true;
                 }
                 Overlay o{first, span, std::move(bytes), index};
@@ -452,12 +517,19 @@ namespace vcs
             if (imgMoved) // the archive reaches the moved entries: its size in the file table and in its open records
             {
                 const uint32_t bytes = (virtualLsn - imgLsn) * 2048u;
-                for (uint32_t i = 0; i < count; ++i)
-                    if (rd32(rdram, kFileTable + i * 16u + 8u) == imgLsn)
-                        patch(kFileTable + i * 16u + 12u, bytes);
-                for (uint32_t i = 0; i < kOpenFileCount; ++i)
-                    if (rd32(rdram, kOpenFiles + i * 0x14u + 4u) == imgLsn)
-                        patch(kOpenFiles + i * 0x14u + 8u, bytes);
+                if (!deferredMoves.empty())
+                {
+                    vcs::imgmove::queueMoves(std::move(deferredMoves), imgLsn, bytes);
+                }
+                else
+                {
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (rd32(rdram, kFileTable + i * 16u + 8u) == imgLsn)
+                            patch(kFileTable + i * 16u + 12u, bytes);
+                    for (uint32_t i = 0; i < kOpenFileCount; ++i)
+                        if (rd32(rdram, kOpenFiles + i * 0x14u + 4u) == imgLsn)
+                            patch(kOpenFiles + i * 0x14u + 8u, bytes);
+                }
             }
             {
                 std::unordered_map<uint32_t, uint64_t> served;
@@ -694,6 +766,138 @@ namespace vcs
         // UNDRESS_CHAR (020F) the player into his outfit (0x487400, STORE_PLAYER_OUTFIT's): FUN_00214900 and the request
         // above. On foot only (a mission's or a shop's own dressing works so); else at the next dressing / load.
         constexpr uint32_t kPlayerPed = 0x004E4910u, kOutfit = 0x00487400u;
+        constexpr uint32_t kPedPool = 0x00487A94u, kVehPool = 0x00487A98u, kObjPool = 0x00487AA4u;
+        constexpr uint32_t kEvictReturnSentinel = 0x000001FCu;
+        std::atomic<uint64_t> g_evictedModels{0}, g_fadedEntities{0};
+
+        uint16_t rd16(const uint8_t *rdram, uint32_t addr)
+        {
+            uint16_t v = 0;
+            std::memcpy(&v, rdram + (addr & (PS2_RAM_MASK & ~1u)), 2);
+            return v;
+        }
+
+        uint64_t rd64(const uint8_t *rdram, uint32_t addr)
+        {
+            uint64_t v = 0;
+            std::memcpy(&v, rdram + (addr & (PS2_RAM_MASK & ~7u)), 8);
+            return v;
+        }
+
+        void wr64(uint8_t *rdram, uint32_t addr, uint64_t v)
+        {
+            std::memcpy(rdram + (addr & (PS2_RAM_MASK & ~7u)), &v, 8);
+        }
+
+        // Counts active entities referencing `modelId`, gently fading ambient non-mission peds/vehicles
+        // so the game frees their slots cleanly without ever touching player or mission/script entities.
+        int countAndFadeEntitiesUsingModel(uint8_t *rdram, uint32_t modelId)
+        {
+            const uint32_t playerPed = rd32(rdram, kPlayerPed);
+            const uint32_t playerVeh = playerPed ? rd32(rdram, playerPed + 0x480u) : 0u;
+            int refs = 0;
+
+            // Collect vehicles currently occupied by any ped so we never mark an occupied car for removal.
+            std::set<uint32_t> occupiedVehs;
+            if (playerVeh)
+                occupiedVehs.insert(playerVeh);
+
+            const uint32_t pedPool = rd32(rdram, kPedPool);
+            if (pedPool)
+            {
+                const uint32_t entries = rd32(rdram, pedPool), flags = rd32(rdram, pedPool + 4u);
+                const uint32_t size = std::min<uint32_t>(rd32(rdram, pedPool + 8u), 512u);
+                for (uint32_t i = 0; i < size; ++i)
+                {
+                    if (rdram[(flags + i) & PS2_RAM_MASK] & 0x80u)
+                        continue;
+                    const uint32_t ped = entries + i * 0xD20u;
+                    if (const uint32_t inVeh = rd32(rdram, ped + 0x480u))
+                        occupiedVehs.insert(inVeh);
+                    if (rd16(rdram, ped + 0x56u) != modelId)
+                        continue;
+                    ++refs;
+                    const uint64_t eflags = rd64(rdram, ped + 0x48u);
+                    if (isAmbientEvictableEntity(eflags, ped == playerPed))
+                    {
+                        uint64_t pflags = rd64(rdram, ped + 0x1C8u);
+                        if ((pflags & (1ull << 63)) == 0ull)
+                        {
+                            pflags |= (1ull << 63); // bFadeOut (docs/game-internals.md)
+                            wr64(rdram, ped + 0x1C8u, pflags);
+                            g_fadedEntities.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+
+            const uint32_t vehPool = rd32(rdram, kVehPool);
+            if (vehPool)
+            {
+                const uint32_t entries = rd32(rdram, vehPool), flags = rd32(rdram, vehPool + 4u);
+                const uint32_t size = std::min<uint32_t>(rd32(rdram, vehPool + 8u), 256u);
+                for (uint32_t i = 0; i < size; ++i)
+                {
+                    if (rdram[(flags + i) & PS2_RAM_MASK] & 0x80u)
+                        continue;
+                    const uint32_t veh = entries + i * 0x8C0u;
+                    if (rd16(rdram, veh + 0x56u) != modelId)
+                        continue;
+                    ++refs;
+                    uint64_t eflags = rd64(rdram, veh + 0x48u);
+                    if (isAmbientEvictableEntity(eflags, occupiedVehs.count(veh) != 0))
+                    {
+                        if ((eflags & (1ull << 32)) == 0ull)
+                        {
+                            eflags |= (1ull << 32); // bRemoveFromWorld (docs/game-internals.md)
+                            wr64(rdram, veh + 0x48u, eflags);
+                            g_fadedEntities.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+
+            const uint32_t objPool = rd32(rdram, kObjPool);
+            if (objPool)
+            {
+                const uint32_t entries = rd32(rdram, objPool), flags = rd32(rdram, objPool + 4u);
+                const uint32_t size = std::min<uint32_t>(rd32(rdram, objPool + 8u), 1024u);
+                for (uint32_t i = 0; i < size; ++i)
+                {
+                    if (rdram[(flags + i) & PS2_RAM_MASK] & 0x80u)
+                        continue;
+                    const uint32_t obj = entries + i * 0x220u;
+                    if (rd16(rdram, obj + 0x56u) == modelId)
+                        ++refs;
+                }
+            }
+            return refs;
+        }
+
+        void callRemoveModelSafe(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t streaming, uint32_t entry)
+        {
+            PS2Runtime::RecompiledFunction fn = runtime->lookupFunction(kRemoveModel);
+            if (!fn)
+                return;
+            R5900Context saved = *ctx;
+            bool finished = false;
+            {
+                vcs_hook::CheckpointDefer defer(true);
+                SET_GPR_U32(ctx, 4, streaming);
+                SET_GPR_U32(ctx, 5, entry);
+                finished = vcs_hook::callGuest(fn, kRemoveModel, kEvictReturnSentinel, rdram, ctx, runtime);
+                if (!finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc != 0u)
+                    finished = vcs_hook::finishGuestCall(kEvictReturnSentinel, rdram, ctx, runtime);
+            }
+            // Rule 2 precondition (c): only restore guest context when the synchronous call returned cleanly to sentinel.
+            if (finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kEvictReturnSentinel)
+            {
+                g_evictedModels.fetch_add(1u, std::memory_order_relaxed);
+                std::fprintf(stderr, "[mods] live-evicted dirty resource %u (CStreaming::RemoveModel)\n", entry);
+                *ctx = saved;
+            }
+        }
+
         void redressPlayer()
         {
             rig::runOnGameThread([](uint8_t *rdram, R5900Context *, PS2Runtime *) {
@@ -761,7 +965,102 @@ namespace vcs
             runtime.replaceFunction(kRequestModel, &requestModel);
         runtime.replaceFunction(kPoll, &streamPoll);
         runtime.replaceFunction(kFn5, &streamFn5);
+        ps2control::addCommand("liveevict", [](const std::string &, ps2control::Reply reply) {
+            size_t pending = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_dirtyMutex);
+                pending = g_dirty.size();
+            }
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "ok enabled=%d dirty=%zu evicted=%llu faded=%llu",
+                          vcs_env::defaultOn("VCS_LIVE_EVICT") ? 1 : 0, pending,
+                          static_cast<unsigned long long>(g_evictedModels.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_fadedEntities.load(std::memory_order_relaxed)));
+            reply(buf);
+        });
         return true;
+    }
+
+    bool isAmbientEvictableEntity(uint64_t entityFlags, bool isPlayerOrOccupied) noexcept
+    {
+        if (isPlayerOrOccupied)
+            return false;
+        // Entity status / createdBy lives in bits 4..8 of entity +0x48 (docs/game-internals.md):
+        // 1 = ambient/random traffic or ped; 2 = mission/script; 3 = permanent/special.
+        const uint32_t createdBy = static_cast<uint32_t>((entityFlags >> 4) & 0x1Fu);
+        return createdBy == 1u;
+    }
+
+    void onStreamGameFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!rdram || !ctx || !runtime)
+            return;
+        vcs::imgmove::pumpOnGameThread(rdram);
+        if (!vcs_env::defaultOn("VCS_LIVE_EVICT"))
+            return;
+
+        uint32_t candidate = 0xFFFFFFFFu;
+        {
+            std::lock_guard<std::mutex> lock(g_dirtyMutex);
+            if (g_dirty.empty())
+                return;
+            // Pick one dirty entry per frame to inspect/evict so we never spike frame time.
+            const uint32_t streaming = rd32(rdram, kStreaming);
+            const uint32_t records = streaming ? rd32(rdram, streaming + 200u) : 0u;
+            const uint32_t txdBase = streaming ? rd32(rdram, streaming + 8u) : 0u;
+            const uint32_t pool = rd32(rdram, kTxdPool);
+            const uint32_t items = pool ? rd32(rdram, pool) : 0u;
+            if (!streaming || !records || !txdBase)
+                return;
+
+            for (auto it = g_dirty.begin(); it != g_dirty.end();)
+            {
+                const uint32_t entry = *it;
+                if (entry >= kResources)
+                {
+                    it = g_dirty.erase(it);
+                    continue;
+                }
+                const uint8_t state = rdram[(records + entry * 0x18u + 0x0Cu) & PS2_RAM_MASK];
+                const uint8_t sflags = rdram[(records + entry * 0x18u + 0x0Du) & PS2_RAM_MASK];
+                if (state == 0u)
+                {
+                    it = g_dirty.erase(it); // already unloaded: next request reads the mod's bytes
+                    continue;
+                }
+                if (state != 1u || (sflags & 0x06u) != 0u)
+                {
+                    ++it; // actively loading or mission-required / keep-in-memory
+                    continue;
+                }
+                if (entry >= txdBase)
+                {
+                    const uint32_t slot = entry - txdBase;
+                    if (items && rd32(rdram, items + slot * kTxdItem + 4u) == 0u)
+                    {
+                        candidate = entry;
+                        g_dirty.erase(it);
+                        break;
+                    }
+                    ++it;
+                    continue;
+                }
+                // Model entry: only evict when live entity count reaches 0 (fading ambient non-mission entities first).
+                if (countAndFadeEntitiesUsingModel(rdram, entry) == 0)
+                {
+                    candidate = entry;
+                    g_dirty.erase(it);
+                    break;
+                }
+                ++it;
+            }
+        }
+        if (candidate != 0xFFFFFFFFu)
+        {
+            const uint32_t streaming = rd32(rdram, kStreaming);
+            if (streaming)
+                callRemoveModelSafe(rdram, ctx, runtime, streaming, candidate);
+        }
     }
 
     void retireIop(bool nativeComplete)

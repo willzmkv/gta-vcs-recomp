@@ -2,6 +2,7 @@
 // doubles, Python's rounding (half to even), its dictionaries' insertion order - so both write the same bytes
 // (tools/rwconv_check.py). A change here is a change there.
 #include "mods/rwconv.h"
+#include "util/env.h"
 
 #include <algorithm>
 #include <array>
@@ -1013,10 +1014,33 @@ namespace vcs::rwconv
                 padTo(data, 4);
                 return at;
             };
+            const bool extraColors = !single && vcs_env::defaultOn("VCS_RWCONV_EXTRA_COLORS");
+            const bool hingeMatch = !single && vcs_env::defaultOn("VCS_RWCONV_HINGE_MATCH");
+            const bool damFix = !single && vcs_env::defaultOn("VCS_RWCONV_DAM_FIX");
             auto material = [&](const Material &mat) {
-                const bool primary = mat.rgba[0] == 0x3C && mat.rgba[1] == 0xFF && mat.rgba[2] == 0x00;
-                const bool secondary = mat.rgba[0] == 0xFF && mat.rgba[1] == 0x00 && mat.rgba[2] == 0xAF;
-                const int kind = single ? -1 : primary ? 0 : secondary ? 1 : -1;
+                const int rawKind = single ? -1 : classifyVehiclePaintColor(mat.rgba[0], mat.rgba[1], mat.rgba[2], extraColors);
+                // Tertiary (2) maps to secondary slot when free, quaternary (3) to primary when free; otherwise neutral tint
+                // so raw cyan (0,255,255) / fuchsia (255,0,255) markers never bleed onto glass or tires.
+                int kind = -1;
+                uint8_t outRgba[4] = {mat.rgba[0], mat.rgba[1], mat.rgba[2], mat.rgba[3]};
+                if (rawKind == 0 || rawKind == 1)
+                    kind = rawKind;
+                else if (rawKind == 2)
+                {
+                    if (paintUsed[1] < kLists[1][1])
+                        kind = 1;
+                    else
+                        outRgba[0] = outRgba[1] = outRgba[2] = 192u;
+                }
+                else if (rawKind == 3)
+                {
+                    if (paintUsed[0] < kLists[0][1])
+                        kind = 0;
+                    else
+                        outRgba[0] = outRgba[1] = outRgba[2] = 176u;
+                }
+                // Cap env-map shine: never apply glossy car-paint env-map onto translucent glass (alpha < 200).
+                const uint32_t matFx = (kind >= 0 && mat.rgba[3] >= 200u) ? paintFx : 0u;
                 std::string tex = lower(mat.texture);
                 if (textures && !tex.empty() && !textures->count(tex))
                 {
@@ -1038,12 +1062,12 @@ namespace vcs::rwconv
                 const auto at = static_cast<uint32_t>(data.size());
                 add32(data, nameAt);
                 for (int k = 0; k < 4; ++k)
-                    data.push_back(kind >= 0 ? 255 : mat.rgba[k]);
+                    data.push_back(kind >= 0 ? 255 : outRgba[k]);
                 add32(data, 2);
-                add32(data, kind >= 0 ? paintFx : 0);
+                add32(data, matFx);
                 if (nameAt)
                     relocs.insert(at);
-                if (kind >= 0 && paintFx)
+                if (matFx)
                     relocs.insert(at + 12);
                 if (kind >= 0)
                 {
@@ -1108,7 +1132,53 @@ namespace vcs::rwconv
                         damaged.assign(els.begin() + 1, els.end());
                     }
                     const std::string base = name.substr(0, name.size() - 6);
-                    const int ok = take(base + "_hi_ok", false), dam = take(base + "_hi_dam", false);
+                    int ok = take(base + "_hi_ok", false), dam = take(base + "_hi_dam", false);
+                    if (hingeMatch)
+                    {
+                        if (ok < 0)
+                        {
+                            ok = matchDamageablePartName(base, false, namesOf, used);
+                            if (ok >= 0)
+                                used[static_cast<size_t>(ok)] = 1;
+                        }
+                        if (dam < 0)
+                        {
+                            dam = matchDamageablePartName(base, true, namesOf, used);
+                            if (dam >= 0)
+                                used[static_cast<size_t>(dam)] = 1;
+                        }
+                        // Closest-hinge fallback for unmatched unused _ok / _dam atomics within 0.45 m of this dummy node.
+                        if (ok < 0 || dam < 0)
+                        {
+                            const Mat vcsPos = rrVcs(m.ptr(els[0] + 4));
+                            auto nearestByTag = [&](const char *suffix) -> int {
+                                int best = -1;
+                                double bestD2 = 0.45 * 0.45;
+                                for (size_t k = 0; k < namesOf.size(); ++k)
+                                {
+                                    if (used[k] || !endsWith(namesOf[k], suffix))
+                                        continue;
+                                    const Mat vcPos = rrVc(dff.atomics[k].frame);
+                                    const double dx = vcPos.p[0] - vcsPos.p[0];
+                                    const double dy = vcPos.p[1] - vcsPos.p[1];
+                                    const double dz = vcPos.p[2] - vcsPos.p[2];
+                                    const double d2 = dx * dx + dy * dy + dz * dz;
+                                    if (d2 < bestD2)
+                                    {
+                                        bestD2 = d2;
+                                        best = static_cast<int>(k);
+                                    }
+                                }
+                                if (best >= 0)
+                                    used[static_cast<size_t>(best)] = 1;
+                                return best;
+                            };
+                            if (ok < 0)
+                                ok = nearestByTag("_ok");
+                            if (dam < 0)
+                                dam = nearestByTag("_dam");
+                        }
+                    }
                     if (!intact.empty() && (ok >= 0 || dam >= 0))
                         assign[intact[0]] = {ok >= 0 ? ok : dam};
                     if (!damaged.empty() && (ok >= 0 || dam >= 0))
@@ -1181,6 +1251,8 @@ namespace vcs::rwconv
                 blanked.push_back(m.cstr(m.ptr(m.ptr(element + 4) + 0xA8)));
             };
 
+            // Record intact local AABBs per dummy node so misplaced damaged parts can be shifted back to their hinge (`damagedAtOk`).
+            std::map<uint32_t, std::pair<V3, V3>> intactBoundsByNode;
             std::vector<std::string> kept;
             for (const uint32_t e : elements)
             {
@@ -1242,6 +1314,27 @@ namespace vcs::rwconv
                         it->second.second.insert(it->second.second.end(), tris.begin(), tris.end());
                     }
                     list += (list.empty() ? "" : "+") + namesOf[static_cast<size_t>(k)];
+                }
+                if (damFix && !verts.empty())
+                {
+                    V3 mn = verts[0], mx = verts[0];
+                    for (const V3 &v : verts)
+                        for (int c = 0; c < 3; ++c)
+                            mn[c] = std::min(mn[c], v[c]), mx[c] = std::max(mx[c], v[c]);
+                    if ((u8(templ, e + 2) & 4u) != 0u)
+                    {
+                        intactBoundsByNode[node] = {mn, mx};
+                    }
+                    else if (const auto ib = intactBoundsByNode.find(node); ib != intactBoundsByNode.end())
+                    {
+                        double shift[3]{};
+                        if (computeDamagedAtOkShift(ib->second.first.data(), ib->second.second.data(), mn.data(), mx.data(), shift))
+                        {
+                            for (V3 &v : verts)
+                                for (int c = 0; c < 3; ++c)
+                                    v[c] += shift[c];
+                        }
+                    }
                 }
                 std::vector<std::pair<int, std::vector<uint32_t>>> groups;
                 for (const auto &entry : byKey)
@@ -1856,6 +1949,123 @@ namespace vcs::rwconv
         const std::string name = lower(vcName);
         const auto it = kNames.find(name);
         return it != kNames.end() ? it->second : name;
+    }
+
+    int classifyVehiclePaintColor(uint8_t r, uint8_t g, uint8_t b, bool extraColors) noexcept
+    {
+        if (r == 0x3Cu && g == 0xFFu && b == 0x00u)
+            return 0; // primary
+        if (r == 0xFFu && g == 0x00u && b == 0xAFu)
+            return 1; // secondary
+        if (extraColors)
+        {
+            if (r == 0x00u && g == 0xFFu && b == 0xFFu)
+                return 2; // tertiary
+            if (r == 0xFFu && g == 0x00u && b == 0xFFu)
+                return 3; // quaternary
+        }
+        return -1;
+    }
+
+    int matchDamageablePartName(const std::string &dummyBase, bool damaged, const std::vector<std::string> &atomicNames,
+                                const std::vector<char> &used) noexcept
+    {
+        const char *tag = damaged ? "_dam" : "_ok";
+        const char *hiTag = damaged ? "_hi_dam" : "_hi_ok";
+        std::vector<std::string> cands;
+        cands.push_back(dummyBase + hiTag);
+        cands.push_back(dummyBase + tag);
+        if (dummyBase == "bonnet")
+        {
+            cands.push_back(std::string("bonet") + hiTag);
+            cands.push_back(std::string("bonet") + tag);
+            cands.push_back(std::string("hood") + tag);
+        }
+        else if (dummyBase == "boot")
+        {
+            cands.push_back(std::string("trunk") + hiTag);
+            cands.push_back(std::string("trunk") + tag);
+        }
+        else if (dummyBase == "windscreen")
+        {
+            cands.push_back(std::string("windshield") + tag);
+            cands.push_back(std::string("ug_windscreen") + tag);
+        }
+        for (const std::string &cand : cands)
+            for (size_t i = 0; i < atomicNames.size(); ++i)
+                if ((i >= used.size() || !used[i]) && atomicNames[i] == cand)
+                    return static_cast<int>(i);
+        return -1;
+    }
+
+    bool computeDamagedAtOkShift(const double okMin[3], const double okMax[3], const double damMin[3],
+                                 const double damMax[3], double outShift[3]) noexcept
+    {
+        double okC[3], damC[3], okE[3], damE[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            okC[i] = 0.5 * (okMin[i] + okMax[i]);
+            damC[i] = 0.5 * (damMin[i] + damMax[i]);
+            okE[i] = std::max(0.05, okMax[i] - okMin[i]);
+            damE[i] = std::max(0.05, damMax[i] - damMin[i]);
+        }
+        const double dx = okC[0] - damC[0], dy = okC[1] - damC[1], dz = okC[2] - damC[2];
+        const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist <= 0.60)
+            return false;
+        const double okSize = std::max({okE[0], okE[1], okE[2]});
+        const double damSize = std::max({damE[0], damE[1], damE[2]});
+        if (damSize > okSize * 2.5 || okSize > damSize * 2.5)
+            return false;
+        outShift[0] = dx;
+        outShift[1] = dy;
+        outShift[2] = dz;
+        return true;
+    }
+
+    bool dffToWheelMdl(const std::vector<uint8_t> &dff, const std::vector<uint8_t> &templateMdl,
+                       const std::vector<uint8_t> *txd, const std::string &wheelPartName, std::vector<uint8_t> &out,
+                       std::string &report)
+    {
+        // A VCS wheel model is a single-element ldm resource (group type 1), so passing wheelPartName selects that frame
+        // (or falls back to all wheel parts in the dff when the exact frame name is absent).
+        return dffToMdl(dff, templateMdl, txd, out, report, wheelPartName);
+    }
+
+    bool decodePcTxd(const std::vector<uint8_t> &txd, std::vector<DecodedPcTexture> &out, std::string &report)
+    {
+        out.clear();
+        report.clear();
+        try
+        {
+            for (const PcTexture &t : readPcTxd(txd))
+            {
+                if (t.rows.empty() || t.rows[0].empty())
+                    continue;
+                DecodedPcTexture dst;
+                dst.name = t.name;
+                dst.height = static_cast<uint32_t>(t.rows.size());
+                dst.width = static_cast<uint32_t>(t.rows[0].size());
+                dst.rgba.resize(static_cast<size_t>(dst.width) * dst.height * 4u);
+                for (uint32_t y = 0; y < dst.height; ++y)
+                    for (uint32_t x = 0; x < dst.width; ++x)
+                    {
+                        const RGBA &px = t.rows[y][x];
+                        const size_t at = (static_cast<size_t>(y) * dst.width + x) * 4u;
+                        dst.rgba[at + 0] = px[0];
+                        dst.rgba[at + 1] = px[1];
+                        dst.rgba[at + 2] = px[2];
+                        dst.rgba[at + 3] = px[3];
+                    }
+                out.push_back(std::move(dst));
+            }
+            return !out.empty();
+        }
+        catch (const std::exception &e)
+        {
+            report = e.what();
+            return false;
+        }
     }
 
     bool dffToMdl(const std::vector<uint8_t> &dff, const std::vector<uint8_t> &templateMdl, const std::vector<uint8_t> *txd,

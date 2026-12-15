@@ -11,15 +11,24 @@
 // leaves the switches free for the `setting` command (an environment value fixes its setting).
 #include "mods/modloader.h"
 #include "mods/rwconv.h"
+#include "mods/vcs_mod_install.h"
+#include "mods/vcs_mods_merge.h"
+#include "mods/vcs_texmod.h"
+#include "mods/vcs_textmod.h"
 
+#include "game/vcs_lua.h"
+#include "game/vcs_sfxmod.h"
 #include "game/vcs_stream.h"
+#include "game/vcs_trainer.h"
 #include "platform/platform.h"
 #include "render/texture_replacements.h"
 #include "runtime/gs/gs_hw.h"
 #include "runtime/ps2_control.h"
 #include "settings/settings.h"
+#include "util/env.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -50,7 +59,7 @@ namespace vcs::mods
         fs::path g_root, g_exeDir;
         std::vector<Mod> g_mods;
         std::string g_profileName = "Default"; // modloader.ini's profile, as written
-        bool g_dirty = true;
+        std::atomic<bool> g_dirty{true};
 
         std::string lower(std::string s)
         {
@@ -300,7 +309,7 @@ namespace vcs::mods
                 {
                     const std::string stem = utf8(it->path().stem()), ext = lower(it->path().extension().string());
                     if (ext == ".mdl" || ext == ".xtx" || ext == ".gxt" || ext == ".scm" || ext == ".psp" || ext == ".dff" || ext == ".txd" ||
-                        (stem.size() > 1 && stem[0] == '#'))
+                        ext == ".cfg" || ext == ".dat" || (stem.size() > 1 && stem[0] == '#'))
                         out.push_back(it->path());
                 }
             }
@@ -378,7 +387,7 @@ namespace vcs::mods
                         for (const fs::path &file : list)
                         {
                             const std::string ext = lower(file.extension().string());
-                            const bool loose = ext == ".gxt" || ext == ".scm" || ext == ".psp"; // a disc file, by its whole name
+                            const bool loose = ext == ".gxt" || ext == ".scm" || ext == ".psp" || ext == ".cfg" || ext == ".dat"; // a disc file, by its whole name
                             const bool txd = ext == ".xtx" && file.stem().string()[0] != '#';
                             vcs::StreamFile f{utf8(loose ? file.filename() : file.stem()), utf8(file), m.name, m.priority, txd};
                             if (ext == ".dff" || ext == ".txd")
@@ -396,14 +405,34 @@ namespace vcs::mods
                         }
                     }
             vcs::setStreamFiles(files);
-            const auto start = std::chrono::steady_clock::now();
-            std::shared_ptr<render::TextureReplacements> pack;
-            if (!sources.empty())
-                pack = std::make_shared<render::TextureReplacements>(sources);
-            gsHwSetTextureReplacements(pack);
-            std::fprintf(stderr, "[mods] %zu game file(s); textures from %zu source(s)%s, indexed in %.0f ms\n", files.size(), sources.size(),
-                         !textures ? " (Replace textures off)" : (!mods ? " (Load mods off)" : ""),
-                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            {
+                std::vector<std::pair<std::string, fs::path>> activeMods;
+                std::vector<vcs::textmod::ModSource> textSources;
+                std::vector<vcs::sfxmod::ModSource> sfxSources;
+                std::vector<vcs::texmod::ModSource> texSources;
+                if (mods)
+                    for (const Mod &m : g_mods)
+                        if (settings::value(m.key))
+                        {
+                            activeMods.emplace_back(m.name, m.path);
+                            textSources.push_back({m.name, m.path, m.priority});
+                            sfxSources.push_back({m.name, m.path, m.priority});
+                            texSources.push_back({m.name, m.path, m.priority});
+                        }
+                vcs::lua::setActiveMods(std::move(activeMods));
+                vcs::textmod::setActiveMods(textSources);
+                vcs::sfxmod::setActiveMods(sfxSources);
+                const auto namedTextures = textures ? vcs::texmod::resolveMods(texSources) : std::vector<render::TextureReplacements::NamedEntry>{};
+                const auto start = std::chrono::steady_clock::now();
+                std::shared_ptr<render::TextureReplacements> pack;
+                if (!sources.empty() || !namedTextures.empty())
+                    pack = std::make_shared<render::TextureReplacements>(sources, namedTextures);
+                gsHwSetTextureReplacements(pack);
+                std::fprintf(stderr, "[mods] %zu game file(s); textures from %zu source(s) (+%zu named)%s, indexed in %.0f ms\n",
+                             files.size(), sources.size(), namedTextures.size(),
+                             !textures ? " (Replace textures off)" : (!mods ? " (Load mods off)" : ""),
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            }
         }
     }
 
@@ -424,7 +453,7 @@ namespace vcs::mods
         for (const fs::path &folder : folders)
         {
             const std::string name = utf8(folder.filename());
-            if (name.empty() || name.front() == '.')
+            if (name.empty() || name.front() == '.' || name == "_install")
                 continue;
             const auto ignored = std::find_if(config.ignore.begin(), config.ignore.end(),
                                               [&](const std::string &w) { return matches(w.c_str(), name.c_str()); });
@@ -535,6 +564,62 @@ namespace vcs::mods
         settings::add(s);
 
         s = {};
+        s.key = "mods.install_inbox";
+        s.page = "Mods";
+        s.section = "Folder";
+        s.label = "Install from inbox";
+        s.help = "Installs .zip / .7z / .rar archives or folders waiting in modloader/_install/ (or archives placed directly in "
+                 "modloader/). You can also drag and drop mod files onto the game window.";
+        s.type = Type::Action;
+        s.button = "Install inbox";
+        s.onChange = [](int) {
+            if (!vcs_env::defaultOn("VCS_MOD_INSTALL"))
+                return;
+            modinstall::inboxFolder(g_root);
+            const auto items = modinstall::inboxScan(g_root, 0);
+            if (items.empty())
+            {
+                vcs::trainer::notifyScreenshot("Mods inbox is empty (drop .zip/.7z/.rar into modloader/_install/)");
+                return;
+            }
+            int installed = 0, skipped = 0;
+            for (const auto &it : items)
+            {
+                std::string err;
+                if (it.duplicate)
+                {
+                    modinstall::inboxFinish(g_root, it, false, err);
+                    ++skipped;
+                    continue;
+                }
+                modinstall::Options opt;
+                opt.fromInbox = true;
+                opt.inflate = &platform::inflate;
+                const auto res = modinstall::install(it.path, g_root, opt);
+                if (res.ok)
+                {
+                    modinstall::inboxFinish(g_root, it, true, err);
+                    ++installed;
+                }
+                else
+                {
+                    modinstall::inboxMarkFailed(g_root, it.path, res.message);
+                    vcs::trainer::notifyScreenshot(modinstall::failureToast(it.name, res.message));
+                }
+            }
+            if (installed > 0)
+            {
+                g_dirty = true;
+                vcs::trainer::notifyScreenshot("Installed " + std::to_string(installed) + " mod(s) from inbox (restart to list in F2 > Mods)");
+            }
+            else if (skipped > 0)
+            {
+                vcs::trainer::notifyScreenshot("Skipped " + std::to_string(skipped) + " already-installed inbox item(s)");
+            }
+        };
+        settings::add(s);
+
+        s = {};
         s.key = "mods.open";
         s.page = "Mods";
         s.section = "Folder";
@@ -548,10 +633,101 @@ namespace vcs::mods
             platform::openFolder(utf8(fs::absolute(g_root, e)));
         };
         settings::add(s);
+
+        ps2control::addCommand("modinstall", [](const std::string &args, ps2control::Reply reply) {
+            if (!vcs_env::defaultOn("VCS_MOD_INSTALL"))
+                return reply("error disabled (VCS_MOD_INSTALL=0)");
+            if (args.empty() || args == "list")
+            {
+                std::string out = modinstall::listText(g_root);
+                return reply(out.empty() ? "ok (empty)" : "ok\n" + out);
+            }
+            if (args == "inbox")
+            {
+                const auto items = modinstall::inboxScan(g_root, 0);
+                int okN = 0, failN = 0, dupN = 0;
+                for (const auto &it : items)
+                {
+                    std::string err;
+                    if (it.duplicate)
+                    {
+                        modinstall::inboxFinish(g_root, it, false, err);
+                        ++dupN;
+                        continue;
+                    }
+                    modinstall::Options opt;
+                    opt.fromInbox = true;
+                    opt.inflate = &platform::inflate;
+                    const auto res = modinstall::install(it.path, g_root, opt);
+                    if (res.ok)
+                    {
+                        modinstall::inboxFinish(g_root, it, true, err);
+                        ++okN;
+                    }
+                    else
+                    {
+                        ++failN;
+                    }
+                }
+                if (okN > 0)
+                    g_dirty = true;
+                return reply("ok installed=" + std::to_string(okN) + " duplicates=" + std::to_string(dupN) +
+                             " failed=" + std::to_string(failN));
+            }
+            if (args.rfind("remove ", 0) == 0)
+            {
+                std::string err;
+                const bool ok = modinstall::remove(g_root, args.substr(7), err);
+                if (ok)
+                    g_dirty = true;
+                return reply(ok ? "ok" : "error " + err);
+            }
+            if (args.rfind("enable ", 0) == 0 || args.rfind("disable ", 0) == 0)
+            {
+                const bool on = args[0] == 'e';
+                std::string err;
+                const bool ok = modinstall::setEnabled(g_root, args.substr(on ? 7 : 8), on, err);
+                if (ok)
+                    g_dirty = true;
+                return reply(ok ? "ok" : "error " + err);
+            }
+            modinstall::Options opt;
+            opt.inflate = &platform::inflate;
+            const auto res = modinstall::install(fs::path(reinterpret_cast<const char8_t *>(args.c_str())), g_root, opt);
+            if (res.ok)
+                g_dirty = true;
+            reply(res.ok ? ("ok " + res.message) : ("error " + res.message));
+        });
     }
 
     void onHostFrame()
     {
+        if (vcs_env::defaultOn("VCS_MOD_INSTALL") && mayWrite())
+        {
+            const std::vector<std::string> dropped = platform::takeDroppedFiles();
+            if (!dropped.empty())
+            {
+                const modinstall::DropPlan plan = modinstall::planDrops(dropped);
+                int installed = 0;
+                for (const fs::path &item : plan.items)
+                {
+                    modinstall::Options opt;
+                    opt.inflate = &platform::inflate;
+                    const modinstall::Result res = modinstall::install(item, g_root, opt);
+                    if (res.ok)
+                    {
+                        ++installed;
+                        vcs::trainer::notifyScreenshot(res.message);
+                    }
+                    else
+                    {
+                        vcs::trainer::notifyScreenshot(modinstall::failureToast(utf8(item.filename()), res.message));
+                    }
+                }
+                if (installed > 0)
+                    g_dirty = true;
+            }
+        }
         if (!g_dirty)
             return;
         g_dirty = false;

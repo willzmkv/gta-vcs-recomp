@@ -46,8 +46,21 @@ namespace render
             std::string name; // for the log
         };
 
+        // [vcs][sa] Name-resolved replacements (vcs_texmod): disc .xtx texture hashes mapped to loose mod images
+        // (e.g. `admiral.txd/body.png` or `body.png`). `scaleAlpha` converts standard 0..255 PNG alpha to GS 0..128.
+        struct NamedEntry
+        {
+            uint64_t pixels = 0;
+            uint64_t palette = 0;
+            uint32_t bits = 0;
+            std::filesystem::path path;
+            int priority = 50;
+            bool scaleAlpha = true;
+        };
+
         TextureReplacements(); // VCS_TEXTURE_REPLACEMENTS=1 + VCS_TEXTURE_PACK, or nothing
         explicit TextureReplacements(const std::vector<Source> &sources); // indexes them on the calling thread
+        TextureReplacements(const std::vector<Source> &sources, const std::vector<NamedEntry> &namedEntries);
         ~TextureReplacements();
         TextureReplacements(const TextureReplacements &) = delete;
         TextureReplacements &operator=(const TextureReplacements &) = delete;
@@ -69,7 +82,7 @@ namespace render
         static constexpr bool isKey(uint64_t key) { return (key & 0xFFFFFFFF00000000ull) == 0xFFFF545800000000ull; }
 
     private:
-        void index(const std::vector<Source> &sources);
+        void index(const std::vector<Source> &sources, const std::vector<NamedEntry> &namedEntries = {});
         struct Impl;
         std::unique_ptr<Impl> m;
     };

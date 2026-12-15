@@ -7,6 +7,7 @@
 // a pink left accent bar and top-right badge. Fixed layout heights so nothing ever shifts under the mouse.
 #include "ui/settings_menu.h"
 
+#include "game/vcs_modsettings.h"
 #include "platform/platform.h"
 #include "runtime/ps2_control.h"
 #include "settings/settings.h"
@@ -1052,6 +1053,8 @@ namespace ui
                     ImGui::SetCursorScreenPos(ImVec2(left, secEndY + 10.0f * s));
                     ImGui::Dummy(ImVec2(0.0f, 0.0f));
                 }
+                if (shownPage == "Mods")
+                    vcs::modsettings::host::drawPanel();
             }
             ImGui::EndChild();
             ImGui::PopID();

@@ -161,7 +161,7 @@ namespace render
             return image;
         }
 
-        std::shared_ptr<ReplacementImage> loadPng(const std::vector<uint8_t> &encoded, uint32_t id)
+        std::shared_ptr<ReplacementImage> loadPng(const std::vector<uint8_t> &encoded, uint32_t id, bool scaleAlpha)
         {
             int w = 0, h = 0, channels = 0;
             if (!stbi_info_from_memory(encoded.data(), int(encoded.size()), &w, &h, &channels) ||
@@ -175,6 +175,16 @@ namespace render
             image->pixels.resize(size_t(w) * h);
             std::memcpy(image->pixels.data(), rgba, image->pixels.size() * 4);
             stbi_image_free(rgba);
+            if (scaleAlpha)
+            {
+                // PC/loose PNGs store standard 0..255 alpha; PS2 GS expects 0..128.
+                for (uint32_t &px : image->pixels)
+                {
+                    const uint32_t a = (px >> 24) & 0xFFu;
+                    const uint32_t gsA = (a * 128u + 127u) / 255u;
+                    px = (px & 0x00FFFFFFu) | (gsA << 24);
+                }
+            }
             return image;
         }
 
@@ -185,7 +195,7 @@ namespace render
             return ext == ".dds";
         }
 
-        std::shared_ptr<ReplacementImage> load(const std::filesystem::path &path, uint32_t id, bool blockCompression)
+        std::shared_ptr<ReplacementImage> load(const std::filesystem::path &path, uint32_t id, bool blockCompression, bool scaleAlpha)
         {
             std::ifstream f(path, std::ios::binary | std::ios::ate);
             const auto bytes = f ? f.tellg() : std::streampos(-1);
@@ -194,7 +204,7 @@ namespace render
             f.seekg(0);
             if (!f.read(reinterpret_cast<char *>(file.data()), file.size())) return {};
             if (!isDds(path))
-                return loadPng(file, id);
+                return loadPng(file, id, scaleAlpha);
             const char *why = nullptr;
             auto image = loadDds(file, id, why);
             if (image && rhi::blockCompressed(image->format) && !blockCompression)
@@ -221,7 +231,7 @@ namespace render
         {
             std::filesystem::path path;
             int source = 0, priority = 0;
-            bool dds = false, pending = false, failed = false, matched = false;
+            bool dds = false, pending = false, failed = false, matched = false, scaleAlpha = false;
         };
         std::vector<File> files{1}; // id 0 = no match
         std::vector<size_t> perSource; // names each source supplies (after priorities)
@@ -265,7 +275,7 @@ namespace render
                     std::fputs(line.c_str(), stderr);
                 if (!id)
                     continue;
-                auto image = load(files[id].path, id, blockCompression.load(std::memory_order_relaxed));
+                auto image = load(files[id].path, id, blockCompression.load(std::memory_order_relaxed), files[id].scaleAlpha);
                 std::unique_lock lock(mutex);
                 if (!image)
                 {
@@ -303,9 +313,18 @@ namespace render
         index({{std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t *>(dir))), 50, "VCS_TEXTURE_PACK"}});
     }
 
-    TextureReplacements::TextureReplacements(const std::vector<Source> &sources) : m(std::make_unique<Impl>()) { index(sources); }
+    TextureReplacements::TextureReplacements(const std::vector<Source> &sources) : m(std::make_unique<Impl>())
+    {
+        index(sources, {});
+    }
 
-    void TextureReplacements::index(const std::vector<Source> &sources)
+    TextureReplacements::TextureReplacements(const std::vector<Source> &sources, const std::vector<NamedEntry> &namedEntries)
+        : m(std::make_unique<Impl>())
+    {
+        index(sources, namedEntries);
+    }
+
+    void TextureReplacements::index(const std::vector<Source> &sources, const std::vector<NamedEntry> &namedEntries)
     {
         uint32_t rejected = 0, duplicates = 0;
         bool scanFailed = false;
@@ -348,10 +367,30 @@ namespace render
                 m->shapes.insert(n.bits & 0x3FFFu);
             }
         }
+        for (const NamedEntry &ne : namedEntries)
+        {
+            if (ne.path.empty())
+                continue;
+            const bool ddsFile = isDds(ne.path);
+            Name n{ne.pixels, ne.palette, ne.bits & ~(1u << 14)};
+            const Impl::File file{ne.path, -1, ne.priority, ddsFile, false, false, false, !ddsFile && ne.scaleAlpha};
+            const auto [it, added] = m->names.emplace(n, uint32_t(m->files.size()));
+            if (!added)
+            {
+                ++duplicates;
+                Impl::File &held = m->files[it->second];
+                if (file.priority > held.priority || (file.priority == held.priority && file.dds && !held.dds))
+                    held = file;
+                continue;
+            }
+            m->files.push_back(file);
+            m->shapes.insert(n.bits & 0x3FFFu);
+        }
         size_t dds = 0;
         for (size_t i = 1; i < m->files.size(); ++i)
         {
-            ++m->perSource[size_t(m->files[i].source)];
+            if (m->files[i].source >= 0 && static_cast<size_t>(m->files[i].source) < m->perSource.size())
+                ++m->perSource[size_t(m->files[i].source)];
             dds += m->files[i].dds;
         }
         std::fprintf(stderr, "[textures] indexed %zu replacements (%zu DDS, %zu PNG) from %zu source(s) (%u unsupported names, %u duplicates); cache %zu MiB%s\n",

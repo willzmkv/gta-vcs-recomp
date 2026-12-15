@@ -16,6 +16,7 @@
 // reads complete at once. Tables the module carries (file names, SPU2 addresses) are read from the disc's own
 // MODULES\CDSTREAM.IRX at start; nothing from the game is in this source.
 #include "game/vcs_sound.h"
+#include "game/vcs_sfxmod.h"
 
 #include "ps2_runtime.h"
 #include "ps2x/iop/iop_spu2.h"
@@ -160,7 +161,15 @@ namespace vcs
                 m_voice[0] = m_module.word(0x7F58);
                 m_voice[1] = m_module.word(0x7F5C);
                 m_rate = static_cast<int32_t>(m_module.word(0x7F94));
-                m_spu.setSampleSink([](const int16_t *stereo, uint32_t frames) { ps2AudioPush(stereo, frames); });
+                m_spu.setSampleSink([](const int16_t *stereo, uint32_t frames) {
+                    static thread_local std::vector<int16_t> mixBuf;
+                    if (mixBuf.size() < size_t(frames) * 2u)
+                        mixBuf.resize(size_t(frames) * 2u);
+                    if (vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames))
+                        ps2AudioPush(mixBuf.data(), frames);
+                    else
+                        ps2AudioPush(stereo, frames);
+                });
                 return true;
             }
 
@@ -340,6 +349,8 @@ namespace vcs
 
             uint32_t voicePlaying(uint32_t voice) // 0x4138: envelope above zero
             {
+                if (vcs::sfxmod::isVoicePlaying(voice))
+                    return 1u;
                 uint32_t core, index;
                 return voiceOf(voice, core, index) && m_sd.getParam(core | index << 1 | 0x500) != 0 ? 1u : 0u;
             }
@@ -380,13 +391,33 @@ namespace vcs
                 uint32_t blocked[2] = {0, 0}; // voices whose bank is not loaded: not keyed on
                 for (uint32_t core = 0; core < 2; ++core)
                     if (const int32_t off = blockWord(5 + core))
+                    {
                         m_sd.setSwitch(core | 0x1600, static_cast<uint32_t>(off));
+                        vcs::sfxmod::onKeyOff(core, static_cast<uint32_t>(off));
+                    }
                 for (uint32_t v = 0; v < kVoices; ++v)
                 {
                     uint32_t core, index;
                     voiceOf(v, core, index);
                     const uint32_t entry = core | index << 1;
                     const int32_t id = blockWord(9 + v), bank = blockWord(9 + kVoices + v);
+                    const int32_t rate = blockWord(9 + 4 * kVoices + v);
+                    const int32_t volume = blockWord(9 + 6 * kVoices + v), pan = blockWord(9 + 5 * kVoices + v);
+                    const bool keyOnReq = ((static_cast<uint32_t>(blockWord(3 + core)) >> index) & 1u) != 0;
+                    const int32_t activeId = (id != -1) ? id : m_voiceSound[v];
+                    const int32_t activeBank = (bank != -1) ? bank : m_voiceBank[v];
+                    if (activeId != -1 &&
+                        vcs::sfxmod::onVoiceUpdate(v, activeId, activeBank, soundRate(activeId), rate, volume, pan,
+                                                   static_cast<float>(m_sfxVolume), keyOnReq))
+                    {
+                        if (id != -1 && bank != -1)
+                        {
+                            m_voiceSound[v] = id;
+                            m_voiceBank[v] = bank;
+                        }
+                        blocked[core] |= 1u << index;
+                        continue;
+                    }
                     if (id != -1 && bank != -1)
                     {
                         m_voiceSound[v] = id;
@@ -429,10 +460,8 @@ namespace vcs
                         }
                         m_sd.setAddr(entry | 0x2040, address + 0x30); // past the 48-byte VAG header
                     }
-                    const int32_t rate = blockWord(9 + 4 * kVoices + v);
                     if (rate != -1)
                         m_sd.setParam(entry | 0x200, static_cast<uint16_t>((rate << 12) / 48000));
-                    const int32_t volume = blockWord(9 + 6 * kVoices + v), pan = blockWord(9 + 5 * kVoices + v);
                     if (volume != -1 && pan != -1)
                     {
                         const int32_t left = std::min(((volume * (127 - pan)) / 127) * 2, volume);

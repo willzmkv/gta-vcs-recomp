@@ -21,6 +21,7 @@ namespace settings
         std::mutex g_mutex; // g_values (read from other threads)
         std::filesystem::path g_ini;
         bool g_keepFile = false; // keepFile()
+        int g_defaultsVersion = 1; // persisted as `defaults.version` in vcs.ini for safe default migrations
         std::unordered_set<std::string> g_overridden; // by their environment variable, at load()
         std::unordered_map<std::string, std::string> g_loaded; // every key = value of vcs.ini at load()
         std::map<std::string, std::string> g_state;            // setState() values, written by save()
@@ -77,6 +78,11 @@ namespace settings
                     line = key + "=" + std::to_string(it->second);
                     written[key] = true;
                 }
+                else if (key == "defaults.version")
+                {
+                    line = "defaults.version=" + std::to_string(g_defaultsVersion);
+                    written[key] = true;
+                }
                 else if (auto st = g_state.find(key); st != g_state.end())
                 {
                     line = key + "=" + st->second;
@@ -92,6 +98,8 @@ namespace settings
             for (const auto &[key, text] : g_state)
                 if (!written[key])
                     lines.push_back(key + "=" + text);
+            if (!written["defaults.version"])
+                lines.push_back("defaults.version=" + std::to_string(g_defaultsVersion));
             std::filesystem::path tmp = g_ini;
             tmp += ".tmp";
             {
@@ -191,6 +199,13 @@ namespace settings
             g_values[s.key] = v;
         };
         const std::string iniName = ini.string();
+        const bool existed = !found.empty();
+        const int fileDefaultsVer = found.count("defaults.version") ? std::atoi(found["defaults.version"].c_str()) : 0;
+        int maxSpecVer = 1;
+        for (const Spec &s : g_specs)
+            if (s.migratedVersion > maxSpecVer)
+                maxSpecVer = s.migratedVersion;
+        g_defaultsVersion = std::max(maxSpecVer, fileDefaultsVer);
         for (const Spec &s : g_specs)
         {
             if (!s.saved) // kept elsewhere: its own reader
@@ -203,6 +218,8 @@ namespace settings
                 take(s, it->second, iniName.c_str());
             else if (auto old = found.find(s.alias); !s.alias.empty() && old != found.end())
                 take(s, old->second, iniName.c_str());
+            else if (existed && s.hasLegacyDefault && s.migratedVersion > 0 && fileDefaultsVer < s.migratedVersion)
+                take(s, std::to_string(s.legacyDefault), "legacy-default");
             if (const char *e = s.env.empty() ? nullptr : std::getenv(s.env.c_str()); e && *e)
             {
                 take(s, e, s.env.c_str());

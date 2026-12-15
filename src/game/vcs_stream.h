@@ -6,6 +6,7 @@
 #include <vector>
 
 class PS2Runtime;
+struct R5900Context;
 
 namespace vcs
 {
@@ -30,6 +31,9 @@ namespace vcs
         bool textures = false; // a texture dictionary (by the TXD store's names)
         Format format = Format::Vcs;
         std::string companion;
+        // [vcs][sa] Optional in-memory bytes (e.g. keyed merge of handling.cfg / carcols.dat / timecyc.dat).
+        // When non-empty, vcs_stream serves these bytes directly instead of reading `path` from disk.
+        std::vector<uint8_t> inlineBytes;
     };
     void setStreamFiles(std::vector<StreamFile> files);
     // True when an enabled mod overrides a disc file or entry by name (e.g. "MASTER.PSP", case-insensitive).
@@ -43,4 +47,14 @@ namespace vcs
     // Milestone 6 step 3: with streaming and sound both native the emulated IOP is switched off - no IRX module is
     // loaded or run - unless PS2X_IOP=1; PS2X_IOP=0 switches it off regardless.
     void retireIop(bool nativeComplete);
+
+    // [vcs][sa] Task 5.5 (#68 + vcs_imgmove): per-frame game-thread pump that applies queued post-boot
+    // streaming-table relocations and safely fades/evicts dirty ambient vehicle/ped/weapon models when
+    // their refcount reaches 0 (never touching player or mission/script entities).
+    // Switches: VCS_LIVE_EVICT=0, VCS_IMGMOVE=0.
+    void onStreamGameFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
+    // Pure policy helper (unit-tested in selftest.cpp): true iff an entity's 64-bit flags (+0x48)
+    // represent an ambient non-mission entity safe to fade/evict when its model mod changes live.
+    bool isAmbientEvictableEntity(uint64_t entityFlags, bool isPlayerOrOccupied) noexcept;
 }
