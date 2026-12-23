@@ -456,3 +456,9 @@ Medições reais do usuário (3 screenshots com `F3`, `4K`, `HD World R=3`, popu
 - `PS2X_GPU_SKIN` e `VCS_SIM_LOD` desligados por padrão.
 - Menu global: `src/menu/` (kit do launcher compilado para o jogo com namespaces renomeados), `src/render/kit_renderer.*` (desenho pela RHI), `src/ui/global_menu.*` (entrada, comando `gmenu`). Página Opções ligada ao registro de configurações. Abre só por comando: Esc / Start e a pausa são da fase 2.
 - Validação (`--quick`): selftest `0 failure(s)` em `null`, `d3d12`, `vulkan`, `d3d11`; `tools/gmenu_check.py` `48 checks, 0 failed` nos três renderizadores; capturas do launcher idênticas antes e depois da mudança em `ui.hlsl` (180 de 180 quadros).
+
+### `[2026-12-23]` PS2Recomp upstream fixes; the RSL items' buffer
+
+- Five upstream corrections ported and the rest of the 31 new commits sorted: PS2RECOMP_PATCHES.md, "Upstream since our base".
+- The RSL items' bytes are no longer cleared before they are written, and the sound mods' switch is read once: about 0.1 ms
+  by the profile, below the benchmark's noise. Numbers and checks: PERFORMANCE.md, 2026-12-23.

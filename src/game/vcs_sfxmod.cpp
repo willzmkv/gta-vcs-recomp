@@ -38,6 +38,14 @@ namespace vcs::sfxmod
 {
     namespace
     {
+        // VCS_SFXMOD=0: no sound mods. Read once: it is asked for on every voice of every sound update, and looking a
+        // name up in the environment (a string compare per variable) was 1 % of the game thread.
+        bool enabledByEnv()
+        {
+            static const bool on = vcs_env::defaultOn("VCS_SFXMOD");
+            return on;
+        }
+
         constexpr uint32_t kVoices = 44u;
         constexpr uint32_t kBanks = 68u;
         constexpr double kOutputRate = 48000.0;
@@ -361,7 +369,7 @@ namespace vcs::sfxmod
     void setActiveMods(const std::vector<ModSource> &mods)
     {
         std::unordered_map<int32_t, OverrideFile> mapped;
-        if (vcs_env::defaultOn("VCS_SFXMOD"))
+        if (enabledByEnv())
         {
             std::vector<ModSource> ordered = mods;
             std::stable_sort(ordered.begin(), ordered.end(),
@@ -439,7 +447,7 @@ namespace vcs::sfxmod
 
     void onKeyOff(uint32_t core, uint32_t mask)
     {
-        if (!mask || !vcs_env::defaultOn("VCS_SFXMOD"))
+        if (!mask || !enabledByEnv())
             return;
         State &st = state();
         if (!st.anyActive.load(std::memory_order_acquire))
@@ -465,7 +473,7 @@ namespace vcs::sfxmod
     bool onVoiceUpdate(uint32_t voice, int32_t soundId, int32_t bank, uint32_t discRateHz,
                        int32_t rateHz, int32_t volume, int32_t pan, float sfxMasterScale, bool keyOn)
     {
-        if (voice >= kVoices || !vcs_env::defaultOn("VCS_SFXMOD"))
+        if (voice >= kVoices || !enabledByEnv())
             return false;
         State &st = state();
         std::lock_guard<std::mutex> lock(st.mutex);
@@ -517,7 +525,7 @@ namespace vcs::sfxmod
 
     bool isVoicePlaying(uint32_t voice)
     {
-        if (voice >= kVoices || !vcs_env::defaultOn("VCS_SFXMOD"))
+        if (voice >= kVoices || !enabledByEnv())
             return false;
         State &st = state();
         if (!st.anyActive.load(std::memory_order_acquire))
@@ -528,7 +536,7 @@ namespace vcs::sfxmod
 
     bool mixInto(const int16_t *spuStereo, int16_t *outStereo, uint32_t frames)
     {
-        if (!spuStereo || !outStereo || frames == 0 || !vcs_env::defaultOn("VCS_SFXMOD"))
+        if (!spuStereo || !outStereo || frames == 0 || !enabledByEnv())
             return false;
         State &st = state();
         if (!st.anyActive.load(std::memory_order_acquire))
@@ -650,6 +658,6 @@ namespace vcs::sfxmod
             if (ov.cached)
                 ++cachedN;
         return Stats{st.byGlobalId.size(), cachedN, st.cachedBytes, cacheBudgetBytes(),
-                     st.plays.load(std::memory_order_relaxed), vcs_env::defaultOn("VCS_SFXMOD")};
+                     st.plays.load(std::memory_order_relaxed), enabledByEnv()};
     }
 } // namespace vcs::sfxmod

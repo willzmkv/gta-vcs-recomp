@@ -543,7 +543,8 @@ namespace vcs::textmod
 
     bool lookup(const std::string &key, std::string &utf8Out)
     {
-        if (!vcs_env::defaultOn("VCS_TEXTMOD"))
+        static const bool on = vcs_env::defaultOn("VCS_TEXTMOD"); // (every text the game looks up comes through here)
+        if (!on)
             return false;
         std::shared_lock<std::shared_mutex> lock(g_mutex);
         const auto it = g_entries.find(upperAscii(key));

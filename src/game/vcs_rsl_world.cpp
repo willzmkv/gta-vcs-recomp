@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -84,6 +85,69 @@ namespace vcs::rslworld
         // sector draws, game-internals.md 6i)
         constexpr uint32_t kItemNop = 0x00D40000u;
         constexpr uint32_t kMaxItems = 0x7FFFu;
+        // Bytes about to be written. resize() leaves the new ones as they are, where std::vector clears them first: the
+        // items' bytes are copied over the whole of what a resize adds, so the clearing was work for nothing
+        // (docs/PERFORMANCE.md, 2026-12-23). Its own class rather than a std::vector with an allocator that does not
+        // clear: libc++ only copies and moves a vector's bytes with memcpy when the allocator is the standard one.
+        class ByteBuf
+        {
+        public:
+            ByteBuf() = default;
+            ByteBuf(const ByteBuf &) = delete;
+            ByteBuf &operator=(const ByteBuf &) = delete;
+            ByteBuf(ByteBuf &&o) noexcept { swap(o); }
+            ByteBuf &operator=(ByteBuf &&o) noexcept
+            {
+                if (this != &o)
+                {
+                    ByteBuf old(std::move(*this)); // freed here
+                    swap(o);
+                }
+                return *this;
+            }
+            ~ByteBuf() { std::free(m_data); }
+
+            uint8_t *data() { return m_data; }
+            const uint8_t *data() const { return m_data; }
+            size_t size() const { return m_size; }
+            size_t capacity() const { return m_capacity; }
+            bool empty() const { return m_size == 0u; }
+            void clear() { m_size = 0u; }
+            void swap(ByteBuf &o) noexcept
+            {
+                std::swap(m_data, o.m_data);
+                std::swap(m_size, o.m_size);
+                std::swap(m_capacity, o.m_capacity);
+            }
+            void reserve(size_t bytes)
+            {
+                if (bytes <= m_capacity)
+                    return;
+                auto *p = static_cast<uint8_t *>(std::realloc(m_data, bytes));
+                if (!p)
+                    throw std::bad_alloc();
+                m_data = p;
+                m_capacity = bytes;
+            }
+            void resize(size_t bytes)
+            {
+                if (bytes > m_capacity)
+                    reserve(std::max(bytes, m_capacity * 2u));
+                m_size = bytes;
+            }
+            void append(const void *src, size_t bytes) // (src outside this buffer)
+            {
+                if (!bytes)
+                    return;
+                const size_t at = m_size;
+                resize(at + bytes);
+                std::memcpy(m_data + at, src, bytes);
+            }
+
+        private:
+            uint8_t *m_data = nullptr;
+            size_t m_size = 0, m_capacity = 0;
+        };
         struct RasterInBlock // a raster upload inside an item's copied block (step 3d names textures by them)
         {
             uint32_t offset, address, bytes; // offset: in the block's bytes
@@ -124,7 +188,7 @@ namespace vcs::rslworld
             std::vector<RasterRef> rasters; // by offset
             uint64_t seq = 0;               // step 4: which kick (g_chainSeq)
             std::vector<Item> items;        // step 4c: the frame's draw items, by MARK index - kItemMark
-            std::vector<uint8_t> arena;     // their VIF bytes and blocks
+            ByteBuf arena;                  // their VIF bytes and blocks
             std::vector<RasterInBlock> itemRasters;
             std::vector<RefOp> refs;        // step 5b: the items' reference ops, by Item::refAt
             uint32_t chainBytes = 0;        // the copied chain's size
@@ -1430,14 +1494,14 @@ namespace vcs::rslworld
         bool g_items = false, g_itemVerify = false, g_ops = false;
         const uint8_t *g_rdram = nullptr;
         std::vector<Item> g_itemsCurrent, g_itemsKicked;       // this frame's items / the frame whose chain is being copied
-        std::vector<uint8_t> g_arenaCurrent, g_arenaKicked;    // their VIF bytes
+        ByteBuf g_arenaCurrent, g_arenaKicked;                 // their VIF bytes
         // the tables' arenas / item lists go back to the game thread after processing (a fresh one each frame cost page
         // faults on ~1 MB a frame)
         std::mutex g_poolMutex;
-        std::vector<std::vector<uint8_t>> g_arenaPool;
+        std::vector<ByteBuf> g_arenaPool;
         std::vector<std::vector<Item>> g_itemPool;
-        template <typename T>
-        void takePooled(std::vector<std::vector<T>> &pool, std::vector<T> &into)
+        template <typename Buffer>
+        void takePooled(std::vector<Buffer> &pool, Buffer &into)
         {
             if (into.capacity())
                 return;
@@ -1472,7 +1536,7 @@ namespace vcs::rslworld
 
         // DMA tags with inline data (CNT only) as the VIF stream the walker makes of them: each tag's upper half, then its
         // payload
-        void tagsToVif(const uint8_t *tags, uint32_t size, std::vector<uint8_t> &out)
+        void tagsToVif(const uint8_t *tags, uint32_t size, ByteBuf &out)
         {
             size_t at = out.size();
             out.resize(at + size); // at most the tags' size (each loses its lower half)
@@ -1506,7 +1570,7 @@ namespace vcs::rslworld
         }
 
         // the GS register packet as the VIF stream the walker makes of it (FLUSHE, DIRECTHL, then the payload), in one append
-        void gsVif(const uint8_t *rdram, const vcs::rslnative::Flush &f, std::vector<uint8_t> &out)
+        void gsVif(const uint8_t *rdram, const vcs::rslnative::Flush &f, ByteBuf &out)
         {
             const uint32_t inRam = rd32(rdram, kGsQueueCount), n = inRam + f.queued;
             if (n == 0u)
@@ -1516,29 +1580,25 @@ namespace vcs::rslworld
                 out.reserve(std::max(need, out.capacity() * 2u));
             const uint64_t head[3] = {0x10000000ull | (uint64_t((n + 1u) | 0x51000000u) << 32), uint64_t(n) | 0x1000000000008000ull, 0xEull};
             const auto *h = reinterpret_cast<const uint8_t *>(head);
-            out.insert(out.end(), h, h + sizeof(head));
+            out.append(h, sizeof(head));
             if (inRam)
-                out.insert(out.end(), rdram + kGsQueue, rdram + kGsQueue + inRam * 16u);
+                out.append(rdram + kGsQueue, inRam * 16u);
             if (f.queued)
             {
                 const auto *q = reinterpret_cast<const uint8_t *>(f.queue);
-                out.insert(out.end(), q, q + f.queued * 16u);
+                out.append(q, f.queued * 16u);
             }
         }
 
         // a CALLed packet flattened from guest RAM as the chain walker copies it (each tag's upper half, then its payload)
-        inline void appendArenaBytes(std::vector<uint8_t> &dst, const uint8_t *src, size_t n)
+        inline void appendArenaBytes(ByteBuf &dst, const uint8_t *src, size_t n)
         {
-            if (!n)
-                return;
-            const size_t old = dst.size();
-            dst.resize(old + n);
-            std::memcpy(dst.data() + old, src, n);
+            dst.append(src, n);
         }
 
         // up to the RET that returns from it, with the pages it is made of (as trackOpenBlock notes them) and the raster
         // uploads in it (as observe finds them); false: not as the walker would copy it (scratchpad, nesting, no RET)
-        bool flattenBlock(const uint8_t *rdram, uint32_t target, std::vector<uint8_t> &out, std::vector<uint32_t> &pages, bool &usable,
+        bool flattenBlock(const uint8_t *rdram, uint32_t target, ByteBuf &out, std::vector<uint32_t> &pages, bool &usable,
                           std::vector<RasterInBlock> *rasters)
         {
             const size_t start = out.size();
@@ -1690,7 +1750,7 @@ namespace vcs::rslworld
                 return false;
             if (g_openItem >= 0 && cursor == g_openEnd && size_t(g_openItem) + 1u == g_itemsCurrent.size())
             {
-                g_arenaCurrent.insert(g_arenaCurrent.end(), vif, vif + bytes);
+                g_arenaCurrent.append(vif, bytes);
                 g_itemsCurrent[g_openItem].prefixBytes += bytes;
                 ++g_opStats.merged;
                 return true;
@@ -1700,7 +1760,7 @@ namespace vcs::rslworld
             const uint32_t index = static_cast<uint32_t>(g_itemsCurrent.size());
             Item &it = g_itemsCurrent.emplace_back();
             it.prefixAt = static_cast<uint32_t>(g_arenaCurrent.size());
-            g_arenaCurrent.insert(g_arenaCurrent.end(), vif, vif + bytes);
+            g_arenaCurrent.append(vif, bytes);
             it.prefixBytes = bytes;
             writeItemTag(rdram, cursor, index);
             g_openItem = static_cast<int>(index);
@@ -1768,7 +1828,7 @@ namespace vcs::rslworld
         };
         // Persistent single-thread scratch for settleRegion -> appendRegion (zero per-call heap churn).
         std::vector<Piece> g_settlePieces;
-        std::vector<uint8_t> g_settleInl;
+        ByteBuf g_settleInl;
         std::vector<std::pair<uint32_t, RefOp>> g_settleRefs;
         std::vector<size_t> g_settleRunDraws, g_settleErase;
 
@@ -1815,7 +1875,7 @@ namespace vcs::rslworld
                 if (pc.inlLen)
                 {
                     const uint8_t *inl = g_settleInl.data() + pc.inlOff;
-                    g_arenaCurrent.insert(g_arenaCurrent.end(), inl, inl + pc.inlLen);
+                    g_arenaCurrent.append(inl, pc.inlLen);
                     it.prefixBytes += pc.inlLen;
                 }
                 if (pc.hasBlock)
@@ -2129,7 +2189,7 @@ namespace vcs::rslworld
                         {
                             const uint32_t addBytes = 8u + qwc * 16u;
                             const uint8_t *src = rdram + (at & kRamMask) + 8u;
-                            g_settleInl.insert(g_settleInl.end(), src, src + addBytes);
+                            g_settleInl.append(src, addBytes);
                             cur.inlLen += addBytes;
                             cur.hasBlock = true;
                             cur.d = d;
@@ -2268,12 +2328,12 @@ namespace vcs::rslworld
         vcs::rslnative::Flush g_itemFlush;
         std::vector<uint8_t> g_itemTags;
         std::vector<uint32_t> g_resolvePages;
-        std::vector<uint8_t> g_noteFlat;
+        ByteBuf g_noteFlat;
         std::vector<uint32_t> g_notePages;
         vcs::rslnative::Flush g_sendAdds;
         std::vector<uint8_t> g_sendVerifyBuf;
-        std::vector<uint8_t> g_sendVif;
-        std::vector<uint8_t> g_flushVif;
+        ByteBuf g_sendVif;
+        ByteBuf g_flushVif;
 
         // the draw call as an item (game thread, the draw function's whole work); false: the original runs
         bool itemDraw(uint8_t *rdram, R5900Context *ctx, Kind kind, uint32_t raw0, uint32_t raw1)
@@ -2417,12 +2477,12 @@ namespace vcs::rslworld
             const size_t gsAt = e.size();
             gsPacket(rdram, f, e);
             { // the item's VIF bytes for the GS packet (gsVif) are the walker's for these tags
-                thread_local std::vector<uint8_t> walker, item;
+                thread_local ByteBuf walker, item;
                 walker.clear();
                 item.clear();
                 tagsToVif(e.data() + gsAt, static_cast<uint32_t>(e.size() - gsAt), walker);
                 gsVif(rdram, f, item);
-                if (walker != item)
+                if (walker.size() != item.size() || (walker.size() && std::memcmp(walker.data(), item.data(), walker.size()) != 0))
                     ++g_itemStats.verifyDiffer;
             }
             if (stateCall)
@@ -2584,7 +2644,7 @@ namespace vcs::rslworld
             const Kind kind = static_cast<Kind>(key >> 56);
             if (!g_items || (kind != Model && kind != ModelB && kind != OtherCall) || g_flatOk.find(key))
                 return; // (step 5f: other calls too - captured regions take them as blocks)
-            std::vector<uint8_t> &flat = g_noteFlat;
+            ByteBuf &flat = g_noteFlat;
             std::vector<uint32_t> &pages = g_notePages;
             flat.clear();
             pages.clear();
@@ -2708,7 +2768,7 @@ namespace vcs::rslworld
                 g_gsSendOriginal[Which](rdram, ctx, runtime);
                 return;
             }
-            std::vector<uint8_t> &vif = g_sendVif;
+            ByteBuf &vif = g_sendVif;
             vif.clear();
             gsVif(rdram, adds, vif);
             if (!vif.empty() && (!opsAllowed() || !appendOp(rdram, vif.data(), static_cast<uint32_t>(vif.size()))))
@@ -3230,7 +3290,7 @@ namespace vcs::rslworld
             {
                 if (g_itemVerify && !g_openBlock.open) // what an item of this draw / other call would have copied
                 {
-                    thread_local std::vector<uint8_t> flat;
+                    thread_local ByteBuf flat;
                     thread_local std::vector<uint32_t> pages;
                     flat.clear();
                     pages.clear();
@@ -3422,7 +3482,7 @@ namespace vcs::rslworld
                 ++g_opStats.caching;
             return false;
         }
-        std::vector<uint8_t> &vif = g_flushVif;
+        ByteBuf &vif = g_flushVif;
         vif.clear();
         tagsToVif(tags, bytes, vif);
         return vif.empty() || appendOp(rdram, vif.data(), static_cast<uint32_t>(vif.size()));

@@ -1492,3 +1492,32 @@ Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`, commit `a9
 | `bench_avenue.py` A/B (`VCS_FPS=0 VCS_VSYNC=0`, `4K`, 1 round) | Vulkan vs D3D12 | Vulkan `frame 16.53` (**`game 8.13`**, `>33ms 0`) / D3D12 `frame 16.81` (**`game 8.33`**, `>33ms 0`) | Host limitado pelo pass de pixel em `3840x2160` nativo |
 | `bench_avenue.py` A/B FSR 1 (`4K`, `VCS_UPSCALE=1`, `VCS_RENDER_PCT=100,67`) | Vulkan 1.4 (`100%` bypass vs `67% -> 4K`) | `100%`: `frame 16.82 ms` (`59.5 fps`, `game 8.76`, `host 16.61`, `p99 22.3`, `>25ms 26`, `>33ms 7`) → **`67%` FSR 1: `frame 10.99 ms` (`91.0 fps`, `game 9.61`, `host 1.66`, `p99 15.8`, `>25ms 4`, `>33ms 1`)** | **`2573x1447 -> 3840x2160` (`+53%` fps / `-34.7%` frame time)** com `93 peds` (`47 <200m`) |
 | Portões de corretude (`--opt lto`) | D3D11 + D3D12 + Vulkan + Null | **`0` falhas selftest (4 backends)**, **`8/8` scenes (Vulkan e D3D12)**, **`6/6` `hdworld_missions`**, **`96/96` `controls_check`**, **`40/40` `menu_check`**, `cutscene_check` `PASS`, `saves.py` `ok`, `check_upscale` `PASS` (3 backends + lock) | `recompile.py --check` current; `vu1_recomp.py --self-test` ok |
+
+---
+
+## 2026-12-23 - Who calls memcpy and memset; the PS2Recomp fixes measured
+
+Ryzen 7 5800X, RX 7700 XT, ThinLTO, `bench_avenue.py` at 4K with FSR 67 %, the build before (`base`) and after (`new`)
+alternated.
+
+- **The profiler walks through the system's DLLs** (`src/debug/profiler.cpp`): `VCS_PROFILE_CALLERS=memset,memcpy` had no
+  callers, because a frame in the C runtime ended the walk. What it showed:
+
+  | Function | Share of the game thread | Called from |
+  |---|---|---|
+  | memset | 3.6 % | `vector::resize` clearing bytes the RSL items' copies then overwrite |
+  | memcpy | 3.3 % | the same copies, at the kick (`observe`, `flattenBlock`) |
+  | `ZwGetWriteWatch` | 2.9 % | the write watch's fold, once per kick |
+  | shown as `strchr` | 1.2 % | `getenv("VCS_SFXMOD")` on every voice of every sound update |
+
+- **Changed:** the items' bytes live in a buffer that does not clear (`ByteBuf`, `vcs_rsl_world.cpp`), and `VCS_SFXMOD` is
+  read once. In the profile the memset and the `getenv` are gone, but memcpy went from 3.3 to 6.6 %: it now waits for the
+  memory the clearing used to bring in. Net 3.6 + 3.3 + 1.2 = 8.1 % to 6.6 %: about 1.5 % of the game thread, 0.1 ms.
+- **On the benchmark that is below the noise:** game ms, base 6.87; new 7.14 and 6.73. Two drives of the same build differ
+  by 0.41 ms. The PS2Recomp fixes of the same day (PS2RECOMP_PATCHES.md) are in `new` too: no gain and no loss to see.
+- **Measuring:** check that nothing else runs. A file comparison left in the background and another game under test had
+  put the same `base` build anywhere from 6.87 to 9.75 ms.
+- **Left as they are:** the list and entity guards (1.5 %), which are there for safety; the write watch's fold, whose place
+  in the frame is what makes skipping a copy correct; the matrix functions, already SSE.
+- Checked: `VCS_RSL_ITEMS_VERIFY=1` on the avenue, 4.6 million draws and ops and 815 thousand blocks, 0 differ; self-test 0
+  failures on the four backends; `scenes.py compare` 8/8.
