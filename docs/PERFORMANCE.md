@@ -1521,3 +1521,23 @@ alternated.
   in the frame is what makes skipping a copy correct; the matrix functions, already SSE.
 - Checked: `VCS_RSL_ITEMS_VERIFY=1` on the avenue, 4.6 million draws and ops and 815 thousand blocks, 0 differ; self-test 0
   failures on the four backends; `scenes.py compare` 8/8.
+
+### PGO against ThinLTO on the same code (2026-12-23)
+
+The profile trained again on this code (`--opt pgo --train`), and a second build with a profile of our own functions only:
+`llvm-profdata merge --no-function=...` drops the 9,665 of 21,143 entries that name the game's recompiled functions, so
+such a profile holds nothing that comes from the game. Avenue benchmark, game ms per drive:
+
+| Build | Drives | Mean | Against ThinLTO | Frame |
+|---|---|---|---|---|
+| ThinLTO (what players get) | 7.14, 6.73, 7.09, 6.96 | 6.98 | | 8.19 ms |
+| PGO, whole profile | 6.43, 6.62, 6.55 | 6.53 | -6.4 % | 7.69 ms |
+| PGO, our functions only | 6.63, 6.66, 6.83, 6.91 | 6.76 | -3.2 % | 7.88 ms |
+
+- Three drives left out: ThinLTO 8.27 and PGO 10.15 (before the load was recorded, cause unknown) and ThinLTO 8.69 (a
+  remote desktop session used 32 s of CPU during the drive).
+  With them in, the means are 7.48 / 7.44 / 6.76: the whole profile's gain rests on leaving them out.
+- The whole profile's drives are all faster than ThinLTO's; those of our functions only overlap them. The 20-30 % noted in
+  October and December came from `bench.py`'s spots and older code; it does not show on the avenue now. Why was not looked
+  into (`bench.py` was not run again).
+- ThinLTO stays the default. A profile without the game's functions could be shipped, for about 3 %.
