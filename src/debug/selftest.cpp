@@ -63,6 +63,15 @@ namespace ps2_stubs
     void scePadRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 }
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // checkPackedKickBounds' guarded page
+#else
+#include <sys/mman.h>
+#endif
+
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -2001,6 +2010,56 @@ namespace vcs
         {
             if (!ps2_render_worker::enabled())
             {
+        // A PATH1 / PATH2 A+D packet of state writes only ends flush against memory that can't be read: the search for its
+        // PRIM must stop at the packet's end (it read 8 bytes past it - upstream issue 241, a crash after minutes of
+        // play). The control packets hold a PRIM, so the branch under test is known to be reached.
+        int checkPackedKickBounds(PS2Runtime &runtime)
+        {
+            constexpr size_t kPage = 4096;
+#ifdef _WIN32
+            uint8_t *pages = static_cast<uint8_t *>(VirtualAlloc(nullptr, 2 * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            DWORD old = 0;
+            const bool guarded = pages && VirtualProtect(pages + kPage, kPage, PAGE_NOACCESS, &old);
+#else
+            void *map = mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            uint8_t *pages = map == MAP_FAILED ? nullptr : static_cast<uint8_t *>(map);
+            const bool guarded = pages && mprotect(pages + kPage, kPage, PROT_NONE) == 0;
+#endif
+            if (!guarded)
+            {
+                std::fprintf(stderr, "[selftest] skip packed-kick bounds (no guarded page)\n");
+                return 0;
+            }
+            // one PACKED A+D tag and its register writes, ending at the guarded page
+            auto submit = [&](std::initializer_list<std::pair<uint64_t, uint64_t>> writes) {
+                const uint32_t nloop = static_cast<uint32_t>(writes.size()), size = 16u + nloop * 16u;
+                uint8_t *at = pages + kPage - size;
+                const uint64_t tag[2] = {uint64_t(nloop) | (1ull << 15) | (1ull << 60), 0xEull};
+                std::memcpy(at, tag, 16);
+                size_t i = 1;
+                for (const auto &[reg, value] : writes)
+                {
+                    const uint64_t entry[2] = {value, reg};
+                    std::memcpy(at + 16 * i++, entry, 16);
+                }
+                return runtime.gs().submitPackedKick(at, size);
+            };
+            constexpr uint64_t kPrim = 0x00, kXyz2 = 0x05, kTexflush = 0x3F, kTriangle = 3;
+            const bool reached = submit({{kTexflush, 0}, {kPrim, kTriangle}, {kXyz2, 0}, {kXyz2, 0}, {kXyz2, 0}});
+            const bool stateOnly = submit({{kTexflush, 0}, {kTexflush, 0}, {kTexflush, 0}});
+            const bool oneState = submit({{kTexflush, 0}});
+            const bool primLast = submit({{kTexflush, 0}, {kPrim, kTriangle}});
+#ifdef _WIN32
+            VirtualFree(pages, 0, MEM_RELEASE);
+#else
+            munmap(pages, 2 * kPage);
+#endif
+            const bool ok = reached && !stateOnly && !oneState;
+            std::fprintf(stderr, "[selftest] %s packed-kick bounds (control=%d state-only=%d one=%d prim-last=%d)\n",
+                         ok ? "ok  " : "FAIL", int(reached), int(stateOnly), int(oneState), int(primLast));
+            return ok ? 0 : 1;
+        }
+
                 std::fprintf(stderr, "[selftest] ok   io-pc-rules (skipped: worker inactive)\n");
                 return 0;
             }
@@ -4573,3 +4632,4 @@ namespace vcs
         return failures == 0;
     }
 }
+        failures += checkPackedKickBounds(runtime);

@@ -1208,8 +1208,9 @@ bool GS::submitPackedKick(const uint8_t *data, uint32_t sizeBytes) // [gta-recom
     // send PRIM with their state in an earlier packet - drawn with the current PRIM; the vertices already in the queue
     // (a strip / fan the earlier packet began) go first, without a kick of their own, as the front end has them.
     else if (flg == GIF_FMT_PACKED && nreg == 1u && (regs & 0xFu) == 0xEu && nloop >= 1u && sizeBytes == 16u + nloop * 16u &&
-             (((loadLE64(data + 24u + leadStates(data, nloop) * 16u) & 0xFFu) == GS_REG_PRIM &&
-               nloop >= leadStates(data, nloop) + 2u && isTriangles(loadLE64(data + 16u + leadStates(data, nloop) * 16u) & 0x7FFu) &&
+             // (the lead can be the whole packet - state writes only: PRIM is read only when entries follow the lead)
+             ((nloop >= leadStates(data, nloop) + 2u &&
+               (loadLE64(data + 24u + leadStates(data, nloop) * 16u) & 0xFFu) == GS_REG_PRIM && isTriangles(loadLE64(data + 16u + leadStates(data, nloop) * 16u) & 0x7FFu) &&
                verticesOnly(data, nloop, leadStates(data, nloop) + 1u)) ||
               (continuedRuns() && isVertexWrite(static_cast<uint32_t>(loadLE64(data + 24) & 0xFFu)) &&
                isTriangles(static_cast<uint64_t>(m_prim.type)))))
@@ -2363,7 +2364,7 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
             {
                 if (draw.instanceCount && draw.instances)
                 {
-                    const uint32_t instanceBytes = draw.instanceCount * GSNativeDraw::kInstanceFloats * 4u;
+                    const uint32_t instanceBytes = draw.instanceBytes();
                     if (toGsStage(ps2_upload_cache::kCmdNativeCached, &draw, sizeof(GSNativeDraw), 3u, prim, draw.instances,
                                   instanceBytes))
                     {
@@ -2381,7 +2382,7 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
             {
                 if (draw.instanceCount && draw.instances)
                 {
-                    const uint32_t instanceBytes = draw.instanceCount * GSNativeDraw::kInstanceFloats * 4u;
+                    const uint32_t instanceBytes = draw.instanceBytes();
                     static thread_local std::vector<uint8_t> data;
                     data.resize(size_t(vertexBytes) + instanceBytes);
                     std::memcpy(data.data(), draw.vertices, vertexBytes);
@@ -2412,7 +2413,7 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
         else if (draw.instanceCount && draw.instances)
         {
             // [gta-recomp] an instanced draw: its instances after its vertices, in one payload
-            const uint32_t instanceBytes = draw.instanceCount * GSNativeDraw::kInstanceFloats * 4u;
+            const uint32_t instanceBytes = draw.instanceBytes();
             static thread_local std::vector<uint8_t> data;
             data.resize(size_t(copyVertexBytes) + instanceBytes);
             if (copyVertexBytes)
