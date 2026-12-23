@@ -147,6 +147,7 @@ class Game:
             e = dict(os.environ)
             e["VCS_DATA_DIR"] = os.path.abspath(data)
             e["PS2X_CONTROL_PORT"] = str(port)
+            e.setdefault("VCS_NEW_PAUSE_MENU", "0")  # the checks drive the game's own pause menu (gmenu_check: the new one)
             e.update(env or {})
             # run.py logs to build/run/<name>.log; no inherited pipes, so a caller's shell does not wait for the game. Hidden
             # (test runs; VCS_TEST_VISIBLE=1 shows the window)

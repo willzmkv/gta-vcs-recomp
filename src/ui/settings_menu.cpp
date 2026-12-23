@@ -11,6 +11,7 @@
 #include "platform/platform.h"
 #include "runtime/ps2_control.h"
 #include "settings/settings.h"
+#include "ui/global_menu.h"
 #include "ui/ui_theme.h"
 
 #include "imgui.h"
@@ -765,6 +766,8 @@ namespace ui
         const bool chordPressed = chord && !g_chordWasDown;
         g_chordWasDown = chord;
         const int key = settings::value("controls.menu_key");
+        if (globalMenuOpen()) // one menu at a time
+            return;
         const bool menuKey = g_capturing.empty() && (platform::keyPressed(key) || ps2control::keyPressed(key));
         if (menuKey || chordPressed)
             g_open ? close() : open();

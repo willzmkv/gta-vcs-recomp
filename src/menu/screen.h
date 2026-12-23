@@ -17,5 +17,6 @@ namespace menuscreen
     void reset(const std::string &page);
     bool draw(core::Rect window, const Nav &nav); // false: the menu wants to close
     float blur(); // how much of the game shows blurred behind (KitFrame::blur)
+    std::string takeRequest(); // menu.h
     std::string describe();
 }

@@ -1867,6 +1867,13 @@ through the rig (`peek`, the item lists below dumped page by page) and `tools/ee
   smallest zoom, 392 and 576: x -236.6..715.9 and y -362.6..589.9 at 576); written past that, the map's tiles are drawn
   wrong (the 3D world shows through). Cross toggles the legend, Square the target (the crosshair).
 
+**What opening it does, and when Start may (2026-12-23, decompiled: `FUN_003b5138`, `FUN_003b4b30`, `FUN_003b4fd8`).** Start is
+taken when `0x6F4D14` is 0 or `0x487424` is not, manager +0x68 is 0, `0x487A60` is 0 and CPad 0's +0x96 has bit 0x200 clear; the
+open routine then wants +0x3C = +0x54 = 0, or +0x54 and +0x60 both set. It plays sound 0xAA, puts the music manager in mode 0
+(`FUN_002FA908(0x520D60, 0)`) and quiets the sound engine: measured, the output is exactly 0 while the menu is up. Closing gives
+the mode kept at +0x7C back. The pause flag `0x4CD2AC` alone does none of that: the clock stops, radio and ambience go on. The
+global menu therefore holds the native sound driver's own time (`vcs::holdSound`), after a 10 ms fade.
+
 **The pause menu's pictures (2026-12-23).** They are one texture dictionary (`xet`, the format `tools/txd2xtx.py` reads), stored
 compressed inside the already compressed image: `PS2/GAME.DTZ` is a zlib stream (6,591,952 bytes inflated), and at 0x581330 of
 that image a second zlib stream inflates to the dictionary's 0x97BCC bytes. The game inflates it each time the menu opens

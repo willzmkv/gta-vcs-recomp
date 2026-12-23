@@ -41,5 +41,8 @@ namespace vcs::menu
     // next call.
     const KitFrame *frame(int width, int height, double now, const Input &input);
 
+    // What the player chose that the game has to do, once: "tab:NAME" (the game's own menu on that tab). The menu is closed.
+    std::string takeRequest();
+
     std::string describe(); // the control channel: what is shown and selected
 }

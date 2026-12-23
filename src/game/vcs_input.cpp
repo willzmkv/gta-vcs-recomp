@@ -560,6 +560,7 @@ namespace vcs::input
             }
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
             // what the player presses meanwhile takes over
+            buttons = frontend::takeStart(buttons, blocked); // the global menu in its place
             buttons |= frontend::padButtons(buttons, lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f, blocked);
 
             // the mouse camera, on top of the right stick: worked out once per game frame (the game reads the pad three
@@ -1379,12 +1380,23 @@ namespace vcs::input
         s.key = "controls.global_menu_key";
         s.page = kKeys;
         s.section = "Menus";
-        s.label = "New menu (preview)";
-        s.help = "Opens and closes the new menu, and pauses the game while it is open. It is not finished: the map, the stats, saving "
-                 "and the trainer are still in the pause menu (Escape) and in F5.";
+        s.label = "Pause menu, second key";
+        s.help = "Opens and closes the new pause menu, as Escape does. Its map, stats and save pages still open the game's own.";
         s.type = Type::Key;
         s.group = "keys";
         s.defaultValue = KEY_F1;
+        settings::add(s);
+
+        s = {};
+        s.key = "controls.new_pause_menu";
+        s.page = kKeys;
+        s.section = "Menus";
+        s.label = "New pause menu";
+        s.help = "On: Escape (Start on a gamepad) opens the new pause menu. Off: it opens the game's own, as on the PS2.";
+        s.type = Type::Toggle;
+        s.defaultValue = 1;
+        s.env = "VCS_NEW_PAUSE_MENU";
+        s.onChange = [](int v) { frontend::setNewMenu(v != 0); };
         settings::add(s);
 
         s = {};

@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -52,6 +53,7 @@ namespace menuscreen
         float g_enter = 0;                  // 0..1: the page just came in
         std::string g_dragging;             // the slider the mouse holds
         std::string g_confirm;              // the action that waits for its second press
+        std::string g_request;              // takeRequest
         bool g_gamepad = false;
         const char *(*g_keyName)(int) = nullptr;
 
@@ -589,7 +591,16 @@ namespace menuscreen
             }
             const int hit = footer({{tr("SELECIONAR", "SELECT"), "ENTER", "A"}, {tr("CONTINUAR", "RESUME"), "ESC", "B"}});
             if (chosen || hit == 0)
-                go(items[g_hubRow].page);
+            {
+                // the pages of phases 3 to 5: the game's own until then
+                const int page = items[g_hubRow].page;
+                if (page == kMap || page == kGame)
+                {
+                    g_request = page == kMap ? "tab:Map_t" : "tab:Game_t";
+                    return false;
+                }
+                go(page);
+            }
             return !nav.back && hit != 1;
         }
 
@@ -661,6 +672,8 @@ namespace menuscreen
                     g_tab = int(i);
         }
     }
+
+    std::string takeRequest() { return std::exchange(g_request, {}); }
 
     float blur() { return g_page == kHub || g_page == kGame || g_page == kQuit ? 1.0f : 0.0f; }
 

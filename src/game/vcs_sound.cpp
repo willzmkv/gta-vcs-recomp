@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -161,14 +162,25 @@ namespace vcs
                 m_voice[0] = m_module.word(0x7F58);
                 m_voice[1] = m_module.word(0x7F5C);
                 m_rate = static_cast<int32_t>(m_module.word(0x7F94));
-                m_spu.setSampleSink([](const int16_t *stereo, uint32_t frames) {
+                m_spu.setSampleSink([this](const int16_t *stereo, uint32_t frames) {
                     static thread_local std::vector<int16_t> mixBuf;
                     if (mixBuf.size() < size_t(frames) * 2u)
                         mixBuf.resize(size_t(frames) * 2u);
-                    if (vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames))
+                    const bool mixed = vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames);
+                    const int target = m_held.load(std::memory_order_relaxed) ? 0 : kFadeFrames;
+                    if (m_fade != kFadeFrames || target != kFadeFrames) // out before the sound is held, in after it
+                    {
+                        const int16_t *in = mixed ? mixBuf.data() : stereo;
+                        for (uint32_t i = 0; i < frames; ++i)
+                        {
+                            m_fade += m_fade < target ? 1 : m_fade > target ? -1 : 0;
+                            for (uint32_t c = 0; c < 2; ++c)
+                                mixBuf[i * 2u + c] = static_cast<int16_t>(in[i * 2u + c] * m_fade / kFadeFrames);
+                        }
                         ps2AudioPush(mixBuf.data(), frames);
+                    }
                     else
-                        ps2AudioPush(stereo, frames);
+                        ps2AudioPush(mixed ? mixBuf.data() : stereo, frames);
                 });
                 return true;
             }
@@ -197,11 +209,24 @@ namespace vcs
             }
 
             void setSink(Spu2::SampleSink sink) { m_spu.setSampleSink(std::move(sink)); }
+            void hold(bool held) { m_held.store(held, std::memory_order_relaxed); }
 
             // IOP time: the SPU2 mixes up to it in steps of 32 samples, so its IRQs reach the music stream on time
             void clock(uint64_t eeCycles)
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_held.load(std::memory_order_relaxed) && m_fade == 0)
+                {
+                    // held (holdSound): silence for the time that passes, so the output keeps its pace; ours stands still
+                    static constexpr int16_t kSilence[512] = {};
+                    constexpr uint64_t kEePerSample = Spu2::kCyclesPerSample * 8u;
+                    m_heldCycles += eeCycles;
+                    uint64_t frames = m_heldCycles / kEePerSample;
+                    m_heldCycles %= kEePerSample;
+                    for (; frames > 0; frames -= std::min<uint64_t>(frames, 256u))
+                        ps2AudioPush(kSilence, static_cast<uint32_t>(std::min<uint64_t>(frames, 256u)));
+                    return;
+                }
                 m_eeCycles += eeCycles;
                 const uint64_t target = m_eeCycles / 8u;
                 while (m_iopCycle < target)
@@ -1357,6 +1382,10 @@ namespace vcs
             }
 
             std::mutex m_mutex;
+            static constexpr int kFadeFrames = 480; // 10 ms
+            std::atomic<bool> m_held{false};
+            int m_fade = kFadeFrames;      // the output's gain, 0..kFadeFrames (under m_mutex)
+            uint64_t m_heldCycles = 0;     // EE cycles passed while held, not yet a sample
             Spu2 m_spu;
             sound::LibSd m_sd{m_spu};
             Module m_module;
@@ -1552,6 +1581,12 @@ namespace vcs
     {
         if (g_engine)
             g_engine->setPick(pick);
+    }
+
+    void holdSound(bool held)
+    {
+        if (g_engine)
+            g_engine->hold(held);
     }
 
     bool installSoundHooks(PS2Runtime &)

@@ -109,6 +109,7 @@ namespace vcs::menu
 
     void close() { g_open = false; }
     bool isOpen() { return g_open; }
+    std::string takeRequest() { return menuscreen::takeRequest(); }
     std::string describe() { return g_open ? menuscreen::describe() : "closed"; }
 
     const KitFrame *frame(int width, int height, double now, const Input &in)

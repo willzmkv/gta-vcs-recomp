@@ -22,6 +22,7 @@
 #include "game/vcs_frontend.h"
 #include "util/env.h"
 
+#include "game/vcs_sound.h"
 #include "game/vcs_stream.h"
 #include "platform/platform.h"
 #include "ps2_runtime.h"
@@ -63,7 +64,7 @@ namespace vcs::frontend
         constexpr uint32_t kBackground = 0x0048FE10u; // a page's backdrop (0, 0, 480, 272): the units' place on screen
 
         // the pad word as game/vcs_input.cpp builds it (pressed = 1)
-        constexpr uint16_t kUp = 0x0010, kRight = 0x0020, kDown = 0x0040, kLeft = 0x0080, kL1 = 0x0400, kR1 = 0x0800,
+        constexpr uint16_t kSelect = 0x0001, kStart = 0x0008, kUp = 0x0010, kRight = 0x0020, kDown = 0x0040, kLeft = 0x0080, kL1 = 0x0400, kR1 = 0x0800,
                            kTriangle = 0x1000, kCross = 0x4000, kSquare = 0x8000;
         constexpr uint16_t kDirButton[4] = {kLeft, kRight, kUp, kDown}; // the menu's directions 0..3
         constexpr int kSelectList = 4;
@@ -684,6 +685,29 @@ namespace vcs::frontend
             g_state = s;
         }
 
+        std::atomic<const char *> g_openTab{nullptr}; // openTab's request
+        int g_openTabFrames = 0;
+
+        // Start pressed until the menu is up, then its tab opened with Cross; false: nothing to do
+        bool openTabStep(const Menu &m)
+        {
+            const char *tab = g_openTab.load(std::memory_order_acquire);
+            if (!tab)
+                return false;
+            if (!m.open && ++g_openTabFrames <= 60)
+            {
+                g.out = g_openTabFrames % 4 == 1 ? kStart : 0;
+                return true;
+            }
+            if (m.open)
+                for (uint32_t item : pointers(m.root + 0x2C))
+                    if (itemName(item) == tab)
+                        g.goal = {m.root, item, Goal::Select, 0, 0, 120};
+            g_openTab.store(nullptr, std::memory_order_release);
+            g_openTabFrames = 0;
+            return false;
+        }
+
         void step(uint16_t user, bool sticks, bool blocked)
         {
             const Menu m = readMenu();
@@ -717,6 +741,8 @@ namespace vcs::frontend
                 if (!m.open)
                     g_drawn.clear();
             }
+            if (!blocked && openTabStep(m))
+                return;
             if (!m.open || blocked)
             {
                 g.out = 0;
@@ -1166,23 +1192,62 @@ namespace vcs::frontend
 
     namespace
     {
+        constexpr uint32_t kUserPause = 0x004CD2ACu, kCodePause = 0x004CD11Cu; // CTimer's (game-internals.md 4), bytes
         std::atomic<bool> g_pauseWanted{false};
         bool g_pauseHeld = false; // game thread
+        std::atomic<bool> g_newMenu{false}, g_startPressed{false};
+
+        // the game runs and can be paused from here: not while it starts, over a pause of its own, or in a cutscene, whose
+        // speech would go on without the picture
+        bool pausable()
+        {
+            if (!g_rdram || menuUp() || !rd8(kManagerBuilt) || rd8(kUserPause) || rd8(kCodePause))
+                return false;
+            const uint32_t cutscene = rd32(0x0048F820u);
+            return !(cutscene >= 0x10000u && cutscene < 0x01FFFF00u && rd32(cutscene + 0x1Cu));
+        }
+
+        // Start would open the game's menu now: FUN_003b5138's conditions, then FUN_003b4b30's (game-internals.md 6m)
+        bool startOpensMenu()
+        {
+            const uint32_t m = kManager;
+            if ((rd32(0x006F4D14u) != 0 && rd32(0x00487424u) == 0) || rd32(m + 0x68) != 0 || rd32(0x00487A60u) != 0 ||
+                (rd8(0x005147A8u + 0x97u) & 0x02u) != 0) // CPad 0's +0x96, bit 0x200
+                return false;
+            return rd32(m + 0x54) != 0 ? rd32(m + 0x60) != 0 : rd32(m + 0x3C) == 0;
+        }
 
         void updateHeldPause()
         {
-            constexpr uint32_t kUserPause = 0x004CD2ACu, kCodePause = 0x004CD11Cu; // CTimer's (game-internals.md 4), bytes
             const bool want = g_pauseWanted.load(std::memory_order_relaxed);
             if (want == g_pauseHeld || !g_rdram)
                 return;
-            if (want && (menuUp() || !rd8(kManagerBuilt) || rd8(kUserPause) || rd8(kCodePause)))
-                return; // still starting, or the game has a pause of its own: tried again next frame
-            if (const uint32_t cutscene = want ? rd32(0x0048F820u) : 0u; cutscene >= 0x10000u && cutscene < 0x01FFFF00u && rd32(cutscene + 0x1Cu))
-                return; // a cutscene: its speech would go on without the picture
+            if (want && !pausable())
+                return; // tried again next frame
             if (want || !menuUp())
                 g_rdram[kUserPause] = want ? 1 : 0;
             g_pauseHeld = want;
+            vcs::holdSound(want);
         }
+    }
+
+    void setNewMenu(bool on) { g_newMenu.store(on, std::memory_order_relaxed); }
+    bool newMenuWanted() { return g_startPressed.exchange(false, std::memory_order_relaxed); }
+    void openTab(const char *tab) { g_openTab.store(tab, std::memory_order_release); }
+
+    uint16_t takeStart(uint16_t buttons, bool blocked)
+    {
+        static bool was = false, taken = false; // game thread
+        const bool down = (buttons & kStart) != 0;
+        if (down && !was && !blocked && !(buttons & kSelect) && g_newMenu.load(std::memory_order_relaxed) && pausable() &&
+            startOpensMenu())
+        {
+            taken = true;
+            g_startPressed.store(true, std::memory_order_relaxed);
+        }
+        was = down;
+        taken = taken && down;
+        return taken ? static_cast<uint16_t>(buttons & ~kStart) : buttons;
     }
 
     void holdPause(bool on) { g_pauseWanted.store(on, std::memory_order_relaxed); }

@@ -50,15 +50,21 @@ namespace ui
             return {root / "launcher" / "assets", root / "assets" / "fonts", g_exeFolder / "menu_art" / "palms.png"};
         }
 
-        vcs::menu::Input readInput()
+        // The player's devices count, except in test runs (ps2control::physicalInputOn is no use here: the menu itself has
+        // the game's input blocked while it is open).
+        bool playersDevices()
         {
-            using namespace platform;
-            // The player's devices, except in test runs (ps2control::physicalInputOn is no use here: the menu itself has
-            // the game's input blocked while it is open); keys injected through the control channel always count.
-            static const bool physical = [] {
+            static const bool on = [] {
                 const char *v = std::getenv("PS2X_INPUT");
                 return !ps2control::hiddenMode() && !(v && std::strcmp(v, "injected") == 0);
             }();
+            return on;
+        }
+
+        vcs::menu::Input readInput()
+        {
+            using namespace platform;
+            static const bool physical = playersDevices(); // keys injected through the control channel always count
             auto keyDown = [](int key) { return ps2control::keyDown(key) || (physical && platform::keyDown(key)); };
             auto keyPressed = [](int key) { return ps2control::keyPressed(key) || (physical && platform::keyPressed(key)); };
             auto gamepadButton = [](GamepadButton b) { return physical && platform::gamepadButton(b); };
@@ -98,9 +104,20 @@ namespace ui
             return in;
         }
 
+        // Start, which opens the menu, closes it from any page: the gamepad's, or a key bound to it (Escape goes back)
+        bool startHeld()
+        {
+            const bool physical = playersDevices();
+            bool held = physical && platform::gamepadButton(platform::GAMEPAD_START);
+            for (const char *id : {"keys.start", "keys.start2"})
+                if (const int key = settings::value(id); key > 0 && key != platform::KEY_ESCAPE)
+                    held = held || ps2control::keyDown(key) || (physical && platform::keyDown(key));
+            return held;
+        }
+
         bool anyHeld(const vcs::menu::Input &in)
         {
-            return in.mouseDown[0] || in.mouseDown[1] || in.up || in.down || in.left || in.right || in.accept || in.back ||
+            return startHeld() || in.mouseDown[0] || in.mouseDown[1] || in.up || in.down || in.left || in.right || in.accept || in.back ||
                    in.previous || in.next;
         }
     }
@@ -152,6 +169,18 @@ namespace ui
                 page.clear();
             }
         }
+        const bool start = startHeld();
+        static bool startWas = false;
+        const bool startPressed = start && !startWas;
+        startWas = start;
+        if (vcs::frontend::newMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
+        {
+            request = true;
+            close = false;
+            page.clear();
+        }
+        else if (startPressed && g_open)
+            request = close = true;
         if (request && close)
             vcs::menu::close();
         else if (request && !g_failed)
@@ -174,6 +203,10 @@ namespace ui
             const double now = std::chrono::duration<double>(ps2x::hostNow().time_since_epoch()).count();
             frame = vcs::menu::frame(w, h, now, readInput());
         }
+        if (const std::string wanted = vcs::menu::takeRequest(); wanted.rfind("tab:", 0) == 0)
+            for (const char *name : {"Map_t", "Brief_t", "Game_t", "Stats_t"})
+                if (wanted.compare(4, std::string::npos, name) == 0)
+                    vcs::frontend::openTab(name);
         present::setMenuFrame(frame);
         g_open = vcs::menu::isOpen();
         vcs::frontend::holdPause(g_open);

@@ -197,6 +197,13 @@ as with L1). It does nothing of this while a control is bound to the wheel or wh
   (`VCS_WANTED_OFF=<hex>` overrides the ped offset the police flash reads the wanted level from; the control channel's
   `dualsense` command shows the live value - game-internals.md 12e.)
 
+## The pause menu
+
+Escape (Start) opens the port's own menu and pauses the game, sound included; Escape goes back a page and closes it, Start (or
+the key bound to it) closes it from any page. Its Map and Game rows open the game's own menu, below, until the new pages are
+made. In cutscenes, while the game loads and in the Save menu the key does what it always did. F2 > Keyboard > **New pause
+menu** off (`VCS_NEW_PAUSE_MENU=0`) gives the game's own menu back to Escape.
+
 ## The game's pause menu
 
 Escape (Start) opens it - also the Save menu a safehouse opens - and it works as a PC game's menu (src/game/vcs_frontend.cpp,

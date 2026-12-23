@@ -9,6 +9,7 @@
 #include "platform/platform.h"
 #include "runtime/ps2_control.h"
 #include "settings/settings.h"
+#include "ui/global_menu.h"
 #include "ui/settings_menu.h"
 #include "ui/ui_theme.h"
 
@@ -562,7 +563,7 @@ namespace ui
             if (g_open)
                 close();
         }
-        else if (pressedKey(key) || chordPressed)
+        else if ((pressedKey(key) || chordPressed) && !globalMenuOpen())
             g_open ? close() : open();
 
         if (g_releaseWait && !anyInputHeld())

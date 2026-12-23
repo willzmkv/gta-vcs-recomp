@@ -1910,6 +1910,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   choice; it replaces the mockup in the style of the Definitive Edition): a hub panel over the blurred game, full pages
   with slanted tabs, a selection that is white fading out, the help on the right. Inter for text, Oswald for titles (both OFL,
   `assets/fonts`).
+- **Escape and Start open it** (the user's plan of 2026-11-17), only where the game would open its own menu and the game can be
+  paused; the setting `controls.new_pause_menu` gives the original back. The game's own menu stays for the pages the new one
+  does not have yet, so every step can be released. The original silences all sound while it is up; the new one stops the sound
+  driver's time instead (`vcs::holdSound`), so that the radio and speech go on where they were.
 - **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
   `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in

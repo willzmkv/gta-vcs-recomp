@@ -62,6 +62,7 @@ def launch(out, hidden, extra_env=None):
     shutil.rmtree(data, ignore_errors=True)
     os.makedirs(data)
     env = dict(os.environ)
+    env.setdefault("VCS_NEW_PAUSE_MENU", "0")  # the pause_map scene is the game's own menu
     env.setdefault("PS2X_CAPTURE_SIZE", "960x672")  # screenshots independent of the window size
     # the original display settings whatever vcs.ini says (captures compare across runs); a caller's env wins
     for key, value in (("VCS_PERF_OVERLAY", "0"), ("VCS_ASPECT", "43"), ("VCS_HUD", "0"), ("VCS_FPS", "30"),

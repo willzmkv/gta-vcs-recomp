@@ -37,6 +37,17 @@ namespace vcs::frontend
     // pause menu. Taken and given back at the frame kick; never taken over a pause of the game's own.
     void holdPause(bool on);
 
+    // The global menu in this menu's place (setting controls.new_pause_menu). Game thread, at each pad read, with the
+    // player's own buttons: a press of Start that would open this menu is taken out and asks for the global one instead.
+    // Everywhere the game ignores Start or has another use for it (starting, cutscenes, the save menu) it is left alone.
+    uint16_t takeStart(uint16_t buttons, bool blocked);
+    void setNewMenu(bool on);
+    bool newMenuWanted(); // main thread: such a press since the last call
+
+    // Any thread: opens this menu on a tab ("Map_t", "Brief_t", "Game_t", "Stats_t") once the game runs and has its input
+    // back - the pages the global menu does not have yet.
+    void openTab(const char *tab);
+
     void onFrameKick(); // the frame's display list goes out: the menu's drawing is over (game thread)
 
     // Game thread, inside a 2D draw: the menu item being drawn (its draw entered at a higher stack pointer than `sp`, the
