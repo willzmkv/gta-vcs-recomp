@@ -1376,6 +1376,18 @@ namespace vcs::input
         settings::add(s);
 
         s = {};
+        s.key = "controls.global_menu_key";
+        s.page = kKeys;
+        s.section = "Menus";
+        s.label = "New menu (preview)";
+        s.help = "Opens and closes the new menu, and pauses the game while it is open. It is not finished: the map, the stats, saving "
+                 "and the trainer are still in the pause menu (Escape) and in F5.";
+        s.type = Type::Key;
+        s.group = "keys";
+        s.defaultValue = KEY_F1;
+        settings::add(s);
+
+        s = {};
         s.key = "controls.freecam_key";
         s.page = kKeys;
         s.section = "Menus";

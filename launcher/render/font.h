@@ -50,7 +50,12 @@ namespace render
         float ascent, descent, lineHeight, capHeight; // pixels, rounded up
     };
 
-    bool fontsInit(std::string &error);
+    // font files (UTF-8 paths) used instead of the system's for these fonts; empty or unreadable: the system's
+    struct FontFiles
+    {
+        std::string body, semibold, display;
+    };
+    bool fontsInit(std::string &error, const FontFiles &files = {});
     const char *fontRasterizer(); // "DirectWrite", "FreeType"
     void fontsShutdown();
     void fontsBeginFrame();  // a full atlas is cleared here, never mid-frame

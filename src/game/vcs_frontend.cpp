@@ -1164,8 +1164,32 @@ namespace vcs::frontend
         }
     }
 
+    namespace
+    {
+        std::atomic<bool> g_pauseWanted{false};
+        bool g_pauseHeld = false; // game thread
+
+        void updateHeldPause()
+        {
+            constexpr uint32_t kUserPause = 0x004CD2ACu, kCodePause = 0x004CD11Cu; // CTimer's (game-internals.md 4), bytes
+            const bool want = g_pauseWanted.load(std::memory_order_relaxed);
+            if (want == g_pauseHeld || !g_rdram)
+                return;
+            if (want && (menuUp() || !rd8(kManagerBuilt) || rd8(kUserPause) || rd8(kCodePause)))
+                return; // still starting, or the game has a pause of its own: tried again next frame
+            if (const uint32_t cutscene = want ? rd32(0x0048F820u) : 0u; cutscene >= 0x10000u && cutscene < 0x01FFFF00u && rd32(cutscene + 0x1Cu))
+                return; // a cutscene: its speech would go on without the picture
+            if (want || !menuUp())
+                g_rdram[kUserPause] = want ? 1 : 0;
+            g_pauseHeld = want;
+        }
+    }
+
+    void holdPause(bool on) { g_pauseWanted.store(on, std::memory_order_relaxed); }
+
     void onFrameKick()
     {
+        updateHeldPause();
         g_inMenu = false;
         g_item = 0;
         hideWidescreenRow();

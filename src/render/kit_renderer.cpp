@@ -1,0 +1,134 @@
+// See kit_renderer.h.
+#include "render/kit_renderer.h"
+
+#include "render/gs_shaders.h"
+#include "rhi/rhi.h"
+
+#include <cstddef>
+#include <cstdio>
+
+namespace render
+{
+    using vcs::menu::KitFrame;
+    using vcs::menu::KitInstance;
+
+    KitRenderer::KitRenderer() = default;
+    KitRenderer::~KitRenderer() = default;
+
+    bool KitRenderer::init(rhi::Device &device)
+    {
+        if (m_pipeline)
+            return true;
+        if (m_failed)
+            return false;
+        const GsShaders &shaders = gsShaders(device.backend());
+        rhi::PipelineDesc pd;
+        pd.vertex = shaders.kitVS;
+        pd.pixel = shaders.kitPS;
+        auto at = [](size_t offset) { return static_cast<uint32_t>(offset); };
+        pd.attributes = {
+            {"RECT", 0, rhi::VertexFormat::Float4, at(offsetof(KitInstance, rect))},
+            {"UV", 0, rhi::VertexFormat::Float4, at(offsetof(KitInstance, uv))},
+            {"RADII", 0, rhi::VertexFormat::Float4, at(offsetof(KitInstance, radii))},
+            {"CLIP", 0, rhi::VertexFormat::Float4, at(offsetof(KitInstance, clip))},
+            {"COLOR", 0, rhi::VertexFormat::UByte4Norm, at(offsetof(KitInstance, color0))},
+            {"COLOR", 1, rhi::VertexFormat::UByte4Norm, at(offsetof(KitInstance, color1))},
+            {"COLOR", 2, rhi::VertexFormat::UByte4Norm, at(offsetof(KitInstance, border))},
+            {"KIND", 0, rhi::VertexFormat::UInt1, at(offsetof(KitInstance, kind))},
+            {"PARAMS", 0, rhi::VertexFormat::Float4, at(offsetof(KitInstance, params))},
+        };
+        pd.stride = sizeof(KitInstance);
+        pd.blend.enable = true; // premultiplied alpha
+        pd.blend.srcColor = pd.blend.srcAlpha = rhi::BlendFactor::One;
+        pd.blend.dstColor = pd.blend.dstAlpha = rhi::BlendFactor::InvSrcAlpha;
+        pd.name = "menu kit";
+        m_pipeline = device.createPipeline(pd);
+        m_sampler = device.createSampler({rhi::Filter::Linear, rhi::Wrap::Clamp, rhi::Wrap::Clamp});
+        m_constants = device.createBuffer({sizeof(float) * 4, rhi::BufferUsage::Constant, true, "menu kit constants"});
+        if (m_pipeline && m_sampler && m_constants)
+            return true;
+        std::fprintf(stderr, "[gmenu] the kit's pipeline could not be made\n");
+        m_pipeline.reset();
+        m_failed = true;
+        return false;
+    }
+
+    bool KitRenderer::prepare(rhi::Device &device, const KitFrame &f)
+    {
+        if (!f.count || !f.glyphs || f.glyphSize <= 0 || !init(device))
+            return false;
+
+        if (!m_glyphs || m_glyphSize != f.glyphSize || m_glyphGeneration != f.glyphGeneration || m_glyphVersion != f.glyphVersion)
+        {
+            // (the RHI has no one-channel format: coverage in all four)
+            const size_t texels = static_cast<size_t>(f.glyphSize) * f.glyphSize;
+            m_rgba.resize(texels * 4);
+            for (size_t i = 0; i < texels; ++i)
+                m_rgba[i * 4] = m_rgba[i * 4 + 1] = m_rgba[i * 4 + 2] = m_rgba[i * 4 + 3] = f.glyphs[i];
+            const uint32_t size = static_cast<uint32_t>(f.glyphSize);
+            if (!m_glyphs || m_glyphSize != f.glyphSize)
+            {
+                rhi::TextureDesc desc;
+                desc.width = desc.height = size;
+                desc.name = "menu glyphs";
+                m_glyphs = device.createTexture(desc, m_rgba.data());
+            }
+            else
+                device.updateTexture(*m_glyphs, 0, 0, size, size, m_rgba.data());
+            m_glyphSize = f.glyphSize;
+            m_glyphGeneration = f.glyphGeneration;
+            m_glyphVersion = f.glyphVersion;
+        }
+        if (!m_images || m_imageGeneration != f.imageGeneration)
+        {
+            const uint32_t none = 0;
+            const bool has = f.images && f.imageWidth > 0 && f.imageHeight > 0;
+            rhi::TextureDesc desc;
+            desc.width = has ? static_cast<uint32_t>(f.imageWidth) : 1u;
+            desc.height = has ? static_cast<uint32_t>(f.imageHeight) : 1u;
+            desc.name = "menu pictures";
+            m_images = device.createTexture(desc, has ? static_cast<const void *>(f.images) : &none);
+            m_imageGeneration = f.imageGeneration;
+        }
+
+        if (!m_vertices || !m_indices || m_capacity < f.count)
+        {
+            m_capacity = f.count + f.count / 2 + 256;
+            std::vector<uint32_t> indices(m_capacity * 6);
+            for (size_t i = 0; i < m_capacity; ++i)
+            {
+                const uint32_t v = static_cast<uint32_t>(i * 4);
+                const uint32_t quad[6] = {v, v + 1, v + 2, v + 2, v + 1, v + 3};
+                for (int k = 0; k < 6; ++k)
+                    indices[i * 6 + static_cast<size_t>(k)] = quad[k];
+            }
+            m_vertices = device.createBuffer({m_capacity * 4 * sizeof(KitInstance), rhi::BufferUsage::Vertex, true, "menu vertices"});
+            // (static: a dynamic buffer's contents last one frame on D3D12 and Vulkan)
+            m_indices = device.createBuffer({indices.size() * sizeof(uint32_t), rhi::BufferUsage::Index, false, "menu indices"}, indices.data());
+        }
+        if (!m_glyphs || !m_images || !m_vertices || !m_indices)
+            return false;
+        m_expanded.resize(f.count * 4);
+        for (size_t i = 0; i < f.count; ++i)
+            for (size_t k = 0; k < 4; ++k)
+                m_expanded[i * 4 + k] = f.instances[i];
+        device.updateBuffer(*m_vertices, m_expanded.data(), m_expanded.size() * sizeof(KitInstance));
+        const float constants[4] = {f.width, f.height, 1.0f / static_cast<float>(f.glyphSize), 1.0f / static_cast<float>(f.glyphSize)};
+        device.updateBuffer(*m_constants, constants, sizeof(constants));
+        return true;
+    }
+
+    void KitRenderer::draw(rhi::Device &device, const KitFrame &f, float width, float height)
+    {
+        device.setViewport(0.0f, 0.0f, width, height);
+        device.setPipeline(*m_pipeline);
+        device.setVertexBuffer(*m_vertices);
+        device.setIndexBuffer(*m_indices, true);
+        device.setConstants(0, *m_constants);
+        device.setTexture(0, m_glyphs.get(), m_sampler.get());
+        device.setTexture(1, m_images.get(), m_sampler.get());
+        device.drawIndexed(static_cast<uint32_t>(f.count * 6));
+        device.setTexture(0, nullptr, nullptr);
+        device.setTexture(1, nullptr, nullptr);
+    }
+}

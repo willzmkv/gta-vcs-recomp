@@ -1877,3 +1877,41 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   - (b) wrapped in `vcs_hook::CheckpointDefer defer(true)`;
   - (c) checks `!ok || g_checkpointUnwind || runtime->isStopRequested() || ctx->pc != kAimReactReturnSentinel` after each guest call before continuing or restoring `*ctx = saved` (returning `false` immediately so `gameProcess` aborts cleanly without invoking `g_origGame`);
   - (d) approved for `VCS_AIM_REACT` (free-aim ped reactions, disable via `VCS_AIM_REACT=0`).
+
+## 2026-12-16 - Arena virtual direta de 1.5 GiB + máscara `0x5FFFFFFF` + `MEM_WRITE_WATCH` (Frente A / Passo 3.1)
+
+- Em vez de reservar `4 GiB` sem máscara (que trapava `~940k` acessos a espelhos uncached `0x20xxxxxx` em `5s` e exigia `5.3%` de CPU em `KiUserExceptionDispatcher`) ou mascarar `& 0x1FFFFFFF` (que colapsaria Scratchpad `0x70000000`), a arena direta (`PS2X_DIRECT_ARENA`) reserva `0x60010000` bytes (`1.5 GiB + 64 KiB` de guarda), mantém RDRAM `[0..128 MB)` na base, commita Scratchpad em `base + 0x50000000`, e aplica uma única instrução `addr & 0x5FFFFFFFu` nos acessos diretos (`ps2ReadDirect` não-volátil / `ps2WriteDirect` volátil):
+  - `0x00000000..0x07FFFFFF`, espelhos `0x20/0x80/0xA0` -> mapeiam todos em `base + 0x00000000..0x07FFFFFF` sem nenhum trap;
+  - `0x70000000..0x70003FFF` -> `0x70000000 & 0x5FFFFFFF == 0x50000000` (Scratchpad direto sem trap);
+  - `0x10000000..0x1FFFFFFF` (I/O MMIO) -> `0x10000000 & 0x5FFFFFFF == 0x10000000` (página `PAGE_NOACCESS`, tratada via VEH/`SIGSEGV` com tabela `.ps2pc$m` de 8 bytes/entrada e zero relocs).
+- **Preservação de `PS2X_WRITE_WATCH=1`:** Testado e confirmado que no Windows 10/11 `VirtualAlloc(nullptr, 0x60010000ULL, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS)` não consome commit pelos `1.5 GiB` e funciona junto com `VirtualProtect(..., PAGE_READONLY/PAGE_NOACCESS)` de `VCS_WATCH`/`VCS_RWATCH` sem quebrar `GetWriteWatch` (desabilitar `PS2X_WRITE_WATCH=0` regrediu `worker` em `+0.9 ms`, portanto `MEM_WRITE_WATCH` foi preservado).
+- Qualquer falha cujo endereço não pertença à faixa `[base, base + 0x60010000)` ou sem `mov` guest decodificável retorna `EXCEPTION_CONTINUE_SEARCH` / encadeia para `crash.cpp` (`verifyOutOfArenaChaining()` validado no selftest).
+
+## 2026-12-16 - Overhaul de Codegen `ps2xRecomp` & Fast Dispatch Script VM (Frente B / Passos 3.3 & 3.2)
+
+- **`SPECIAL_JALR` vs `indirectFallbackEntryPoints`:** No `ControlFlowAnalyzer`, `SPECIAL_JALR` é sempre chamada de função indireta (cuja retomada é `address + 8u`) e nunca um switch intra-função. Antes desta correção, toda função com chamada virtual C++ (`0x0034FD60`, `0x0013A0A0`, `0x00141FE8`, `0x001F4BF0`) promovia 100% das suas instruções a `case 0x...: goto label_...;`, fragmentando blocos básicos a cada 4 bytes (`populated=74396` legítimos vs `>200k` antes em `selftest.cpp`).
+- **`local_reg_cache = false` (desativado por padrão em `game/vcs/{overrides,vcs}.toml`):** Após corrigir o CFG do `JALR`, o qualificador `R5900Context* __restrict ctx` já permite à LTO/SROA do Clang manter registradores em SSA através de blocos básicos; a cópia explícita em bloco local `_lrK`/`_lfM` adicionou carga antecipada/pressão de registradores e mediu `+0.1..+0.2 ms` mais lenta em A/B (`bench_nolrc` vs `bench_step3_3`), portanto o suporte fica atrás de `[general].local_reg_cache` (`false` por padrão).
+- **Throttle seguro de loops (`[general].loop_checkpoint_interval = 32`):** Spin-waits de polling em RAM sem incremento de contador (`FUN_003703b8` `lw $v0, 0x4268($v1); beqz $v0, ...`) **nunca** podem ser podados/adiados (testado: saltou para `23.6%` em `VCS_PROFILE` até exigirmos `hasCounterUpdate` e exclusão de spin-polls em `isSafePureLoop`).
+- **Script VM (`0x002560D8` `scriptVmDispatchNative`):** Mantém `g_currentScript` e empurra frame guest (`$sp - 0x20`, `$ra` salvo em `+0x10`) antes de despachar pelo cache `s_cache[2048]`, garantindo retomada segura no epílogo `0x00256164` caso um handler faça checkpoint/yield (`WAIT`), além de aplicar extensão de sinal de 8 bits em `$a0` e `$v0`.
+
+## 2026-12-23 - 2.0: the global menu stays in, GPU skinning and Simulation LOD off by default, Lua takes text only
+
+- **The global menu (issues #48-#53) is part of 2.0** (the user's decision, against the audit's advice to move it to 2.1), due 2026-12-31.
+- **GPU skinning (`PS2X_GPU_SKIN`) and Simulation LOD (`VCS_SIM_LOD`, `world.sim_lod`) are off by default** (the user's
+  decision). On the avenue benchmark (4K window, FSR 67 %, `--opt pgo`) GPU skinning took the frame from 8.485 to 8.38 ms, within the runs' noise, with 38 %
+  more draws (3600 -> 4967) and 9 % more host time (2.285 -> 2.485 ms); Simulation LOD took it from 8.695 to 8.675 ms with
+  the game thread at 6.995 -> 7.075 ms. Both also have open defects: GPU skinning doesn't write the skinned positions back to VU
+  memory, and Simulation LOD works after the original returns (Rule 2). Both stay available: `=1`, and the menu row for Simulation LOD.
+- **Mod scripts (Lua) are loaded as text only.** `load` accepted bytecode, which Lua does not verify: a crafted chunk reaches memory outside
+  the sandbox. `load` now always uses mode "t" and `string.dump` is gone.
+- **The menu is drawn by the launcher's own UI code**, compiled a second time for the game with its namespaces renamed
+  (`src/menu/CMakeLists.txt`), not by Dear ImGui and not by a copy: a fix in the launcher's widgets reaches both.
+- **The menu looks like the Liberty City Stories port's, which follows GTA VI, in Vice City Stories' colours** (the user's
+  choice; it replaces the mockup in the style of the Definitive Edition): a hub panel over the blurred game, full pages
+  with slanted tabs, a selection that is white fading out, the help on the right. Inter for text, Oswald for titles (both OFL,
+  `assets/fonts`).
+- **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
+  `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
+  enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in
+  `menu_art/` beside `vcs.exe`: they are the game's art, so they are never committed or put in a release. Without them the
+  menu has its plain gradient.

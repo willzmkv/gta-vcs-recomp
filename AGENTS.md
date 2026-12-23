@@ -52,6 +52,7 @@ choices).
 | `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`), the FSR 1 spatial upscaler (`upscaler.cpp`, `upscale.hlsl`), GPU-driven world culling (`gpu_cull.hlsl`, `hiz_downsample.hlsl` in `src/render/shaders/`; docs/NATIVE_CXX_REWRITE.md), the RHI (backends `d3d12/`, `d3d11/`, `vulkan/`, `null/`; only they see a graphics API), SDL3 platform layer |
 | `src/sound/` | Sony's libsd on the host (the native sound driver in `src/game/vcs_sound.cpp` drives the SPU2 through it) |
 | `src/settings/`, `src/ui/` | Settings registry + vcs.ini (profiles in `profiles.cpp`), the in-game settings menu (F2), the trainer menu (F5) |
+| `src/menu/` | The global menu (issues #48-#53): the launcher's UI code built for the game with renamed namespaces, and the menu's screens; drawn by `src/render/kit_renderer.cpp`, opened by `src/ui/global_menu.cpp` |
 | `src/mods/` | The mod loader: `modloader/` folders as mods (Mod Loader's `modloader.ini`), F2 > Mods, live switches, installer (`vcs_mod_install.cpp`), profiles (`vcs_modprofiles.cpp`) (docs/MODS.md) |
 | `src/debug/` | Crash handler, watchdog, sampling profiler, self-test, memory watch, the F3 game-state panel (`game_info.cpp`, also `gamectl.py gameinfo`), the bug-report bundle (`bundle.cpp`, `scrub.cpp`, `device_info.cpp`) |
 | `third_party/PS2Recomp/ps2xRuntime` | The runtime (EE, VIF, VU1, GS HW backend, IOP host, stubs); our changes marked `[gta-recomp]` |
@@ -142,6 +143,10 @@ python tools/melee_check.py [OUT] [--spot police] [--variant NAME=ENV=VAL]   # V
                                                               # each ped in his near-ped list (slots from 70 up; game-internals 12h)
 python tools/menu_check.py [OUT]                              # the pause menu: Escape / Enter, the mouse (hover, click, sliders,
                                                               # map drag), the gamepad as before
+python tools/menu_art.py [ISO] [--dump DIR]                   # the global menu's palms from the disc: texture -> palms.svg -> palms.png
+                                                              # (tools/vectorise.py; the build runs it, never committed)
+python tools/gmenu_check.py [OUT] [--boot]                    # the global menu (src/menu): every page, keys, a setting changed,
+                                                              # on D3D12, Vulkan and D3D11 side by side
 python tools/prompts_check.py [OUT]                           # button prompts: each glyph set in help text and the menu, the
                                                               # device switch, Original unchanged
 python tools/irxdis.py --decompile X.IRX OUT.c                # an IOP module as C (headless Ghidra; analysis only)

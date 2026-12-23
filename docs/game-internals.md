@@ -1867,6 +1867,16 @@ through the rig (`peek`, the item lists below dumped page by page) and `tools/ee
   smallest zoom, 392 and 576: x -236.6..715.9 and y -362.6..589.9 at 576); written past that, the map's tiles are drawn
   wrong (the 3D world shows through). Cross toggles the legend, Square the target (the crosshair).
 
+**The pause menu's pictures (2026-12-23).** They are one texture dictionary (`xet`, the format `tools/txd2xtx.py` reads), stored
+compressed inside the already compressed image: `PS2/GAME.DTZ` is a zlib stream (6,591,952 bytes inflated), and at 0x581330 of
+that image a second zlib stream inflates to the dictionary's 0x97BCC bytes. The game inflates it each time the menu opens
+(to 0x00CB7A80), so its textures are in RAM only while the menu is up. Among its
+textures: `frontend_background` (256x256, 8 bit, 19 colours: dark palms on purple, the bottom 44 rows black behind the tab
+bar), `gta3_pause_map` (512x512, 4 bit), `radio_1` - `radio_9`, `topstrip`, `fe_controller_new` and the control layouts'
+arrows. A stream at 0x57BE4C holds a smaller dictionary without them. Found by reading the open menu's texture in RAM and
+searching the disc for its texels; the bytes from the disc and from RAM are identical. `tools/menu_art.py --dump DIR` writes them
+all as PNG.
+
 ### 6n. Button prompts: control tokens, the font's button glyphs, the menu's button pictures (2026-11-07)
 
 Found for button prompts by input device (keyboard / Xbox glyphs): `tools/eedecomp.py` of the routines named here, a

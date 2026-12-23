@@ -23,6 +23,9 @@ namespace render
         rhi::ShaderCode presentPS;
         rhi::ShaderCode uiVS;         // Dear ImGui through the RHI (render/ui_renderer.cpp)
         rhi::ShaderCode uiPS;
+        rhi::ShaderCode kitVS;        // the global menu (render/kit_renderer.cpp)
+        rhi::ShaderCode kitPS;
+        rhi::ShaderCode menuBlurPS;   // the game behind it (render/presenter.cpp)
         // drawPS without the depth output (SHADER_DEPTH=0): the rasterised depth, early depth rejection on
         rhi::ShaderCode drawPSNoDepth[kSampleModes][3];
         rhi::ShaderCode litInstVS;    // litVS instanced: per-instance matrices and lights (the distant proxies)
@@ -40,9 +43,9 @@ namespace render
         rhi::ShaderCode gpuCullPass1CS;   // M3 Pass 1 frustum + temporal history cull (shaders/gpu_cull.hlsl)
         rhi::ShaderCode gpuCullPass2CS;   // M3 Pass 2 disocclusion re-test vs fresh Hi-Z
         rhi::ShaderCode gpuUpdateVisCS;   // M3 update persistent visibility history vs Frame N Hi-Z
+        rhi::ShaderCode skinnedVS;        // Frente E GPU skinning (VcsSkinned)
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).
-        rhi::ShaderCode skinnedVS;        // Frente E GPU skinning (VcsSkinned)
     const GsShaders &gsShaders(rhi::Backend backend);
 }

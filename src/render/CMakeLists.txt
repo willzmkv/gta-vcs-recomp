@@ -123,6 +123,9 @@ vcs_shader(shaders/gs_util.hlsl ps_fill_color ps_5_0 kGsFillColorPS gs_fill_colo
 vcs_shader(shaders/gs_util.hlsl ps_fill_depth ps_5_0 kGsFillDepthPS gs_fill_depth_ps.h)
 vcs_shader(shaders/ui.hlsl vs_main vs_5_0 kUiVS ui_vs.h)
 vcs_shader(shaders/ui.hlsl ps_main ps_5_0 kUiPS ui_ps.h)
+vcs_shader(shaders/menu_blur.hlsl ps_main ps_5_0 kMenuBlurPS menu_blur_ps.h)
+vcs_shader(../../launcher/render/d3d11/ui.hlsl vs_main vs_5_0 kKitVS kit_vs.h VCS_GAME=1)
+vcs_shader(../../launcher/render/d3d11/ui.hlsl ps_main ps_5_0 kKitPS kit_ps.h VCS_GAME=1)
 vcs_shader(shaders/droplets.hlsl vs_main vs_5_0 kDropletsVS droplets_vs.h)
 vcs_shader(shaders/droplets.hlsl ps_main ps_5_0 kDropletsPS droplets_ps.h)
 vcs_shader(shaders/gpu_selftest.hlsl cs_selftest cs_5_1 kGpuSelfTestCS gpu_selftest_cs.h)
@@ -142,6 +145,7 @@ add_library(vcs_render STATIC
     upscaler.cpp
     upscale_shaders.cpp
     ui_renderer.cpp
+    kit_renderer.cpp
     texture_replacements.cpp
     ${VCS_SHADER_HEADERS}
 )

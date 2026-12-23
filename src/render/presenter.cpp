@@ -7,6 +7,8 @@
 #include "render/upscaler.h"
 #include "rhi/rhi.h"
 
+#include "render/kit_renderer.h"
+
 #include "imgui.h"
 
 #include <algorithm>
@@ -40,6 +42,10 @@ namespace present
         FrameHook g_frameHook = nullptr;
         // Dear ImGui: the backend's own renderer (D3D11) or render::UiRenderer through the RHI (Vulkan)
         std::unique_ptr<render::UiRenderer> g_ui;
+        std::unique_ptr<render::KitRenderer> g_kit;       // the global menu (setMenuFrame)
+        const vcs::menu::KitFrame *g_menuFrame = nullptr;
+        std::unique_ptr<rhi::Pipeline> g_blurPipeline; // the game blurred behind it (blurBehindMenu)
+        std::shared_ptr<rhi::Texture> g_blurTargets[2];
 
         void uiRender(ImDrawData *data)
         {
@@ -94,11 +100,11 @@ namespace present
         // The bound pass's target is targetWidth x targetHeight; the src region is shown at display aspect `aspect`
         // inside the game's frame (fitRect)
         void drawPicture(const Picture &picture, int srcWidth, int srcHeight, float aspect, int targetWidth, int targetHeight,
-                         float frameAspect = 0.0f, const render::upscale::Prepared *up = nullptr)
+                         float frameAspect = 0.0f, const render::upscale::Prepared *up = nullptr, bool exposed = false)
         {
             if (!picture.texture || srcWidth <= 0 || srcHeight <= 0 || targetWidth <= 0 || targetHeight <= 0 || aspect <= 0.0f)
                 return;
-            const float exposure = g_postProcessEnabled.load(std::memory_order_relaxed)
+            const float exposure = !exposed && g_postProcessEnabled.load(std::memory_order_relaxed)
                                        ? static_cast<float>(g_exposurePercent.load(std::memory_order_relaxed)) / 100.0f
                                        : 1.0f;
             if (up && up->texture)
@@ -206,6 +212,11 @@ namespace present
         if (g_ui)
             g_ui->shutdown();
         g_ui.reset();
+        g_menuFrame = nullptr;
+        g_kit.reset();
+        g_blurPipeline.reset();
+        g_blurTargets[0].reset();
+        g_blurTargets[1].reset();
         g_captureTarget.reset();
         g_grabTarget.reset();
         g_lumaTarget.reset();
@@ -277,6 +288,83 @@ namespace present
         y0 = (height - h) * 0.5f;
     }
 
+    void setMenuFrame(const vcs::menu::KitFrame *frame) { g_menuFrame = frame; }
+
+    // the menu's textures and buffers, before the pass it is drawn in
+    static bool prepareMenu()
+    {
+        if (!g_menuFrame)
+            return false;
+        if (!g_kit)
+            g_kit = std::make_unique<render::KitRenderer>();
+        return g_kit->prepare(*g_device, *g_menuFrame);
+    }
+
+    // The game's picture small and blurred, for the menu's pages that let it show; true: draw g_blurTargets[0] over the
+    // whole target instead of the picture. Before the target's pass.
+    static bool blurBehindMenu(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height, float frameAspect)
+    {
+        if (!g_menuFrame || g_menuFrame->blur <= 0.0f || !picture.texture || width <= 0 || height <= 0)
+            return false;
+        const uint32_t h = static_cast<uint32_t>(std::clamp(height, 1, 360));
+        const uint32_t w = std::max(1u, static_cast<uint32_t>(std::lround(static_cast<double>(h) * width / height)));
+        if (!g_blurPipeline)
+        {
+            const render::GsShaders &shaders = render::gsShaders(g_device->backend());
+            rhi::PipelineDesc pd;
+            pd.vertex = shaders.presentVS;
+            pd.pixel = shaders.menuBlurPS;
+            pd.topology = rhi::Topology::TriangleStrip;
+            pd.name = "menu blur";
+            g_blurPipeline = g_device->createPipeline(pd);
+        }
+        for (std::shared_ptr<rhi::Texture> &t : g_blurTargets)
+            if (!t || t->desc().width != w || t->desc().height != h)
+            {
+                rhi::TextureDesc desc;
+                desc.width = w;
+                desc.height = h;
+                desc.usage = rhi::UsageRenderTarget | rhi::UsageSampled;
+                desc.name = "menu blur";
+                t = g_device->createTexture(desc);
+            }
+        if (!g_blurPipeline || !g_blurTargets[0] || !g_blurTargets[1])
+            return false;
+        rhi::PassDesc pass;
+        pass.color = g_blurTargets[0].get();
+        pass.clearColor = true;
+        pass.name = "menu blur";
+        g_device->beginPass(pass);
+        Picture smooth = picture;
+        smooth.linear = true;
+        drawPicture(smooth, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect);
+        g_device->endPass();
+        for (int i = 0; i < 4; ++i) // across, down, then both again wider
+        {
+            const float reach = g_menuFrame->blur * (i < 2 ? 1.0f : 2.0f);
+            pass.color = g_blurTargets[(i + 1) & 1].get();
+            g_device->beginPass(pass);
+            const Params params{{-1.0f, 1.0f, 1.0f, -1.0f}, {1.0f, 1.0f}, (i & 1) ? 0.0f : reach / static_cast<float>(w),
+                                (i & 1) ? reach / static_cast<float>(h) : 0.0f};
+            g_device->updateBuffer(*g_params, &params, sizeof(params));
+            g_device->setPipeline(*g_blurPipeline);
+            g_device->setConstants(0, *g_params);
+            g_device->setTexture(0, g_blurTargets[i & 1].get(), g_linear.get());
+            g_device->draw(4);
+            g_device->setTexture(0, nullptr, nullptr);
+            g_device->endPass();
+        }
+        return true;
+    }
+
+    static void drawBlurred(int width, int height)
+    {
+        const Picture blurred{g_blurTargets[0], width, height, true};
+        const rhi::TextureDesc &td = g_blurTargets[0]->desc();
+        drawPicture(blurred, static_cast<int>(td.width), static_cast<int>(td.height), static_cast<float>(width) / static_cast<float>(height),
+                    width, height, 0.0f, nullptr, true);
+    }
+
     void drawWindow(const Picture &picture, int srcWidth, int srcHeight, float aspect, int windowWidth, int windowHeight,
                     float frameAspect)
     {
@@ -287,11 +375,19 @@ namespace present
         render::upscale::Prepared up;
         prepareUpscale(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect,
                        render::upscale::Slot::Window, up);
+        const bool menu = prepareMenu();
+        const bool blurred =
+            menu && blurBehindMenu(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect);
         rhi::PassDesc pass;
         pass.clearColor = true;
         pass.name = "window";
         g_device->beginPass(pass);
-        drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
+        if (blurred)
+            drawBlurred(static_cast<int>(w), static_cast<int>(h));
+        else
+            drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
+        if (menu)
+            g_kit->draw(*g_device, *g_menuFrame, static_cast<float>(w), static_cast<float>(h));
         uiRender(ImGui::GetDrawData());
         g_device->endPass();
         if (g_frameHook)
@@ -367,12 +463,19 @@ namespace present
             }
             render::upscale::Prepared up;
             prepareUpscale(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, render::upscale::Slot::Capture, up);
+            const bool menu = prepareMenu();
+            const bool blurred = menu && blurBehindMenu(picture, srcWidth, srcHeight, aspect, width, height, frameAspect);
             rhi::PassDesc pass;
             pass.color = target.get();
             pass.clearColor = true;
             pass.name = name;
             g_device->beginPass(pass);
-            drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
+            if (blurred)
+                drawBlurred(width, height);
+            else
+                drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
+            if (menu)
+                g_kit->draw(*g_device, *g_menuFrame, static_cast<float>(width), static_cast<float>(height));
             if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
             {
                 ImDrawData scaled = *data; // the window's UI, stretched to the capture size

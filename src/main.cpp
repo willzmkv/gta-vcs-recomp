@@ -65,6 +65,7 @@
 #include "settings/profiles.h"
 #include "settings/settings.h"
 #include "ui/settings_menu.h"
+#include "ui/global_menu.h"
 #include "ui/trainer_menu.h"
 #include "ui/ui_theme.h"
 #include "runtime/ps2_audio_out.h"
@@ -934,8 +935,8 @@ namespace
         settings::add(s);
         vcs::fog::registerSettings();             // the game's own distance fog: distance / start (game/vcs_fog.h)
         vcs::distance::registerSettings();        // the objects' draw distance (game/vcs_distance.h)
-        vcs::distant::registerSettings();         // decorative distant traffic (game/vcs_distant.h)
         vcs::sim_lod::registerSettings();         // ambient simulation LOD above 50 fps (game/vcs_sim_lod.h)
+        vcs::distant::registerSettings();         // decorative distant traffic (game/vcs_distant.h)
         vcs::memory::registerSettings();          // the streaming heap's size (game/vcs_memory.h)
         vcs::world_hd::registerSettings();        // HD world distance (experimental, game/vcs_world_hd.h)
 
@@ -1168,10 +1169,13 @@ int main(int argc, char *argv[])
                                         followWindowAspect();
                                         ui::drawSettingsMenu();
                                         ui::drawTrainerMenu();
-                                        vcs::aimbar::frame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
-                                        ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput());
-                                        vcs::input::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
-                                        vcs::dualsense::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
+                                        ui::drawGlobalMenu();
+                                        const bool menuUp = ui::settingsMenuOpen() || ui::trainerMenuBlocksInput() || ui::globalMenuOpen();
+                                        vcs::aimbar::frame(menuUp);
+                                        ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput() ||
+                                                                        ui::globalMenuBlocksInput());
+                                        vcs::input::onHostFrame(menuUp);
+                                        vcs::dualsense::onHostFrame(menuUp);
                                         vcs::volume::onHostFrame();
                                         vcs::mods::onHostFrame(); // mod / texture switches, live (mods/modloader.h)
                                         vcs::prompts::onHostFrame();
@@ -1328,6 +1332,7 @@ int main(int argc, char *argv[])
                 return reply("error refused");
             reply("ok " + std::to_string(settings::value(key)));
         });
+        ui::installGlobalMenu(exeDirectory()); // gmenu [page[:tab]]|close|state (ui/global_menu.h)
         // menu <page>|close|scroll <0..1> -> ok: the settings menu opened on a page (screenshots of it in hidden runs)
         ps2control::addCommand("menu", [](const std::string &args, ps2control::Reply reply) {
             if (args == "close")

@@ -33,6 +33,10 @@ namespace vcs::frontend
     // Circle's.
     bool ownsKey(int key);
 
+    // Any thread: the game stands still while `on` (the global menu is open), through its own pause flag, as under its
+    // pause menu. Taken and given back at the frame kick; never taken over a pause of the game's own.
+    void holdPause(bool on);
+
     void onFrameKick(); // the frame's display list goes out: the menu's drawing is over (game thread)
 
     // Game thread, inside a 2D draw: the menu item being drawn (its draw entered at a higher stack pointer than `sp`, the

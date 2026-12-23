@@ -41,6 +41,9 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/present_ps.h"
 #include "dxbc/ui_vs.h"
 #include "dxbc/ui_ps.h"
+#include "dxbc/kit_vs.h"
+#include "dxbc/kit_ps.h"
+#include "dxbc/menu_blur_ps.h"
 #include "dxbc/droplets_vs.h"
 #include "dxbc/droplets_ps.h"
 #include "dxbc/gs_draw_ps0_noz.h"
@@ -132,10 +135,10 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_world_vs.h"
 #include "spirv/gs_lit_vs.h"
 #include "spirv/gs_lit_inst_vs.h"
+#include "spirv/gs_skinned_vs.h"
 #include "spirv/gs_draw_ps0.h"
 #include "spirv/gs_draw_ps0_dual.h"
 #include "spirv/gs_draw_ps0_ca.h"
-#include "spirv/gs_skinned_vs.h"
 #include "spirv/gs_draw_ps1.h"
 #include "spirv/gs_draw_ps1_dual.h"
 #include "spirv/gs_draw_ps1_ca.h"
@@ -165,6 +168,9 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/present_ps.h"
 #include "spirv/ui_vs.h"
 #include "spirv/ui_ps.h"
+#include "spirv/kit_vs.h"
+#include "spirv/kit_ps.h"
+#include "spirv/menu_blur_ps.h"
 #include "spirv/droplets_vs.h"
 #include "spirv/droplets_ps.h"
 #include "spirv/gs_draw_ps0_noz.h"
@@ -279,6 +285,9 @@ namespace render
             {kPresentPS, sizeof(kPresentPS)},
             {kUiVS, sizeof(kUiVS)},
             {kUiPS, sizeof(kUiPS)},
+            {kKitVS, sizeof(kKitVS)},
+            {kKitPS, sizeof(kKitPS)},
+            {kMenuBlurPS, sizeof(kMenuBlurPS)},
             {
                 {{kGsDrawPS0NoZ, sizeof(kGsDrawPS0NoZ)}, {kGsDrawPS0DualNoZ, sizeof(kGsDrawPS0DualNoZ)}, {kGsDrawPS0CANoZ, sizeof(kGsDrawPS0CANoZ)}},
                 {{kGsDrawPS1NoZ, sizeof(kGsDrawPS1NoZ)}, {kGsDrawPS1DualNoZ, sizeof(kGsDrawPS1DualNoZ)}, {kGsDrawPS1CANoZ, sizeof(kGsDrawPS1CANoZ)}},
@@ -329,6 +338,7 @@ namespace render
             {kGpuCullPass1CS, sizeof(kGpuCullPass1CS)},
             {kGpuCullPass2CS, sizeof(kGpuCullPass2CS)},
             {kGpuUpdateVisCS, sizeof(kGpuUpdateVisCS)},
+            {kGsSkinnedVS, sizeof(kGsSkinnedVS)},
         };
         if (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12) // (DXBC runs on D3D12 as it is)
             return dxbc;
@@ -338,7 +348,6 @@ namespace render
             {kGsDrawVS_spv, sizeof(kGsDrawVS_spv)},
             {kGsWorldVS_spv, sizeof(kGsWorldVS_spv)},
             {kGsLitVS_spv, sizeof(kGsLitVS_spv)},
-            {kGsSkinnedVS, sizeof(kGsSkinnedVS)},
             {
                 {{kGsDrawPS0_spv, sizeof(kGsDrawPS0_spv)}, {kGsDrawPS0Dual_spv, sizeof(kGsDrawPS0Dual_spv)}, {kGsDrawPS0CA_spv, sizeof(kGsDrawPS0CA_spv)}},
                 {{kGsDrawPS1_spv, sizeof(kGsDrawPS1_spv)}, {kGsDrawPS1Dual_spv, sizeof(kGsDrawPS1Dual_spv)}, {kGsDrawPS1CA_spv, sizeof(kGsDrawPS1CA_spv)}},
@@ -357,6 +366,9 @@ namespace render
             {kPresentPS_spv, sizeof(kPresentPS_spv)},
             {kUiVS_spv, sizeof(kUiVS_spv)},
             {kUiPS_spv, sizeof(kUiPS_spv)},
+            {kKitVS_spv, sizeof(kKitVS_spv)},
+            {kKitPS_spv, sizeof(kKitPS_spv)},
+            {kMenuBlurPS_spv, sizeof(kMenuBlurPS_spv)},
             {
                 {{kGsDrawPS0NoZ_spv, sizeof(kGsDrawPS0NoZ_spv)}, {kGsDrawPS0DualNoZ_spv, sizeof(kGsDrawPS0DualNoZ_spv)}, {kGsDrawPS0CANoZ_spv, sizeof(kGsDrawPS0CANoZ_spv)}},
                 {{kGsDrawPS1NoZ_spv, sizeof(kGsDrawPS1NoZ_spv)}, {kGsDrawPS1DualNoZ_spv, sizeof(kGsDrawPS1DualNoZ_spv)}, {kGsDrawPS1CANoZ_spv, sizeof(kGsDrawPS1CANoZ_spv)}},
@@ -407,6 +419,7 @@ namespace render
             {kGpuCullPass1CS_spv, sizeof(kGpuCullPass1CS_spv)},
             {kGpuCullPass2CS_spv, sizeof(kGpuCullPass2CS_spv)},
             {kGpuUpdateVisCS_spv, sizeof(kGpuUpdateVisCS_spv)},
+            {kGsSkinnedVS_spv, sizeof(kGsSkinnedVS_spv)},
         };
         if (backend == rhi::Backend::Vulkan)
             return spirv;
@@ -416,4 +429,3 @@ namespace render
         return none;
     }
 }
-            {kGsSkinnedVS_spv, sizeof(kGsSkinnedVS_spv)},

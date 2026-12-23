@@ -13,6 +13,11 @@ namespace rhi
     class Texture;
 }
 
+namespace vcs::menu
+{
+    struct KitFrame;
+}
+
 namespace present
 {
     // A picture to show: made on the CPU (software GS, paraLLEl-GS readback) or a renderer's own texture.
@@ -74,6 +79,10 @@ namespace present
     // [vcs][sa] Hook invoked on the main thread right after drawWindow() finishes its backbuffer pass (before present()).
     using FrameHook = void (*)(const Picture &picture, int srcWidth, int srcHeight, float aspect, float frameAspect);
     void setFrameHook(FrameHook hook);
+
+    // The global menu's frame (menu/kit_frame.h), drawn over the picture and under Dear ImGui in the window and in
+    // captures; null: none. The data must stay valid until it is replaced. Main thread, each host frame.
+    void setMenuFrame(const vcs::menu::KitFrame *frame);
 
     // Where a picture of display aspect `aspect` goes in a width x height target: as large as fits inside the game's
     // frame - the target letterboxed at frameAspect (0: the whole target) - and centred. A 4:3 menu in a 32:9 game on a

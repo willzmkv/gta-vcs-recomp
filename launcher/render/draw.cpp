@@ -10,7 +10,7 @@ namespace render
     DrawList draw;
     ImageAtlas imageAtlas;
 
-    bool imagesInit(const std::filesystem::path &assetsDir)
+    bool imagesInit(const std::filesystem::path &assetsDir, const std::filesystem::path &menuBackdrop)
     {
         constexpr int kAtlasW = 2048;
         constexpr int kAtlasH = 4096;
@@ -44,7 +44,8 @@ namespace render
         {
             int srcW = 0, srcH = 0;
             std::vector<uint8_t> raw;
-            if (!core::readPng(assetsDir / s.filename, srcW, srcH, raw))
+            const bool other = s.id == ImageId::MenuBackdrop && !menuBackdrop.empty();
+            if (!core::readPng(other ? menuBackdrop : assetsDir / s.filename, srcW, srcH, raw))
                 continue;
             std::vector<uint8_t> resized(static_cast<size_t>(s.dstW) * static_cast<size_t>(s.dstH) * 4);
             core::resizeRgba(raw.data(), srcW, srcH, resized.data(), s.dstW, s.dstH);
@@ -343,6 +344,19 @@ namespace render
         i->color0 = faded(tint);
         i->border = faded(border);
         i->params[0] = borderWidth;
+    }
+
+    void imageShape(Rect r, ImageId id, float range, Color tint)
+    {
+        const ImageEntry &e = imageInfo(id);
+        if (r.w <= 0 || r.h <= 0 || !e.valid)
+            return;
+        if (Instance *i = add(kImage, r, 1))
+        {
+            std::memcpy(i->uv, e.uv, sizeof(i->uv));
+            i->color0 = faded(tint);
+            i->params[2] = range * r.w / static_cast<float>(e.width);
+        }
     }
 
     void imageCover(Rect r, ImageId id, Corners radius, Color tint)

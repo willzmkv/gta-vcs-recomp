@@ -68,7 +68,9 @@ namespace render
     };
     extern ImageAtlas imageAtlas;
 
-    bool imagesInit(const std::filesystem::path &assetsDir);
+    // menuBackdrop: the file for ImageId::MenuBackdrop when it is not assetsDir's (the game: the palms from the player's
+    // disc, tools/menu_art.py)
+    bool imagesInit(const std::filesystem::path &assetsDir, const std::filesystem::path &menuBackdrop = {});
     const ImageEntry &imageInfo(ImageId id);
 
     // Keep in sync with Instance in render/d3d11/ui.hlsl.
@@ -151,5 +153,8 @@ namespace render
     void quad(const float corners[8], Color color);
     void glyph(Rect r, const float uv[4], Color color, float blur = 0); // blur: a radius in pixels
     void image(Rect r, ImageId id, Corners radius = {}, Color tint = 0xFFFFFFFFu, Color border = 0, float borderWidth = 0);
+    // An image whose alpha is the distance to an outline (0.5 on it, `range` image pixels from 0 to 1), filled with the tint
+    // and sharp at any size. Only the game's menu has such images (and its shader: VCS_GAME in ui.hlsl).
+    void imageShape(Rect r, ImageId id, float range, Color tint);
     void imageCover(Rect r, ImageId id, Corners radius = {}, Color tint = 0xFFFFFFFFu);
 }

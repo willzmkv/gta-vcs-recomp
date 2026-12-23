@@ -1,0 +1,45 @@
+// The global menu (T12; plan 2026-11-17-global-menu.md, issues #48-#53): one full-screen PC menu in the launcher's look
+// in place of the game's pause menu, F2 and F5. It is drawn by the launcher's own UI code (launcher/render, launcher/ui),
+// built a second time for the game in a library whose namespaces are renamed (src/menu/CMakeLists.txt), and by
+// render/kit_renderer.h through the game's RHI. This header is all the game sees of it. Main thread only.
+#pragma once
+
+#include "menu/kit_frame.h"
+
+#include <filesystem>
+#include <string>
+
+namespace vcs::menu
+{
+    struct Input
+    {
+        float mouseX = 0, mouseY = 0; // window pixels
+        bool mouseInside = false;
+        bool mouseDown[3] = {};       // left, right, middle
+        float wheel = 0;              // notches, positive away from the user
+        // held; the kit finds the presses and repeats them
+        bool up = false, down = false, left = false, right = false, accept = false, back = false, previous = false,
+             next = false;
+        bool gamepad = false; // the last device used: whose buttons the footer names
+        const char *(*keyName)(int key) = nullptr; // a key binding's name (the kit has no platform layer of the game's)
+    };
+
+    struct Assets
+    {
+        std::filesystem::path launcher; // launcher/assets: the logo
+        std::filesystem::path fonts;    // assets/fonts: Oswald and Inter
+        std::filesystem::path palms;    // the player's disc's pause menu picture (tools/menu_art.py); may not exist
+    };
+    bool init(const Assets &assets, std::string &error); // at the first opening
+    void shutdown();
+
+    void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...
+    void close();
+    bool isOpen();
+
+    // Lays the menu out for a window and handles its input; null while it is closed. The data stays valid until the
+    // next call.
+    const KitFrame *frame(int width, int height, double now, const Input &input);
+
+    std::string describe(); // the control channel: what is shown and selected
+}

@@ -89,7 +89,7 @@ namespace vcs::toolkeys
     bool isPortSetting(const std::string &settingKey)
     {
         if (settingKey == "controls.menu_key" || settingKey == "controls.trainer_key" ||
-            settingKey == "controls.freecam_key")
+            settingKey == "controls.freecam_key" || settingKey == "controls.global_menu_key")
             return true;
         for (int i = 0; i < kToolCount; ++i)
             if (settingKey == toolInfo(static_cast<Tool>(i)).setting)
@@ -104,6 +104,8 @@ namespace vcs::toolkeys
             r.push_back({mk, "Settings menu", "controls.menu_key", false});
         if (const int tk = settings::value("controls.trainer_key"); tk > 0)
             r.push_back({tk, "Trainer menu", "controls.trainer_key", false});
+        if (const int gk = settings::value("controls.global_menu_key"); gk > 0)
+            r.push_back({gk, "New menu", "controls.global_menu_key", false});
         if (const int fk = settings::value("controls.freecam_key"); fk > 0)
             r.push_back({fk, "Free camera", "controls.freecam_key", false});
         r.push_back({platform::KEY_INSERT, "Trainer menu", "", false});

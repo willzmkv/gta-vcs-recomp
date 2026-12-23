@@ -1284,6 +1284,11 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_COLL_LOG=1` | each ApplyCollisionAlt (FUN_0034D670) of the player's vehicle: the other entity, contact point, normal, speeds |
 | `VCS_SCRIPT_TIMESTEP_LOG=1`, `VCS_SCRIPT_TIMESTEP_CHECK=1` | per scaled instruction every 2 s game time: runs, the game's amount vs applied; log each listed instruction found in a newly loaded mission |
 | `VCS_PERF_OVERLAY=0\|1` | the perf overlay setting for one run |
+| `VCS_MENU_LANG=pt\|en` | the global menu's language (default: the system's); the menu opens with F1 (`controls.global_menu_key`) |
+| `gmenu [page[:tab]]`, `gmenu close\|state\|mouse X Y` (control channel) | the global menu (`src/menu`, `src/ui/global_menu.cpp`): opened on a page, closed, what it shows, the pointer for hidden runs; `tools/gmenu_check.py` walks it on every renderer |
+| `PS2X_INPUT=injected` | the player's keyboard, mouse and gamepad ignored, only keys from the control channel count (hidden runs always) |
+| `PS2X_GPU_SKIN=1` | skinning on the GPU (off by default since 2026-12-23, DECISIONS.md) |
+| `VCS_SIM_LOD=0\|1` | Simulation LOD for one run (off by default since 2026-12-23, DECISIONS.md) |
 | `VCS_PROFILE=s` | sampling profiler (guest functions + host symbols) |
 | `VCS_PROFILE_LINES=name` | with `VCS_PROFILE`: source lines of the host functions whose name contains `name` |
 | `VCS_PROFILE_RAW=<file>` | with `VCS_PROFILE` (Linux): the samples dladdr cannot name, appended as `module offset count` lines per report - for `llvm-symbolizer --obj=<module>` (anonymous namespaces, static libraries: gs_hw, the RHI; PERFORMANCE.md 27) |
