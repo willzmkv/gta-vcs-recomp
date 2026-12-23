@@ -9,7 +9,9 @@
 #include "runtime/ps2_address.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -28,6 +30,203 @@ namespace ps2recomp
             return inst;
         }
 
+        struct CachedBlockItem
+        {
+            uint32_t address = 0;
+            uint32_t raw = 0;
+            std::string comment;
+            std::string code;
+        };
+
+        void replaceAllExact(std::string &s, const std::string &from, const std::string &to)
+        {
+            size_t pos = 0;
+            while ((pos = s.find(from, pos)) != std::string::npos)
+            {
+                s.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        }
+
+        size_t countMatches(const std::string &s, const std::string &pat, bool checkNotUnderscorePrefix)
+        {
+            size_t count = 0;
+            size_t pos = 0;
+            while ((pos = s.find(pat, pos)) != std::string::npos)
+            {
+                if (!checkNotUnderscorePrefix || pos == 0 || (s[pos - 1] != '_' && !std::isalnum(static_cast<unsigned char>(s[pos - 1]))))
+                {
+                    ++count;
+                }
+                pos += pat.size();
+            }
+            return count;
+        }
+
+        void replaceGprReadMacro(std::string &s, const std::string &pat, const std::string &replacement)
+        {
+            size_t pos = 0;
+            while ((pos = s.find(pat, pos)) != std::string::npos)
+            {
+                if (pos == 0 || (s[pos - 1] != '_' && !std::isalnum(static_cast<unsigned char>(s[pos - 1]))))
+                {
+                    s.replace(pos, pat.size(), replacement);
+                    pos += replacement.size();
+                }
+                else
+                {
+                    pos += pat.size();
+                }
+            }
+        }
+
+        bool isCacheableStatement(const Instruction &inst, const std::string &stmt)
+        {
+            if (inst.hasDelaySlot || inst.isBranch || inst.isJump || inst.isCall || inst.isReturn || inst.isMmio)
+                return false;
+            if (inst.opcode == OPCODE_COP0 || inst.opcode == OPCODE_LL || inst.opcode == OPCODE_SC)
+                return false;
+            if (stmt.find("runtime->") != std::string::npos ||
+                stmt.find("dispatchGuestBranch") != std::string::npos ||
+                stmt.find("ps2ReportUnlistedResume") != std::string::npos ||
+                stmt.find("return;") != std::string::npos ||
+                stmt.find("goto ") != std::string::npos ||
+                stmt.find("ctx->r[") != std::string::npos)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        void emitCachedBlockRun(std::stringstream &ss, std::vector<CachedBlockItem> &run)
+        {
+            std::array<bool, 32> vecTouched{};
+            std::array<size_t, 32> gprReads{};
+            std::array<size_t, 32> gprWrites{};
+            std::array<size_t, 32> fprReads{};
+            std::array<size_t, 32> fprWrites{};
+
+            for (const CachedBlockItem &item : run)
+            {
+                const std::string &c = item.code;
+                for (int r = 1; r < 32; ++r)
+                {
+                    const std::string rStr = std::to_string(r);
+                    if (countMatches(c, "GPR_VEC(ctx, " + rStr + ")", true) > 0 ||
+                        countMatches(c, "SET_GPR_VEC(ctx, " + rStr + ",", true) > 0)
+                    {
+                        vecTouched[r] = true;
+                        continue;
+                    }
+                    gprReads[r] += countMatches(c, "GPR_U32(ctx, " + rStr + ")", true);
+                    gprReads[r] += countMatches(c, "GPR_S32(ctx, " + rStr + ")", true);
+                    gprReads[r] += countMatches(c, "GPR_U64(ctx, " + rStr + ")", true);
+                    gprReads[r] += countMatches(c, "GPR_S64(ctx, " + rStr + ")", true);
+
+                    gprWrites[r] += countMatches(c, "SET_GPR_S32(ctx, " + rStr + ",", true);
+                    gprWrites[r] += countMatches(c, "SET_GPR_U32(ctx, " + rStr + ",", true);
+                    gprWrites[r] += countMatches(c, "SET_GPR_ZE32(ctx, " + rStr + ",", true);
+                    gprWrites[r] += countMatches(c, "SET_GPR_S64(ctx, " + rStr + ",", true);
+                    gprWrites[r] += countMatches(c, "SET_GPR_U64(ctx, " + rStr + ",", true);
+                }
+                for (int f = 0; f < 32; ++f)
+                {
+                    const std::string fPat = "ctx->f[" + std::to_string(f) + "]";
+                    size_t pos = 0;
+                    while ((pos = c.find(fPat, pos)) != std::string::npos)
+                    {
+                        size_t next = pos + fPat.size();
+                        while (next < c.size() && c[next] == ' ')
+                            ++next;
+                        if ((next < c.size() && c[next] == '=' && (next + 1 >= c.size() || c[next + 1] != '=')) ||
+                            (pos >= 8u && c.compare(pos - 8u, 8u, "memcpy(&") == 0))
+                            ++fprWrites[f];
+                        else
+                            ++fprReads[f];
+                        pos += fPat.size();
+                    }
+                }
+            }
+
+            std::vector<int> cachedGprs;
+            std::vector<int> cachedFprs;
+            for (int r = 1; r < 32; ++r)
+            {
+                if (!vecTouched[r] && (gprReads[r] + gprWrites[r]) >= 2u)
+                    cachedGprs.push_back(r);
+            }
+            for (int f = 0; f < 32; ++f)
+            {
+                if ((fprReads[f] + fprWrites[f]) >= 2u)
+                    cachedFprs.push_back(f);
+            }
+
+            if (cachedGprs.empty() && cachedFprs.empty())
+            {
+                for (const CachedBlockItem &item : run)
+                {
+                    if (!item.comment.empty())
+                        ss << item.comment;
+                    ss << item.code << "\n";
+                }
+                return;
+            }
+
+            ss << "    {\n";
+            for (int r : cachedGprs)
+            {
+                ss << "        uint64_t _lr" << r << " = GPR_U64(ctx, " << r << ");\n";
+            }
+            for (int f : cachedFprs)
+            {
+                ss << "        float _lf" << f << " = ctx->f[" << f << "];\n";
+            }
+
+            for (CachedBlockItem &item : run)
+            {
+                std::string &c = item.code;
+                for (int r : cachedGprs)
+                {
+                    const std::string rStr = std::to_string(r);
+                    const std::string lr = "_lr" + rStr;
+                    replaceGprReadMacro(c, "GPR_U32(ctx, " + rStr + ")", "((uint32_t)" + lr + ")");
+                    replaceGprReadMacro(c, "GPR_S32(ctx, " + rStr + ")", "((int32_t)(uint32_t)" + lr + ")");
+                    replaceGprReadMacro(c, "GPR_U64(ctx, " + rStr + ")", "(" + lr + ")");
+                    replaceGprReadMacro(c, "GPR_S64(ctx, " + rStr + ")", "((int64_t)" + lr + ")");
+
+                    replaceAllExact(c, "SET_GPR_S32(ctx, " + rStr + ", ", "PS2_LSET_S32(" + lr + ", ");
+                    replaceAllExact(c, "SET_GPR_U32(ctx, " + rStr + ", ", "PS2_LSET_S32(" + lr + ", ");
+                    replaceAllExact(c, "SET_GPR_ZE32(ctx, " + rStr + ", ", "PS2_LSET_ZE32(" + lr + ", ");
+                    replaceAllExact(c, "SET_GPR_S64(ctx, " + rStr + ", ", "PS2_LSET_U64(" + lr + ", ");
+                    replaceAllExact(c, "SET_GPR_U64(ctx, " + rStr + ", ", "PS2_LSET_U64(" + lr + ", ");
+                    // Fallback in case a macro lacked space after comma
+                    replaceAllExact(c, "SET_GPR_S32(ctx, " + rStr + ",", "PS2_LSET_S32(" + lr + ",");
+                    replaceAllExact(c, "SET_GPR_U32(ctx, " + rStr + ",", "PS2_LSET_S32(" + lr + ",");
+                    replaceAllExact(c, "SET_GPR_ZE32(ctx, " + rStr + ",", "PS2_LSET_ZE32(" + lr + ",");
+                    replaceAllExact(c, "SET_GPR_S64(ctx, " + rStr + ",", "PS2_LSET_U64(" + lr + ",");
+                    replaceAllExact(c, "SET_GPR_U64(ctx, " + rStr + ",", "PS2_LSET_U64(" + lr + ",");
+                }
+                for (int f : cachedFprs)
+                {
+                    replaceAllExact(c, "ctx->f[" + std::to_string(f) + "]", "_lf" + std::to_string(f));
+                }
+                if (!item.comment.empty())
+                    ss << "    " << item.comment;
+                ss << "    " << c << "\n";
+            }
+
+            for (int r : cachedGprs)
+            {
+                if (gprWrites[r] > 0)
+                    ss << "        std::memcpy(&ctx->r[" << r << "], &_lr" << r << ", sizeof(uint64_t));\n";
+            }
+            for (int f : cachedFprs)
+            {
+                if (fprWrites[f] > 0)
+                    ss << "        ctx->f[" << f << "] = _lf" << f << ";\n";
+            }
+            ss << "    }\n";
+        }
     }
 
     // [gta-recomp] Pure ALU/FPU/MMI instructions neither trap nor call into the runtime, so
@@ -162,6 +361,10 @@ namespace ps2recomp
         ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
+        if (cg.m_loopCheckpointInterval > 1u && !analysisResult.safePureBackEdges.empty())
+        {
+            ss << "    uint32_t _ps2_loop_chk = 0u;\n";
+        }
         ss << "\n";
         // [gta-recomp] entered at the start (the common case): straight to the body
         ss << "    if (ctx->pc != 0x" << std::hex << function.start << std::dec << "u) {\n";
@@ -262,6 +465,75 @@ namespace ps2recomp
                 }
                 else
                 {
+                    if (cg.m_localRegCache && !gifDmaKickPlan.valid)
+                    {
+                        auto formatSimpleItem = [&](const Instruction &cand, const ConstantRegisterState &cstate) -> std::pair<bool, CachedBlockItem>
+                        {
+                            if (cand.hasDelaySlot || cand.isBranch || cand.isJump || cand.isCall || cand.isReturn || cand.isMmio)
+                                return {false, {}};
+                            const MemoryAccessHint hint = resolveMemoryAccessHint(cand, cstate);
+                            const bool scratchConst = hint.hasAddress && hint.address - 0x70000000u < 0x4000u;
+                            const bool plainAcc = leanPcEnabled() && isPlainMemoryOpcode(cand) &&
+                                                  (scratchConst || (!cand.isMmio && (!hint.hasAddress || !Ps2IsSpecialAddress(hint.address))));
+                            if (!plainAcc && !cannotObservePc(cand))
+                                return {false, {}};
+                            std::string translated = cg.translateInstruction(cand, hint);
+                            if (!isCacheableStatement(cand, translated))
+                                return {false, {}};
+                            CachedBlockItem item{};
+                            item.address = cand.address;
+                            item.raw = cand.raw;
+                            if (cg.m_emitInstructionComments)
+                            {
+                                std::ostringstream cmt;
+                                cmt << "    // 0x" << std::hex << cand.address << ": 0x" << cand.raw << std::dec;
+                                std::string dis = R5900Decoder::disassembleInstruction(cand);
+                                if (!dis.empty())
+                                    cmt << "  " << dis;
+                                cmt << "\n";
+                                item.comment = cmt.str();
+                            }
+                            if (plainAcc && !hint.hasAddress)
+                            {
+                                std::ostringstream line;
+                                line << "    { constexpr uint32_t ps2AccessPc = 0x" << std::hex << cand.address << std::dec
+                                     << "u; " << translated << " }";
+                                item.code = line.str();
+                            }
+                            else
+                            {
+                                item.code = "    " + translated;
+                            }
+                            return {true, std::move(item)};
+                        };
+
+                        std::vector<CachedBlockItem> run;
+                        ConstantRegisterState runConst = constantRegisters;
+                        size_t k = i;
+                        while (k < instructions.size())
+                        {
+                            if (k > i && internalTargets.contains(instructions[k].address))
+                                break;
+                            if (tryBuildGifDmaKickPlan(instructions, k, runConst, internalTargets).valid)
+                                break;
+                            auto [ok, item] = formatSimpleItem(instructions[k], runConst);
+                            if (!ok)
+                                break;
+                            run.push_back(std::move(item));
+                            updateConstantRegisters(instructions[k], runConst);
+                            ++k;
+                        }
+                        if (run.size() >= 2u)
+                        {
+                            // First instruction's disasm comment was already emitted above; clear it on run[0] so it isn't duplicated.
+                            run.front().comment.clear();
+                            emitCachedBlockRun(ss, run);
+                            constantRegisters = runConst;
+                            i = k - 1;
+                            continue;
+                        }
+                    }
+
                     if (!gifDmaKickPlan.valid)
                     {
                         gifDmaKickPlan = tryBuildGifDmaKickPlan(instructions, i, constantRegisters, internalTargets);

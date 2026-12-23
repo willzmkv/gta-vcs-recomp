@@ -271,6 +271,43 @@ VSOut vs_lit_inst(LitIn i, uint id : SV_InstanceID)
     return litVertex(i, m, c, l);
 }
 
+struct SkinnedIn
+{
+    float3 pos : POSITION;
+    float3 uv : TEXCOORD0;
+    float3 nrm : NORMAL;
+    float4 weights : TEXCOORD1;
+    uint bones : TEXCOORD2;
+};
+
+VSOut vs_skinned(SkinnedIn i)
+{
+    const uint b0 = i.bones & 0xFFu;
+    const uint b1 = (i.bones >> 8) & 0xFFu;
+    const uint b2 = (i.bones >> 16) & 0xFFu;
+    const uint b3 = (i.bones >> 24) & 0xFFu;
+
+    const float4 r0_0 = inst[b0 * 4u + 0u];
+    const float4 r0_1 = inst[b0 * 4u + 1u];
+    const float4 r0_2 = inst[b0 * 4u + 2u];
+    const float4 r0_3 = inst[b0 * 4u + 3u];
+
+    const float3 t0 = r0_0.xyz * i.pos.x + r0_1.xyz * i.pos.y + r0_2.xyz * i.pos.z + r0_3.xyz;
+    const float3 t1 = inst[b1 * 4u + 0u].xyz * i.pos.x + inst[b1 * 4u + 1u].xyz * i.pos.y + inst[b1 * 4u + 2u].xyz * i.pos.z + inst[b1 * 4u + 3u].xyz;
+    const float3 t2 = inst[b2 * 4u + 0u].xyz * i.pos.x + inst[b2 * 4u + 1u].xyz * i.pos.y + inst[b2 * 4u + 2u].xyz * i.pos.z + inst[b2 * 4u + 3u].xyz;
+    const float3 t3 = inst[b3 * 4u + 0u].xyz * i.pos.x + inst[b3 * 4u + 1u].xyz * i.pos.y + inst[b3 * 4u + 2u].xyz * i.pos.z + inst[b3 * 4u + 3u].xyz;
+
+    LitIn li;
+    li.pos = t0 * i.weights.x + t1 * i.weights.y + t2 * i.weights.z + t3 * i.weights.w;
+    li.uv = i.uv;
+    li.nrm = r0_0.xyz * i.nrm.x + r0_1.xyz * i.nrm.y + r0_2.xyz * i.nrm.z;
+
+    float4 m[4] = {nat[0], nat[1], nat[2], nat[3]};
+    float4 c[4] = {nat[8], nat[9], nat[10], nat[11]};
+    float4 l[3] = {nat[12], nat[13], nat[14]};
+    return litVertex(li, m, c, l);
+}
+
 Texture2D<float4> tex : register(t0);
 SamplerState hwSampler : register(s0); // anisotropic filtering (linearIipFgeAte.x == 2); the gather path's wrapping (3)
 

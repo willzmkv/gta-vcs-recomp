@@ -60,20 +60,13 @@ namespace ps2writewatch
             g_uffd = g_pagemap = -1;
         }
 
-        // guest RAM watched: mmap'd, registered for asynchronous write-protect and protected; null when the kernel can't
-        uint8_t *allocateLinux(size_t bytes, std::string &why)
+        // guest RAM watched: register an already-mapped span for asynchronous write-protect; false when the kernel can't
+        bool attachLinux(void *p, size_t bytes, std::string &why)
         {
-            void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED)
-            {
-                why = "mmap";
-                return nullptr;
-            }
-            auto fail = [&](const char *what) -> uint8_t * {
+            auto fail = [&](const char *what) -> bool {
                 why = std::string(what) + " (" + std::strerror(errno) + ")";
                 closeLinux();
-                munmap(p, bytes);
-                return nullptr;
+                return false;
             };
             g_uffd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
             if (g_uffd < 0)
@@ -97,6 +90,22 @@ namespace ps2writewatch
             if (g_pagemap < 0)
                 return fail("/proc/self/pagemap");
             g_regions.resize(1024);
+            return true;
+        }
+
+        uint8_t *allocateLinux(size_t bytes, std::string &why)
+        {
+            void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED)
+            {
+                why = "mmap";
+                return nullptr;
+            }
+            if (!attachLinux(p, bytes, why))
+            {
+                munmap(p, bytes);
+                return nullptr;
+            }
             return static_cast<uint8_t *>(p);
         }
 
@@ -166,7 +175,7 @@ namespace ps2writewatch
             }
         }
 
-        bool wanted()
+        bool wantedImpl()
         {
             const char *e = std::getenv("PS2X_WRITE_WATCH");
 #if defined(_WIN32)
@@ -178,6 +187,52 @@ namespace ps2writewatch
             return e && e[0] == '1';
 #endif
         }
+    }
+
+    bool wanted() { return wantedImpl(); }
+
+    bool attach(uint8_t *base, size_t bytes)
+    {
+        if (!base || !bytes || !wantedImpl() || g_base)
+            return false;
+#if defined(_WIN32)
+        if (ResetWriteWatch(base, bytes) != 0)
+            return false;
+        g_base = base;
+        g_bytes = bytes;
+        g_generation.assign((bytes + kPageSize - 1u) >> kPageShift, 1u);
+        publishGenerations();
+        g_written.resize(g_generation.size());
+        return true;
+#elif defined(PS2X_LINUX_WRITE_WATCH)
+        std::string why;
+        if (attachLinux(base, bytes, why))
+        {
+            g_base = base;
+            g_bytes = bytes;
+            g_generation.assign((bytes + kPageSize - 1u) >> kPageShift, 1u);
+            publishGenerations();
+            std::fprintf(stderr, "[write-watch] guest RAM watched (userfaultfd write-protect, PAGEMAP_SCAN)\n");
+            return true;
+        }
+        std::fprintf(stderr, "[write-watch] %s failed: not watched\n", why.c_str());
+        return false;
+#else
+        return false;
+#endif
+    }
+
+    void detach(uint8_t *base)
+    {
+        if (!base || base != g_base)
+            return;
+#if defined(PS2X_LINUX_WRITE_WATCH)
+        closeLinux();
+#endif
+        g_base = nullptr;
+        g_bytes = 0;
+        g_generation.clear();
+        publishGenerations();
     }
 
     uint8_t *allocate(size_t bytes)

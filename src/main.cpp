@@ -43,6 +43,7 @@
 #include "game/vcs_volume.h"
 #include "game/vcs_fog.h"
 #include "game/vcs_distance.h"
+#include "game/vcs_sim_lod.h"
 #include "game/vcs_distant.h"
 #include "game/vcs_memory.h"
 #include "game/vcs_world.h"
@@ -934,6 +935,7 @@ namespace
         vcs::fog::registerSettings();             // the game's own distance fog: distance / start (game/vcs_fog.h)
         vcs::distance::registerSettings();        // the objects' draw distance (game/vcs_distance.h)
         vcs::distant::registerSettings();         // decorative distant traffic (game/vcs_distant.h)
+        vcs::sim_lod::registerSettings();         // ambient simulation LOD above 50 fps (game/vcs_sim_lod.h)
         vcs::memory::registerSettings();          // the streaming heap's size (game/vcs_memory.h)
         vcs::world_hd::registerSettings();        // HD world distance (experimental, game/vcs_world_hd.h)
 

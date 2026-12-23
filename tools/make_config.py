@@ -129,6 +129,8 @@ def main(ghidra_toml, analyzer_toml):
         "single_file_output = false",
         "output_worker_threads = 0",
         "register_split = %d" % int(ov.get("register_split", 0)),
+        "local_reg_cache = %s" % ("true" if ov.get("local_reg_cache", False) else "false"),
+        "loop_checkpoint_interval = %d" % int(ov.get("loop_checkpoint_interval", 0)),
         "patch_syscalls = false",
         "patch_cop0 = true",
         "patch_cache = true",
@@ -141,9 +143,11 @@ def main(ghidra_toml, analyzer_toml):
     lines += ["  %s," % q(e) for e in skip]
     lines += ["]", ""]
 
-    if a.get("mmio"):
+    mmio = dict(a.get("mmio") or {})
+    mmio.update(ov.get("mmio") or {})
+    if mmio:
         lines.append("[mmio]")
-        for k, v in sorted(a["mmio"].items(), key=lambda kv: int(kv[0], 16)):
+        for k, v in sorted(mmio.items(), key=lambda kv: int(kv[0], 16)):
             lines.append("%s = %s" % (q(k), q(v)))
         lines.append("")
 

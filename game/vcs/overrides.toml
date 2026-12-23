@@ -2,6 +2,8 @@
 
 # Split register_functions.cpp into 10 parallel parts (~1.2 MB each) so builds do not stall on a single monolith.
 register_split = 10
+local_reg_cache = false
+loop_checkpoint_interval = 32
 
 # SDK functions the analyzer identified, but whose runtime handler is only a
 # TODO that throws. Recompile the game's own copy instead: the tty/Deci2 ones end
@@ -291,3 +293,19 @@ value = "0x3C100008"
 [[patches]]
 address = "0x0043022C"
 value = "0x8E10FF54"
+
+# Dynamic MMIO polling loops that load channel base from RAM / miss static lui+ori matching across branches
+[mmio]
+"0x1a99e0" = "0x10008000"
+"0x1a99f0" = "0x10008000"
+"0x272420" = "0x10008030"
+"0x27242c" = "0x10008020"
+"0x27243c" = "0x1000e010"
+"0x27245c" = "0x10008000"
+"0x2724b0" = "0x10008000"
+"0x2724e0" = "0x10008000"
+"0x2724f0" = "0x10008000"
+"0x45127c" = "0x10000800"
+"0x451294" = "0x10000800"
+"0x4512a8" = "0x10000810"
+"0x4512fc" = "0x10000820"

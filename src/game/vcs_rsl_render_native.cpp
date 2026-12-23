@@ -2186,11 +2186,79 @@ namespace
                 wr32(rdram, skinHdr + 0x08u, 0u);
                 dirtyOr(rdram, 0x10u);
 
+                const __m128 xyzMask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+                const __m128 vQtX = _mm_set1_ps(qtx), vQtY = _mm_set1_ps(qty), vQtZ = _mm_set1_ps(qtz);
+                const __m128 vQsX = _mm_set1_ps(qsx), vQsY = _mm_set1_ps(qsy), vQsZ = _mm_set1_ps(qsz);
+                const __m128 vOrig = _mm_set_ps(1.0f, origZ, origY, origX);
+                const __m128i bias = _mm_set1_epi32(0x01000000);
+                const __m128i twoBias = _mm_set1_epi32(0x02000000);
+
                 for (uint32_t b = 0u; b < numBones; ++b)
                 {
                     const uint32_t ib = invBind + (b << 6);
                     const uint32_t bl = boneLtms + (b << 6);
                     const uint32_t out = dstBones + (b << 6);
+
+                    __m128i minSafe = twoBias;
+                    auto check = [&](__m128 v) {
+                        const __m128i u = _mm_add_epi32(_mm_castps_si128(v), _mm_castps_si128(v));
+                        const __m128i s = _mm_add_epi32(u, bias);
+                        const __m128i safe = _mm_or_si128(s, _mm_cmpeq_epi32(s, bias));
+                        minSafe = _mm_min_epu32(minSafe, safe);
+                    };
+
+                    const __m128 l0 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + bl + 0x00u)), xyzMask);
+                    const __m128 l1 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + bl + 0x10u)), xyzMask);
+                    const __m128 l2 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + bl + 0x20u)), xyzMask);
+                    const __m128 l3 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + bl + 0x30u)), xyzMask);
+                    const __m128 iv0 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + ib + 0x00u)), xyzMask);
+                    const __m128 iv1 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + ib + 0x10u)), xyzMask);
+                    const __m128 iv2 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + ib + 0x20u)), xyzMask);
+                    const __m128 iv3 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + ib + 0x30u)), xyzMask);
+                    check(l0); check(l1); check(l2); check(l3);
+                    check(iv0); check(iv1); check(iv2); check(iv3);
+
+                    auto mul3 = [&](__m128 r) -> __m128 {
+                        const __m128 p0 = _mm_mul_ps(l0, _mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 0, 0, 0)));
+                        const __m128 p1 = _mm_mul_ps(l1, _mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1)));
+                        const __m128 p2 = _mm_mul_ps(l2, _mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2)));
+                        const __m128 s1 = _mm_add_ps(p0, p1);
+                        const __m128 s2 = _mm_add_ps(s1, p2);
+                        check(p0); check(p1); check(p2); check(s1); check(s2);
+                        return s2;
+                    };
+
+                    const __m128 b0 = mul3(iv0);
+                    const __m128 b1 = mul3(iv1);
+                    const __m128 b2 = mul3(iv2);
+                    const __m128 b3 = _mm_add_ps(mul3(iv3), l3);
+
+                    const __m128 tp0 = _mm_mul_ps(b0, vQtX);
+                    const __m128 tp1 = _mm_mul_ps(b1, vQtY);
+                    const __m128 tp2 = _mm_mul_ps(b2, vQtZ);
+                    const __m128 ts1 = _mm_add_ps(tp0, tp1);
+                    const __m128 t = _mm_add_ps(ts1, tp2);
+                    const __m128 o0 = _mm_mul_ps(b0, vQsX);
+                    const __m128 o1 = _mm_mul_ps(b1, vQsY);
+                    const __m128 o2 = _mm_mul_ps(b2, vQsZ);
+                    const __m128 b3t = _mm_add_ps(b3, t);
+                    const __m128 o3 = _mm_add_ps(b3t, vOrig);
+
+                    check(b3); check(tp0); check(tp1); check(tp2); check(ts1); check(t);
+                    check(o0); check(o1); check(o2); check(b3t); check(o3); check(vQtX); check(vOrig);
+
+                    if (_mm_movemask_epi8(_mm_cmpeq_epi32(minSafe, twoBias)) == 0xFFFF)
+                    {
+                        _mm_storeu_ps(reinterpret_cast<float *>(rdram + out + 0x00u), o0);
+                        _mm_storeu_ps(reinterpret_cast<float *>(rdram + out + 0x10u), o1);
+                        _mm_storeu_ps(reinterpret_cast<float *>(rdram + out + 0x20u), o2);
+                        _mm_storeu_ps(reinterpret_cast<float *>(rdram + out + 0x30u), o3);
+                        wr32(rdram, out + 0x0Cu, 0u);
+                        wr32(rdram, out + 0x1Cu, 0u);
+                        wr32(rdram, out + 0x2Cu, 0u);
+                        wrF32(rdram, out + 0x3Cu, 1.0f);
+                        continue;
+                    }
 
                     const float i00 = rdF32(rdram, ib + 0x00u), i01 = rdF32(rdram, ib + 0x04u), i02 = rdF32(rdram, ib + 0x08u);
                     const float i10 = rdF32(rdram, ib + 0x10u), i11 = rdF32(rdram, ib + 0x14u), i12 = rdF32(rdram, ib + 0x18u);

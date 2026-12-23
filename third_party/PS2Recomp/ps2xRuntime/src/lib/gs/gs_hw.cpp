@@ -1644,6 +1644,8 @@ namespace
                 m_frameWorldConsts.clear();
                 m_frameHiZBuilt = false;
                 m_frameHiZDepth = nullptr;
+                m_instanceCbValid = false;
+                prepareLitBatches(f);
                 const bool freezeReq = gsHwHiZFreeze();
                 if (!freezeReq)
                 {
@@ -1667,7 +1669,11 @@ namespace
                 for (const MeshCreate &m : f.meshes)
                     if (!m.bytes.empty()) { ++meshN; meshBytes += m.bytes.size(); }
                 for (const NativeDrawCmd &nd : f.nativeDraws)
-                    if (nd.instanceCount) { ++instN; instBytes += size_t(nd.instanceCount) * GSNativeDraw::kInstanceFloats * sizeof(float); }
+                    if (nd.instanceCount)
+                    {
+                        ++instN;
+                        instBytes += size_t(nd.instanceCount) * GSNativeDraw::instanceFloatsPerEntry(nd.kind) * sizeof(float);
+                    }
                 if (ps2x::hostNow() - since >= std::chrono::seconds(5))
                 {
                     const double d = static_cast<double>(std::max<uint64_t>(1, frames));
@@ -1804,6 +1810,8 @@ namespace
                         m_texCache.put({t.key, b ? b->tex.get() : nullptr, b ? b->minAlpha : uint8_t(0),
                                         b ? b->stochastic : false, true, b ? b->bindlessSlot : 0u, b});
                     }
+                    if (m_gpuWorldReady)
+                        ++m_arenaTexGen;
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                                     ps2x::hostNow() - createStart).count()));
                     ps2perf::add(ps2perf::Counter::TexKBytes,
@@ -1837,6 +1845,8 @@ namespace
                         m_textures.erase(it);
                     }
                     m_texCache.erase(k);
+                    if (m_gpuWorldReady)
+                        ++m_arenaTexGen;
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                                     ps2x::hostNow() - deleteStart).count()));
                     break;
@@ -1979,6 +1989,8 @@ namespace
                 case CmdType::NativeDraw:
                 {
                     const NativeDrawCmd &n = f.nativeDraws[c.index];
+                    if (litBatchEnabled() && c.index < m_litBatchCmds.size() && m_litBatchCmds[c.index].skip)
+                        break;
                     if (m_gpuWorldReady && !arenaFallback() && ci >= m_arenaBatchPreparedUntil)
                         prepareArenaBatch(f, ci);
                     if (m_indirectWorldReady && !arenaFallback() && indirectEnabled() && !logDraws && !gpuTimingMarkers() &&
@@ -2025,13 +2037,28 @@ namespace
                                     : (n.transient ? uint8_t(1) : n.s.texIsRt ? uint8_t(2) : uint8_t(0));
                             ++m_arenaFallbackByReason[reason];
                         }
-                        if (n.instanceCount && m_instanceCb) // [gta-recomp] its instances' rows, for vs_lit_inst
+                        const LitBatchCmd *lb =
+                            (litBatchEnabled() && c.index < m_litBatchCmds.size() && m_litBatchCmds[c.index].instCount > 0u)
+                                ? &m_litBatchCmds[c.index]
+                                : nullptr;
+                        if (lb && m_instanceCb)
                         {
-                            m_dev.updateBuffer(*m_instanceCb, f.nativeInstances.data() + n.instanceFirst,
-                                               size_t(n.instanceCount) * GSNativeDraw::kInstanceFloats * sizeof(float));
-                            m_dev.setConstants(2, *m_instanceCb);
+                            updateInstanceCb(m_litBatchInstances.data() + lb->instOffset,
+                                             size_t(lb->instCount) * GSNativeDraw::kInstanceFloats);
+                            NativeDrawCmd nInst = n;
+                            nInst.s.mode = 5u;
+                            nInst.instanceCount = lb->instCount;
+                            draw(nInst.s, 0, n.drawCount, &nInst);
                         }
-                        draw(n.s, 0, n.drawCount, &n);
+                        else
+                        {
+                            if (n.instanceCount && m_instanceCb)
+                            {
+                                const size_t floats = size_t(n.instanceCount) * GSNativeDraw::instanceFloatsPerEntry(n.kind);
+                                updateInstanceCb(f.nativeInstances.data() + n.instanceFirst, floats);
+                            }
+                            draw(n.s, 0, n.drawCount, &n);
+                        }
                     }
                     if (timed)
                     {
@@ -2700,6 +2727,20 @@ namespace
                         {"NORMAL", 0, rhi::VertexFormat::Float3, 24},
                     };
                     d.stride = 48;
+                    d.topology = rhi::Topology::TriangleStrip;
+                    d.depthClip = false;
+                }
+                else if (mode == 6)
+                {
+                    d.vertex = sh.skinnedVS;
+                    d.attributes = {
+                        {"POSITION", 0, rhi::VertexFormat::Float3, 0},
+                        {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12},
+                        {"NORMAL", 0, rhi::VertexFormat::Float3, 24},
+                        {"TEXCOORD", 1, rhi::VertexFormat::Float4, 36},
+                        {"TEXCOORD", 2, rhi::VertexFormat::UInt1, 52},
+                    };
+                    d.stride = 56;
                     d.topology = rhi::Topology::TriangleStrip;
                     d.depthClip = false;
                 }
@@ -3583,6 +3624,18 @@ namespace
         {
             std::shared_ptr<TexBacking> backing;
         };
+        struct ArenaSubTmpl
+        {
+            DrawConstants c{};
+            GsBlend blend{};
+            uint8_t mask = 0;
+            bool depthOn = false;
+            uint32_t ztst = 0;
+            bool zwrite = false;
+            uint8_t sampleMode = 0;
+            bool orderIndependent = false;
+            uint8_t bc = 0, fix = 0;
+        };
         struct ArenaMesh
         {
             uint32_t vbOffset = 0;
@@ -3596,6 +3649,16 @@ namespace
             int16_t minVertAlpha = -1;
             uint64_t lastUsedFrame = 0;
             std::vector<uint32_t> prefixCounts;
+            // [gta-recomp] E1 persistent chunk template cache
+            bool tmplReady = false;
+            uint64_t tmplTexGen = 0;
+            uint32_t tmplDrawCount = 0;
+            HwState tmplState{};
+            float tmplCScaleW = 0.0f, tmplCBiasW = 0.0f, tmplCClampW = 0.0f;
+            TexBacking *tmplBacking = nullptr;
+            render::GpuChunkMeta tmplMeta{};
+            uint8_t tmplSubCount = 0;
+            ArenaSubTmpl tmplSubs[2]{};
         };
         struct ArenaSubDraw
         {
@@ -3623,6 +3686,16 @@ namespace
         {
             static const bool off = std::getenv("PS2X_HW_ARENA_FALLBACK") && *std::getenv("PS2X_HW_ARENA_FALLBACK") == '1';
             return off;
+        }
+        static bool arenaPersistent()
+        {
+            static const bool on = !(std::getenv("PS2X_ARENA_PERSISTENT") && *std::getenv("PS2X_ARENA_PERSISTENT") == '0');
+            return on;
+        }
+        static bool litBatchEnabled()
+        {
+            static const bool on = !(std::getenv("PS2X_LIT_BATCH") && *std::getenv("PS2X_LIT_BATCH") == '0');
+            return on;
         }
         static bool indirectEnabled()
         {
@@ -3676,6 +3749,7 @@ namespace
             uint8_t minAlpha = 0;
             bool stochastic = false;
             uint32_t bindlessSlot = 0;
+            TexBacking *backing = nullptr;
         };
 
         ResolvedNonRtTex resolveNonRtTex(uint64_t texKey, bool needBindless)
@@ -3691,6 +3765,7 @@ namespace
                 res.minAlpha = ts->minAlpha;
                 res.stochastic = ts->stochastic;
                 res.bindlessSlot = ts->bindlessSlot;
+                res.backing = ts->backing;
                 return res;
             }
             TexBacking *backing = nullptr;
@@ -3704,6 +3779,7 @@ namespace
                 res.minAlpha = backing->minAlpha;
                 res.stochastic = backing->stochastic;
                 res.bindlessSlot = backing->bindlessSlot;
+                res.backing = backing;
             }
             m_texCache.put({texKey, res.tex, res.minAlpha, res.stochastic, true, res.bindlessSlot, backing});
             return res;
@@ -3774,7 +3850,7 @@ namespace
             }();
             static const bool stochasticLog = std::getenv("PS2X_HW_STOCHASTIC_LOG") != nullptr;
             if (stochasticLog && g_stochastic.load(std::memory_order_relaxed) && s.tme && !s.texIsRt && !plainTexture && tex &&
-                (s.mode == 3u || s.mode == 4u || s.mode == 5u))
+                (s.mode == 3u || s.mode == 4u || s.mode == 5u || s.mode == 6u))
             {
                 static std::unordered_set<uint64_t> seenLog;
                 const uint64_t sig = s.texKey ^ (uint64_t(s.mode) << 40) ^ (uint64_t(s.wms) << 44) ^ (uint64_t(s.wmt) << 46) ^
@@ -3894,7 +3970,7 @@ namespace
                 int vertMinA = -1;
                 if (native)
                 {
-                    if (s.mode == 4u || s.mode == 5u)
+                    if (s.mode == 4u || s.mode == 5u || s.mode == 6u)
                         vertMinA = std::clamp(static_cast<int>(std::floor(native->constants[84])), 0, 255);
                     else if (s.mode == 3u && meshMinVertA >= 0 && native->constants[31] >= 0.0f)
                         vertMinA = std::clamp(static_cast<int>(std::trunc(
@@ -4013,6 +4089,33 @@ namespace
                         pc.fallbackReason = 4u;
                     continue;
                 }
+                if (arenaPersistent() && am.tmplReady && am.tmplTexGen == m_arenaTexGen &&
+                    am.tmplDrawCount == n.drawCount && am.tmplCScaleW == n.constants[31] &&
+                    am.tmplCBiasW == n.constants[35] && am.tmplCClampW == n.constants[39] &&
+                    std::memcmp(&am.tmplState, &n.s, sizeof(HwState)) == 0 &&
+                    (!n.s.tme || (am.tmplBacking && am.tmplBacking->bindlessSlot == am.tmplMeta.texSlot &&
+                                  am.tmplBacking->bindlessSlot != 0u)))
+                {
+                    if (am.tmplBacking)
+                        am.tmplBacking->lastBindlessFrame = m_arenaFrame;
+                    pc.firstIndex = am.tmplMeta.firstIndex;
+                    pc.indexCount = am.tmplMeta.indexCount;
+                    pc.baseVertex = am.tmplMeta.baseVertex;
+                    pc.firstSub = static_cast<uint32_t>(m_preparedArenaSubs.size());
+                    for (uint8_t si = 0; si < am.tmplSubCount; ++si)
+                    {
+                        const ArenaSubTmpl &st = am.tmplSubs[si];
+                        const uint32_t chunkId = m_frameChunkBase + static_cast<uint32_t>(m_batchMetaTmp.size());
+                        render::GpuWorldConstants wc{};
+                        fillWorldConstants(n, st.c, wc);
+                        m_batchMetaTmp.push_back(am.tmplMeta);
+                        m_batchConstTmp.push_back(wc);
+                        m_preparedArenaSubs.push_back({chunkId, am.visSlot, st.blend, st.mask, st.depthOn, st.ztst,
+                                                       st.zwrite, st.sampleMode, st.orderIndependent, st.bc, st.fix});
+                        ++pc.subCount;
+                    }
+                    continue;
+                }
                 ResolvedNonRtTex texInfo;
                 if (n.s.tme)
                 {
@@ -4065,6 +4168,8 @@ namespace
                 pc.baseVertex = static_cast<int32_t>(am.vbOffset);
                 pc.firstSub = static_cast<uint32_t>(m_preparedArenaSubs.size());
 
+                ArenaSubTmpl tmplSubsTmp[2]{};
+                uint8_t tmplSubCountTmp = 0u;
                 const bool twoPassAfail = (ate && n.s.atst != 1u && afail != 0u);
                 auto appendSub = [&](const DrawConstants &subC, GsBlend subB, uint8_t subMask, bool subZWrite) {
                     const uint32_t chunkId = m_frameChunkBase + static_cast<uint32_t>(m_batchMetaTmp.size());
@@ -4085,6 +4190,8 @@ namespace
                                             !(subB.constant && n.s.bc != 0u);
                     m_preparedArenaSubs.push_back(
                         {chunkId, am.visSlot, subB, subMask, depthOn, n.s.ztst, subZWrite, subSample, orderIndep, n.s.bc, n.s.fix});
+                    if (tmplSubCountTmp < 2u)
+                        tmplSubsTmp[tmplSubCountTmp++] = {subC, subB, subMask, depthOn, n.s.ztst, subZWrite, subSample, orderIndep, n.s.bc, n.s.fix};
                     ++pc.subCount;
                 };
 
@@ -4105,6 +4212,21 @@ namespace
                         c.linearIipFgeAte[3] = 0;
                     appendSub(c, b, mask, zwrite);
                 }
+                if (arenaPersistent() && tmplSubCountTmp > 0u)
+                {
+                    am.tmplReady = true;
+                    am.tmplTexGen = m_arenaTexGen;
+                    am.tmplDrawCount = n.drawCount;
+                    am.tmplState = n.s;
+                    am.tmplCScaleW = n.constants[31];
+                    am.tmplCBiasW = n.constants[35];
+                    am.tmplCClampW = n.constants[39];
+                    am.tmplBacking = texInfo.backing;
+                    am.tmplMeta = cm;
+                    am.tmplSubCount = tmplSubCountTmp;
+                    am.tmplSubs[0] = tmplSubsTmp[0];
+                    am.tmplSubs[1] = tmplSubsTmp[1];
+                }
             }
             if (!m_batchMetaTmp.empty())
             {
@@ -4112,10 +4234,52 @@ namespace
                 endPass();
                 if (ensureChunkCapacity(totalNeeded))
                 {
-                    m_dev.updateBufferRegion(*m_chunkMetaBuf, size_t(m_frameChunkBase) * sizeof(render::GpuChunkMeta),
-                                             m_batchMetaTmp.data(), m_batchMetaTmp.size() * sizeof(render::GpuChunkMeta));
-                    m_dev.updateBufferRegion(*m_chunkConstBuf, size_t(m_frameChunkBase) * sizeof(render::GpuWorldConstants),
-                                             m_batchConstTmp.data(), m_batchConstTmp.size() * sizeof(render::GpuWorldConstants));
+                    if (arenaPersistent() && m_gpuChunkMetaShadow.size() >= totalNeeded && m_gpuChunkConstShadow.size() >= totalNeeded)
+                    {
+                        auto uploadDirtySpans = [&](rhi::Buffer &dstBuf, auto &shadowVec, const auto &srcVec) {
+                            using ElemT = typename std::decay_t<decltype(srcVec)>::value_type;
+                            const uint32_t n = static_cast<uint32_t>(srcVec.size());
+                            uint32_t i = 0u;
+                            while (i < n)
+                            {
+                                if (std::memcmp(&shadowVec[m_frameChunkBase + i], &srcVec[i], sizeof(ElemT)) == 0)
+                                {
+                                    ++i;
+                                    continue;
+                                }
+                                uint32_t spanEnd = i + 1u;
+                                uint32_t cleanRun = 0u;
+                                while (spanEnd < n)
+                                {
+                                    if (std::memcmp(&shadowVec[m_frameChunkBase + spanEnd], &srcVec[spanEnd], sizeof(ElemT)) == 0)
+                                    {
+                                        if (++cleanRun > 4u)
+                                            break;
+                                    }
+                                    else
+                                    {
+                                        cleanRun = 0u;
+                                    }
+                                    ++spanEnd;
+                                }
+                                spanEnd -= cleanRun;
+                                const uint32_t cnt = spanEnd - i;
+                                std::memcpy(&shadowVec[m_frameChunkBase + i], &srcVec[i], size_t(cnt) * sizeof(ElemT));
+                                m_dev.updateBufferRegion(dstBuf, size_t(m_frameChunkBase + i) * sizeof(ElemT), &srcVec[i],
+                                                         size_t(cnt) * sizeof(ElemT));
+                                i = spanEnd + cleanRun;
+                            }
+                        };
+                        uploadDirtySpans(*m_chunkMetaBuf, m_gpuChunkMetaShadow, m_batchMetaTmp);
+                        uploadDirtySpans(*m_chunkConstBuf, m_gpuChunkConstShadow, m_batchConstTmp);
+                    }
+                    else
+                    {
+                        m_dev.updateBufferRegion(*m_chunkMetaBuf, size_t(m_frameChunkBase) * sizeof(render::GpuChunkMeta),
+                                                 m_batchMetaTmp.data(), m_batchMetaTmp.size() * sizeof(render::GpuChunkMeta));
+                        m_dev.updateBufferRegion(*m_chunkConstBuf, size_t(m_frameChunkBase) * sizeof(render::GpuWorldConstants),
+                                                 m_batchConstTmp.data(), m_batchConstTmp.size() * sizeof(render::GpuWorldConstants));
+                    }
                     m_frameWorldConsts.insert(m_frameWorldConsts.end(), m_batchConstTmp.begin(), m_batchConstTmp.end());
                     m_frameChunkBase = totalNeeded;
                 }
@@ -4880,7 +5044,7 @@ namespace
                 if (native)
                     m_dev.setConstants(1, *m_worldCb);
                 m_dev.setTexture(0, tex, hwSampler);
-                if (native && native->instanceCount) // [gta-recomp] one draw for all its instances (vs_lit_inst)
+                if (native && native->instanceCount && s.mode == 5u) // [gta-recomp] one draw for all its instances (vs_lit_inst)
                     m_dev.drawInstanced(count, native->instanceCount, first);
                 else
                     m_dev.draw(count, first);
@@ -4962,6 +5126,21 @@ namespace
         std::unique_ptr<rhi::Buffer> m_vb, m_drawCb, m_quadCb, m_worldCb;
         std::unique_ptr<rhi::Buffer> m_instanceCb; // [gta-recomp] an instanced native draw's rows (gs_draw.hlsl b2)
         ConstShadow m_drawCbLast, m_worldCbLast; // [gta-recomp] updateConstants: what the two buffers hold
+        std::vector<uint8_t> m_instanceCbLast;
+        bool m_instanceCbValid = false;
+
+        void updateInstanceCb(const float *data, size_t floats)
+        {
+            const size_t bytes = floats * sizeof(float);
+            if (m_instanceCbValid && m_instanceCbLast.size() == bytes &&
+                std::memcmp(m_instanceCbLast.data(), data, bytes) == 0)
+                return;
+            m_dev.updateBuffer(*m_instanceCb, data, bytes);
+            m_dev.setConstants(2, *m_instanceCb);
+            m_instanceCbLast.resize(bytes);
+            std::memcpy(m_instanceCbLast.data(), data, bytes);
+            m_instanceCbValid = true;
+        }
         struct PipeSlot
         {
             uint64_t key = 0;
@@ -5049,6 +5228,7 @@ namespace
         {
             m_drawCbLast.valid = false;
             m_worldCbLast.valid = false;
+            m_instanceCbValid = false;
             m_lastHudSceneFbp = ~0u;
             invalidateTargetCache();
         }
@@ -5236,6 +5416,8 @@ namespace
             m_chunkMetaBuf = std::move(newMetaBuf);
             m_chunkConstBuf = std::move(newConstBuf);
             m_chunkCap = newCap;
+            m_gpuChunkMetaShadow.resize(newCap);
+            m_gpuChunkConstShadow.resize(newCap);
             return true;
         }
 
@@ -5481,7 +5663,10 @@ namespace
                 }
             }
             if (retiredAny)
+            {
                 m_texCache.clear();
+                ++m_arenaTexGen;
+            }
         }
 
         void logArenaStatsIfEnabled()
@@ -5538,6 +5723,7 @@ namespace
         uint32_t m_activeBindlessCount = 0;
         render::ArenaFreeList m_vbAlloc, m_ibAlloc, m_visAlloc;
         uint64_t m_arenaFrame = 0;
+        uint64_t m_arenaTexGen = 0;
         uint32_t m_frameChunkBase = 0;
         size_t m_arenaBatchPreparedUntil = 0;
         uint64_t m_arenaDrawsExecuted = 0, m_indirectBatches = 0, m_indirectCalls = 0, m_indirectSubs = 0;
@@ -5545,8 +5731,131 @@ namespace
         uint64_t m_arenaFallbackByReason[8]{};
         uint64_t m_arenaFallbackTexNull = 0, m_arenaFallbackBindlessFull = 0;
         std::unordered_map<uint64_t, ArenaMesh> m_arenaMeshes;
-        std::vector<render::GpuChunkMeta> m_batchMetaTmp;
-        std::vector<render::GpuWorldConstants> m_batchConstTmp, m_frameWorldConsts;
+        std::vector<render::GpuChunkMeta> m_batchMetaTmp, m_gpuChunkMetaShadow;
+        std::vector<render::GpuWorldConstants> m_batchConstTmp, m_frameWorldConsts, m_gpuChunkConstShadow;
+        struct LitBatchCmd
+        {
+            bool skip = false;
+            uint32_t instOffset = 0;
+            uint32_t instCount = 0;
+        };
+        std::vector<LitBatchCmd> m_litBatchCmds;
+        std::vector<float> m_litBatchInstances;
+
+        void prepareLitBatches(const Frame &f)
+        {
+            m_litBatchCmds.clear();
+            m_litBatchInstances.clear();
+            if (!litBatchEnabled() || f.nativeDraws.empty())
+                return;
+            m_litBatchCmds.resize(f.nativeDraws.size());
+
+            auto isBatchableLit = [&](uint32_t drawIdx) -> bool {
+                const NativeDrawCmd &n = f.nativeDraws[drawIdx];
+                return n.kind == GSNativeDraw::VcsLit && !n.transient && n.instanceCount == 0u && n.drawCount > 0u &&
+                       n.s.mode == 4u && m_meshes.find(n.meshKey) != m_meshes.end();
+            };
+            auto isOpaqueLit = [&](uint32_t drawIdx) -> bool {
+                const NativeDrawCmd &n = f.nativeDraws[drawIdx];
+                return !n.s.abe && !n.s.ate && n.s.zte && !n.s.zmsk && isBatchableLit(drawIdx);
+            };
+            auto appendInstRows = [&](const NativeDrawCmd &n) {
+                const float *c = n.constants;
+                m_litBatchInstances.insert(m_litBatchInstances.end(), c + 0, c + 16);
+                m_litBatchInstances.insert(m_litBatchInstances.end(), c + 32, c + 48);
+                m_litBatchInstances.insert(m_litBatchInstances.end(), c + 48, c + 60);
+            };
+            auto sharedConstsMatch = [](const NativeDrawCmd &a, const NativeDrawCmd &b) -> bool {
+                return std::memcmp(a.constants + 16, b.constants + 16, 16 * sizeof(float)) == 0 &&
+                       std::memcmp(a.constants + 60, b.constants + 60, 28 * sizeof(float)) == 0 &&
+                       std::memcmp(a.constants + 124, b.constants + 124, 4 * sizeof(float)) == 0;
+            };
+
+            size_t i = 0;
+            while (i < f.cmds.size())
+            {
+                if (f.cmds[i].type != CmdType::NativeDraw || !isBatchableLit(f.cmds[i].index))
+                {
+                    ++i;
+                    continue;
+                }
+                if (isOpaqueLit(f.cmds[i].index))
+                {
+                    size_t runEnd = i + 1;
+                    while (runEnd < f.cmds.size() && f.cmds[runEnd].type == CmdType::NativeDraw &&
+                           isOpaqueLit(f.cmds[runEnd].index))
+                        ++runEnd;
+                    for (size_t a = i; a < runEnd; ++a)
+                    {
+                        const uint32_t firstIdx = f.cmds[a].index;
+                        if (m_litBatchCmds[firstIdx].skip)
+                            continue;
+                        const NativeDrawCmd &first = f.nativeDraws[firstIdx];
+                        static thread_local std::vector<uint32_t> groupIndices;
+                        groupIndices.clear();
+                        groupIndices.push_back(firstIdx);
+                        for (size_t b = a + 1; b < runEnd && groupIndices.size() < GSNativeDraw::kMaxInstances; ++b)
+                        {
+                            const uint32_t curIdx = f.cmds[b].index;
+                            if (m_litBatchCmds[curIdx].skip)
+                                continue;
+                            const NativeDrawCmd &cur = f.nativeDraws[curIdx];
+                            if (cur.meshKey == first.meshKey && cur.drawCount == first.drawCount &&
+                                std::memcmp(&cur.s, &first.s, sizeof(HwState)) == 0 && sharedConstsMatch(cur, first))
+                            {
+                                groupIndices.push_back(curIdx);
+                            }
+                        }
+                        if (groupIndices.size() >= 2u)
+                        {
+                            const uint32_t offset = static_cast<uint32_t>(m_litBatchInstances.size());
+                            for (size_t g = 0; g < groupIndices.size(); ++g)
+                            {
+                                const uint32_t idx = groupIndices[g];
+                                appendInstRows(f.nativeDraws[idx]);
+                                if (g > 0)
+                                    m_litBatchCmds[idx].skip = true;
+                            }
+                            m_litBatchCmds[firstIdx].instOffset = offset;
+                            m_litBatchCmds[firstIdx].instCount = static_cast<uint32_t>(groupIndices.size());
+                        }
+                    }
+                    i = runEnd;
+                    continue;
+                }
+                const uint32_t firstIdx = f.cmds[i].index;
+                const NativeDrawCmd &first = f.nativeDraws[firstIdx];
+                size_t j = i + 1;
+                while (j < f.cmds.size() && (j - i) < GSNativeDraw::kMaxInstances)
+                {
+                    if (f.cmds[j].type != CmdType::NativeDraw)
+                        break;
+                    const uint32_t curIdx = f.cmds[j].index;
+                    if (!isBatchableLit(curIdx))
+                        break;
+                    const NativeDrawCmd &cur = f.nativeDraws[curIdx];
+                    if (cur.meshKey != first.meshKey || cur.drawCount != first.drawCount ||
+                        std::memcmp(&cur.s, &first.s, sizeof(HwState)) != 0 || !sharedConstsMatch(cur, first))
+                        break;
+                    ++j;
+                }
+                const uint32_t count = static_cast<uint32_t>(j - i);
+                if (count >= 2u)
+                {
+                    const uint32_t offset = static_cast<uint32_t>(m_litBatchInstances.size());
+                    for (size_t k = i; k < j; ++k)
+                    {
+                        const uint32_t idx = f.cmds[k].index;
+                        appendInstRows(f.nativeDraws[idx]);
+                        if (k > i)
+                            m_litBatchCmds[idx].skip = true;
+                    }
+                    m_litBatchCmds[firstIdx].instOffset = offset;
+                    m_litBatchCmds[firstIdx].instCount = count;
+                }
+                i = j;
+            }
+        }
         std::vector<PreparedArenaCmd> m_preparedArenaCmds;
         std::vector<ArenaSubDraw> m_preparedArenaSubs;
         std::unique_ptr<rhi::Sampler> m_linearClampRepeat, m_linearRepeatClamp;
@@ -8129,9 +8438,13 @@ namespace
         // [gta-recomp] packet-level HLE: a draw the GPU transforms (see GSNativeDraw)
         bool AcceptsNative(const GSNativeDraw &draw) const override
         {
-            return (draw.kind == GSNativeDraw::VcsWorld || draw.kind == GSNativeDraw::VcsLit) && draw.drawCount && draw.vertexCount &&
-                   draw.constantCount <= 124u &&
-                   (!draw.instanceCount || (draw.kind == GSNativeDraw::VcsLit && draw.instanceCount <= GSNativeDraw::kMaxInstances));
+            const bool validKind = (draw.kind == GSNativeDraw::VcsWorld || draw.kind == GSNativeDraw::VcsLit ||
+                                    draw.kind == GSNativeDraw::VcsSkinned);
+            const bool validInst =
+                (draw.kind == GSNativeDraw::VcsSkinned)
+                    ? (draw.instanceCount > 0u && draw.instanceCount <= GSNativeDraw::kMaxSkinBones)
+                    : (!draw.instanceCount || (draw.kind == GSNativeDraw::VcsLit && draw.instanceCount <= GSNativeDraw::kMaxInstances));
+            return validKind && draw.drawCount && draw.vertexCount && draw.constantCount <= 124u && validInst;
         }
 
         bool HasCachedMesh(uint64_t meshKey) const override
@@ -8148,7 +8461,9 @@ namespace
             HwState s{};
             if (!buildState(batch, s))
                 return true; // ZTST NEVER: nothing drawn
-            s.mode = draw.kind == GSNativeDraw::VcsLit ? (draw.instanceCount ? 5 : 4) : 3; // native strip kinds (pipeline / merge key only)
+            s.mode = (draw.kind == GSNativeDraw::VcsSkinned) ? 6
+                   : (draw.kind == GSNativeDraw::VcsLit)     ? (draw.instanceCount ? 5 : 4)
+                                                             : 3; // native strip kinds (pipeline / merge key only)
             if (s.zte && s.ztst != 1u && s.zbp != s.fbp)
             {
                 DepthInfo &di = ensureDepthBuffer(s.zbp);
@@ -8171,12 +8486,14 @@ namespace
             nd.instanceFirst = 0;
             nd.instanceCount = 0;
             std::memcpy(nd.constants, draw.constants, sizeof(float) * draw.constantCount);
-            if (draw.instanceCount && draw.instances) // [gta-recomp] the instances' rows, for the draw's execution
+            if (draw.instanceCount && draw.instances) // [gta-recomp] the instances' or skin bones' rows
             {
                 nd.instanceFirst = static_cast<uint32_t>(f.nativeInstances.size());
                 nd.instanceCount = draw.instanceCount;
+                const size_t strideFloats =
+                    (draw.kind == GSNativeDraw::VcsSkinned) ? 16u : GSNativeDraw::kInstanceFloats;
                 f.nativeInstances.insert(f.nativeInstances.end(), draw.instances,
-                                         draw.instances + size_t(draw.instanceCount) * GSNativeDraw::kInstanceFloats);
+                                         draw.instances + size_t(draw.instanceCount) * strideFloats);
             }
             const float zs = (s.zpsm == GS_PSM_Z32) ? (1.0f / 4294967296.0f)
                            : (s.zpsm == GS_PSM_Z16 || s.zpsm == GS_PSM_Z16S) ? (1.0f / 65536.0f)
@@ -8221,7 +8538,7 @@ namespace
                 const auto *bytes = static_cast<const uint8_t *>(draw.vertices);
                 f.nativeBytes.insert(f.nativeBytes.end(), bytes, bytes + size_t(draw.vertexStride) * draw.vertexCount);
             }
-            else if (nativeMerge())
+            else if (nativeMerge() && !draw.instanceCount)
             {
                 const uint32_t nslot = ps2_upload_cache::t_activeNativeSlot;
                 if (nslot != UINT32_MAX)

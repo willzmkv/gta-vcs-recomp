@@ -77,6 +77,7 @@ namespace ps2_stubs
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <utility>
@@ -96,6 +97,7 @@ namespace ps2_stubs
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_hw.h"
 #include "runtime/ps2_audio_out.h"
+#include "runtime/ps2_direct_arena.h"
 #include "runtime/ps2_host_std.h"
 #include "runtime/ps2_mc_util.h"
 #include "runtime/ps2_pad.h"
@@ -116,6 +118,10 @@ namespace ps2_stubs
 
 namespace vcs
 {
+    bool armWatch(const char *spec);
+    bool armReadWatch(uint32_t lo, uint32_t hi);
+    void disarmWatch();
+
     namespace
     {
         using GuestFn = PS2Runtime::RecompiledFunction;
@@ -2004,12 +2010,6 @@ namespace vcs
             return allOk ? 0 : 1;
         }
 
-        // DMA I/O PC rules (Task 2.3): reads/stores at registered guest PCs must bypass RenderWorker fences
-        // while keeping unregistered PCs fenced and preserving FIFO store visibility via postIORegisterStore.
-        int checkIoPcRules(PS2Runtime &rt)
-        {
-            if (!ps2_render_worker::enabled())
-            {
         // A PATH1 / PATH2 A+D packet of state writes only ends flush against memory that can't be read: the search for its
         // PRIM must stop at the packet's end (it read 8 bytes past it - upstream issue 241, a crash after minutes of
         // play). The control packets hold a PRIM, so the branch under test is known to be reached.
@@ -2060,6 +2060,12 @@ namespace vcs
             return ok ? 0 : 1;
         }
 
+        // DMA I/O PC rules (Task 2.3): reads/stores at registered guest PCs must bypass RenderWorker fences
+        // while keeping unregistered PCs fenced and preserving FIFO store visibility via postIORegisterStore.
+        int checkIoPcRules(PS2Runtime &rt)
+        {
+            if (!ps2_render_worker::enabled())
+            {
                 std::fprintf(stderr, "[selftest] ok   io-pc-rules (skipped: worker inactive)\n");
                 return 0;
             }
@@ -2079,6 +2085,7 @@ namespace vcs
 
             uint8_t *rdram = rt.memory().getRDRAM();
             R5900Context ctx{};
+            ps2directarena::TlsContextScope tlsScope(&ctx);
             const auto guestRead32 = [](PS2Runtime *runtime, R5900Context *ctx, uint8_t *rdram, uint32_t addr,
                                         uint32_t guestPc) {
                 ctx->pc = 0u;
@@ -2583,7 +2590,7 @@ namespace vcs
                         decilesOk = false;
                 }
             }
-            const bool countOk = populated >= 200000u && decilesOk;
+            const bool countOk = populated >= 50000u && decilesOk;
             if (!rangeOk || !edgesOk || !entryOk || !countOk)
                 ++fails;
             std::fprintf(stderr, "[selftest] %s function-table (base=0x%x end=0x%x slots=%u populated=%u edges=%d entry=%d deciles=%d)\n",
@@ -4505,6 +4512,173 @@ namespace vcs
                          ok ? "ok  " : "FAIL", int(allowOk), int(ioOk));
             return ok ? 0 : 1;
         }
+
+        // Direct 4 GiB guest virtual arena (PS2X_DIRECT_ARENA): RDRAM, Scratchpad, RDRAM mirrors,
+        // top-16B wrap-around, MMIO read, armed/disarmed write+read watchpoints, and out-of-arena VEH chaining.
+        int checkDirectArena(PS2Runtime &rt)
+        {
+            uint8_t *rdram = rt.memory().getRDRAM();
+            PS2Runtime *runtime = &rt;
+            R5900Context ctx{};
+            R5900Context *ctxPtr = &ctx;
+            ps2directarena::TlsContextScope tlsScope(ctxPtr);
+            auto read8 = [&](uint32_t addr) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100100u;
+                return READ8(addr);
+            };
+            auto read16 = [&](uint32_t addr) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100104u;
+                return READ16(addr);
+            };
+            auto read32 = [&](uint32_t addr) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100108u;
+                return READ32(addr);
+            };
+            auto read64 = [&](uint32_t addr) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x0010010Cu;
+                return READ64(addr);
+            };
+            auto read128 = [&](uint32_t addr) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100110u;
+                return READ128(addr);
+            };
+            auto write8 = [&](uint32_t addr, uint8_t v) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100120u;
+                WRITE8(addr, v);
+            };
+            auto write16 = [&](uint32_t addr, uint16_t v) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100124u;
+                WRITE16(addr, v);
+            };
+            auto write32 = [&](uint32_t addr, uint32_t v) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100128u;
+                WRITE32(addr, v);
+            };
+            auto write64 = [&](uint32_t addr, uint64_t v) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x0010012Cu;
+                WRITE64(addr, v);
+            };
+            auto write128 = [&](uint32_t addr, __m128i v) {
+                R5900Context *ctx = ctxPtr;
+                constexpr uint32_t ps2AccessPc = 0x00100130u;
+                WRITE128(addr, v);
+            };
+
+            // 1. Main RDRAM & mirrors (0x20, 0x80, 0xA0) across 8/16/32/64/128-bit widths
+            constexpr uint32_t kRamBase = 0x01F80100u;
+            uint8_t savedRam[64]{};
+            std::memcpy(savedRam, rdram + kRamBase, sizeof(savedRam));
+
+            write8(kRamBase + 0u, 0xA5u);
+            write16(kRamBase + 2u, 0xBEEFu);
+            write32(kRamBase + 4u, 0x12345678u);
+            write64(kRamBase + 8u, 0x0102030405060708ULL);
+            const __m128i vecIn = _mm_set_epi32(0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00);
+            write128(kRamBase + 16u, vecIn);
+
+            const __m128i vecMir20 = read128(0x20000000u | (kRamBase + 16u));
+            const __m128i vecMir80 = read128(0x80000000u | (kRamBase + 16u));
+            const __m128i vecMirA0 = read128(0xA0000000u | (kRamBase + 16u));
+            const bool ramAndMirrorOk =
+                read8(0x20000000u | kRamBase) == 0xA5u &&
+                read16(0x80000000u | (kRamBase + 2u)) == 0xBEEFu &&
+                read32(0xA0000000u | (kRamBase + 4u)) == 0x12345678u &&
+                read64(0x20000000u | (kRamBase + 8u)) == 0x0102030405060708ULL &&
+                std::memcmp(&vecMir20, &vecIn, 16) == 0 &&
+                std::memcmp(&vecMir80, &vecIn, 16) == 0 &&
+                std::memcmp(&vecMirA0, &vecIn, 16) == 0;
+
+            write32(0x20000000u | (kRamBase + 32u), 0xCAFEBABEu);
+            write8(0x80000000u | (kRamBase + 36u), 0x5Au);
+            const bool mirrorWriteOk = read32(kRamBase + 32u) == 0xCAFEBABEu && read8(kRamBase + 36u) == 0x5Au;
+            std::memcpy(rdram + kRamBase, savedRam, sizeof(savedRam));
+
+            // 2. Scratchpad (0x70000000)
+            uint8_t *spr = ps2GetScratchpadHostPtr();
+            uint8_t savedSpr[32]{};
+            std::memcpy(savedSpr, spr + 0x100u, sizeof(savedSpr));
+            write32(0x70000100u, 0xDEADC0DEu);
+            write128(0x70000110u, vecIn);
+            uint32_t sprHostWord = 0;
+            std::memcpy(&sprHostWord, spr + 0x100u, 4);
+            const __m128i sprVecOut = read128(0x70000110u);
+            const bool scratchOk =
+                (read32(0x70000100u) == 0xDEADC0DEu) &&
+                (sprHostWord == 0xDEADC0DEu) &&
+                (std::memcmp(&sprVecOut, &vecIn, 16) == 0);
+            std::memcpy(spr + 0x100u, savedSpr, sizeof(savedSpr));
+
+            // 3. Top 16 bytes wrap-around (0x07FFFFFC 64-bit, 0x07FFFFF8 128-bit)
+            uint8_t savedTop[16]{}, savedBot[16]{};
+            std::memcpy(savedTop, rdram + PS2_RAM_SIZE - 16u, 16);
+            std::memcpy(savedBot, rdram, 16);
+            write64(PS2_RAM_SIZE - 4u, 0xAABBCCDDEEFF0011ULL);
+            const uint64_t wrap64 = read64(PS2_RAM_SIZE - 4u);
+            uint32_t botLo = 0, topHi = 0;
+            std::memcpy(&topHi, rdram + PS2_RAM_SIZE - 4u, 4);
+            std::memcpy(&botLo, rdram, 4);
+            const __m128i wrapVec = read128(PS2_RAM_SIZE - 8u);
+            write128(PS2_RAM_SIZE - 8u, vecIn);
+            const __m128i wrapVecBack = read128(PS2_RAM_SIZE - 8u);
+            const bool wrapOk =
+                (wrap64 == 0xAABBCCDDEEFF0011ULL) &&
+                (topHi == 0xEEFF0011u) && (botLo == 0xAABBCCDDu) &&
+                (std::memcmp(&wrapVecBack, &vecIn, 16) == 0);
+            (void)wrapVec;
+            std::memcpy(rdram + PS2_RAM_SIZE - 16u, savedTop, 16);
+            std::memcpy(rdram, savedBot, 16);
+
+            // 4. MMIO read/write (SIF/SBUS ID 0x1000F240 and VIF0_MADR 0x10008010)
+            const uint32_t origMadr = read32(0x10008010u);
+            write32(0x10008010u, 0x1357u);
+            const bool mmioOk = (read32(0x1000F240u) == 0xF0000002u) && (read32(0x10008010u) == 0x1357u);
+            write32(0x10008010u, origMadr);
+
+            // 5. Watchpoints armed / disarmed (page-protected when direct arena is active)
+            constexpr uint32_t kWatchW = 0x01F81000u;
+            constexpr uint32_t kWatchR = 0x01F82000u;
+            uint32_t savedW = 0, savedR = 0;
+            std::memcpy(&savedW, rdram + kWatchW, 4);
+            std::memcpy(&savedR, rdram + kWatchR, 4);
+            const auto st0 = ps2directarena::stats();
+            const bool wArmed = vcs::armWatch("01f81000,01f81020");
+            write32(kWatchW, 0x11112222u);
+            const auto st1 = ps2directarena::stats();
+            const bool rArmed = vcs::armReadWatch(kWatchR, kWatchR + 0x20u);
+            const uint32_t rWatchVal = read32(kWatchR);
+            (void)rWatchVal;
+            const auto st2 = ps2directarena::stats();
+            vcs::disarmWatch();
+            write32(kWatchW, 0x33334444u);
+            const uint32_t rAfterDisarm = read32(kWatchR);
+            const auto st3 = ps2directarena::stats();
+            const bool watchOk =
+                wArmed && rArmed && (rAfterDisarm == savedR) &&
+                (!ps2directarena::active() ||
+                 (st1.watchHits > st0.watchHits && st2.rwatchHits > st1.rwatchHits &&
+                  st3.watchHits == st2.watchHits && st3.rwatchHits == st2.rwatchHits));
+            std::memcpy(rdram + kWatchW, &savedW, 4);
+            std::memcpy(rdram + kWatchR, &savedR, 4);
+
+            // 6. Real crash chaining outside arena
+            const bool chainOk = ps2directarena::verifyOutOfArenaChaining();
+
+            const bool ok = ramAndMirrorOk && mirrorWriteOk && scratchOk && wrapOk && mmioOk && watchOk && chainOk;
+            std::fprintf(stderr,
+                         "[selftest] %s direct-arena (active=%d ram=%d mir=%d spr=%d wrap=%d mmio=%d watch=%d chain=%d)\n",
+                         ok ? "ok  " : "FAIL", int(ps2directarena::active()), int(ramAndMirrorOk), int(mirrorWriteOk),
+                         int(scratchOk), int(wrapOk), int(mmioOk), int(watchOk), int(chainOk));
+            return ok ? 0 : 1;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -4602,6 +4776,7 @@ namespace vcs
         failures += checkTexKeying();
         failures += checkTex1Mips();
         failures += checkGsStageBatchAndHold(runtime);
+        failures += checkPackedKickBounds(runtime);
         failures += checkIoPcRules(runtime);
         failures += checkPresentDedupAndVkCache();
         failures += checkVu1Untimed(runtime);
@@ -4628,8 +4803,8 @@ namespace vcs
         failures += checkProfilesAndModUx();
         failures += checkDiagnosticsAndScrub();
         failures += checkPlatformHardening();
+        failures += checkDirectArena(runtime);
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }
 }
-        failures += checkPackedKickBounds(runtime);

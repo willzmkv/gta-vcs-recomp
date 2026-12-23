@@ -2854,6 +2854,227 @@ namespace
         if (!litPacket(c, lp))
             return false;
         ++g_nativeLit.packets;
+
+        // PS2X_GPU_SKIN=1: off by default - no gain measured (38 % more draws), and the skinned positions are not
+        // written back to VU memory as skin()'s are below (DECISIONS.md 2026-12-23)
+        static const bool gpuSkin = std::getenv("PS2X_GPU_SKIN") && *std::getenv("PS2X_GPU_SKIN") == '1';
+        static const bool skinVerify = std::getenv("VCS_SKIN_VERIFY") != nullptr;
+        static const bool hleVerify = std::getenv("PS2X_HLE_VERIFY") != nullptr;
+
+        vcs::distant::Proxies px;
+        const bool proxies = vcs::distant::workerProxies(px); // DISTANT_LIFE.md: a template ped's walkers
+
+        auto fillLitConstants = [&](GSNativeDraw &d) {
+            float *k = d.constants;
+            for (int r = 0; r < 4; ++r)
+                putRow(k + r * 4, loadF(vu, 28 + r));
+            const float inv255 = bitsToFloat(0x3B808081u);
+            for (int r = 0; r < 3; ++r)
+            {
+                Vec4 row = loadF(vu, 44 + r);
+                for (int l = 0; l < 3; ++l)
+                    row.v[l] *= inv255;
+                row.v[3] = 0.0f;
+                putRow(k + 16 + r * 4, row);
+            }
+            const Vec4 fog = loadF(vu, 53);
+            k[28] = (loadI(vu, 52).v[1] & 2) ? 1.0f : 0.0f;
+            k[29] = fog.v[2];
+            k[30] = fog.v[3];
+            for (int r = 0; r < 4; ++r)
+                putRow(k + 32 + r * 4, loadF(vu, 24 + r));
+            const LitLights L = litLights(vu);
+            for (int r = 0; r < 3; ++r)
+                putRow(k + 48 + r * 4, L.dir[r]);
+            for (int r = 0; r < 4; ++r)
+                putRow(k + 60 + r * 4, L.col[r]);
+            putRow(k + 76, L.ambient);
+            putRow(k + 80, L.clamp);
+            k[84] = static_cast<float>(L.alpha);
+            d.constantCount = 88;
+        };
+
+        const IVec4 tag = loadI(vu, 49);
+        const uint64_t tagLo = uint64_t(uint32_t(tag.v[0])) | (uint64_t(uint32_t(tag.v[1])) << 32);
+        const uint32_t prim = static_cast<uint32_t>((tagLo >> 47) & 0x7FFu);
+
+        if (gpuSkin && !proxies && !hleVerify && lp.count > 0u)
+        {
+            const uint32_t mask = static_cast<uint32_t>(loadI(vu, 0xA8).v[1]);
+            const Vec4 scale = loadF(vu, 42);
+            const Vec4 offset = loadF(vu, 43);
+            uint64_t key = 0x534B494Eull ^ uint64_t(lp.count) ^ (uint64_t(lp.nloop) << 32) ^ (uint64_t(mask) << 16);
+            for (int q = 0; q < 3; ++q)
+            {
+                uint32_t sBits = 0u, oBits = 0u;
+                std::memcpy(&sBits, &scale.v[q], 4);
+                std::memcpy(&oBits, &offset.v[q], 4);
+                key = (key ^ sBits) * 0x100000001B3ull;
+                key = (key ^ oBits) * 0x100000001B3ull;
+            }
+            key = hashQwords3(vu, lp.posBase, lp.count, key);
+            key = hashQwords3(vu, lp.uvBase, lp.count, key);
+            key = hashQwords3(vu, lp.nrmBase, lp.count, key);
+            key = hashQwords(vu, lp.wBase, lp.count, key);
+
+            struct BoneMetaEntry
+            {
+                uint64_t key = 0;
+                uint16_t boneCount = 0;
+                bool valid = false;
+            };
+            static constexpr size_t kBoneCacheSize = 4096u;
+            static thread_local std::vector<BoneMetaEntry> boneCache(kBoneCacheSize);
+            BoneMetaEntry &bce = boneCache[(key ^ (key >> 17)) & (kBoneCacheSize - 1u)];
+
+            uint32_t boneCount = 0u;
+            bool skinMetaValid = false;
+            if (bce.key == key && bce.boneCount > 0u)
+            {
+                skinMetaValid = bce.valid;
+                boneCount = bce.boneCount;
+            }
+            else
+            {
+                skinMetaValid = true;
+                uint32_t maxBone = 0u;
+                for (uint32_t i = 0; i < lp.count && skinMetaValid; ++i)
+                {
+                    const IVec4 wi = loadI(vu, lp.wBase + i);
+                    const Vec4 w = loadF(vu, lp.wBase + i);
+                    for (int bi = 0; bi < 4; ++bi)
+                    {
+                        if (bi > 0 && w.v[bi] == 0.0f)
+                            continue;
+                        const uint32_t boneOff = static_cast<uint32_t>(wi.v[bi]) & mask;
+                        const uint32_t bIdx = boneOff >> 2u;
+                        if ((boneOff & 3u) != 0u || bIdx >= GSNativeDraw::kMaxSkinBones ||
+                            (0xA9u + (bIdx + 1u) * 4u) > kQwords)
+                        {
+                            skinMetaValid = false;
+                            break;
+                        }
+                        if (bIdx > maxBone)
+                            maxBone = bIdx;
+                    }
+                }
+                boneCount = maxBone + 1u;
+                bce.key = key;
+                bce.boneCount = static_cast<uint16_t>(boneCount);
+                bce.valid = skinMetaValid;
+            }
+
+            if (skinMetaValid && boneCount > 0u && boneCount <= GSNativeDraw::kMaxSkinBones)
+            {
+                if (skinVerify)
+                {
+                    skin(vu, lp);
+                    static uint64_t gpuSkinChecked = 0u, gpuSkinDiff = 0u;
+                    bool diff = false;
+                    for (uint32_t i = 0; i < lp.count && !diff; ++i)
+                    {
+                        const IVec4 piI = loadI(vu, lp.posBase + i), niI = loadI(vu, lp.nrmBase + i);
+                        const IVec4 wi = loadI(vu, lp.wBase + i);
+                        const Vec4 w = loadF(vu, lp.wBase + i);
+                        float px3[3]{float(piI.v[0]) * scale.v[0] + offset.v[0],
+                                     float(piI.v[1]) * scale.v[1] + offset.v[1],
+                                     float(piI.v[2]) * scale.v[2] + offset.v[2]};
+                        float nx3[3]{float(niI.v[0]) / 128.0f, float(niI.v[1]) / 128.0f, float(niI.v[2]) / 128.0f};
+                        float outP[3]{0.0f, 0.0f, 0.0f}, outN[3]{0.0f, 0.0f, 0.0f};
+                        for (int bi = 0; bi < 4; ++bi)
+                        {
+                            const uint32_t b = (bi > 0 && w.v[bi] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[bi]) & mask) >> 2u);
+                            const uint32_t at = 0xA9u + b * 4u;
+                            const Vec4 r0 = loadF(vu, at), r1 = loadF(vu, at + 1u), r2 = loadF(vu, at + 2u), r3 = loadF(vu, at + 3u);
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                const float tk = r0.v[k] * px3[0] + r1.v[k] * px3[1] + r2.v[k] * px3[2] + r3.v[k];
+                                outP[k] += tk * w.v[bi];
+                                if (bi == 0)
+                                    outN[k] = r0.v[k] * nx3[0] + r1.v[k] * nx3[1] + r2.v[k] * nx3[2];
+                            }
+                        }
+                        for (int k = 0; k < 3; ++k)
+                            if (std::abs(outP[k] - lp.pos[i][k]) > 1e-3f || std::abs(outN[k] - lp.nrm[i][k]) > 1e-3f)
+                                diff = true;
+                    }
+                    ++gpuSkinChecked;
+                    if (diff)
+                        ++gpuSkinDiff;
+                    if ((gpuSkinChecked & 0x3FFFu) == 0u)
+                        std::fprintf(stderr, "[gpu-skin] verify: %llu packets, %llu differ\n",
+                                     static_cast<unsigned long long>(gpuSkinChecked),
+                                     static_cast<unsigned long long>(gpuSkinDiff));
+                }
+
+                static thread_local std::vector<float> bonePalette;
+                bonePalette.resize(size_t(boneCount) * 16u);
+                std::memcpy(bonePalette.data(), vu + 0xA9u * 16u, size_t(boneCount) * 64u);
+
+                GSNativeDraw d;
+                d.kind = GSNativeDraw::VcsSkinned;
+                d.transient = false;
+                d.meshKey = key;
+                d.vertexStride = 56;
+                d.vertexCount = lp.count;
+                d.drawCount = lp.nloop;
+                d.instances = bonePalette.data();
+                d.instanceCount = boneCount;
+                fillLitConstants(d);
+
+                static thread_local std::vector<uint8_t> skinnedVerts;
+                if (ps2hle::gs()->hasCachedNative(d))
+                {
+                    d.vertices = nullptr;
+                }
+                else
+                {
+                    skinnedVerts.resize(size_t(lp.count) * 56u);
+                    const __m128 vScale = _mm_set_ps(0.0f, scale.v[2], scale.v[1], scale.v[0]);
+                    const __m128 vOffset = _mm_set_ps(0.0f, offset.v[2], offset.v[1], offset.v[0]);
+                    const __m128 vInv128 = _mm_set1_ps(bitsToFloat(0x3C000000u));
+                    for (uint32_t i = 0; i < lp.count; ++i)
+                    {
+                        uint8_t *dst = skinnedVerts.data() + size_t(i) * 56u;
+                        float *vf = reinterpret_cast<float *>(dst);
+                        const __m128i pi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.posBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128i uvi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.uvBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128i ni = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.nrmBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128 p = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(pi), vScale), vOffset);
+                        const __m128 uvf = _mm_cvtepi32_ps(uvi);
+                        const __m128 nrmf = _mm_mul_ps(_mm_cvtepi32_ps(ni), vInv128);
+                        float tmp4[4];
+                        _mm_storeu_ps(tmp4, p);
+                        std::memcpy(vf + 0, tmp4, 12);
+                        _mm_storeu_ps(tmp4, uvf);
+                        std::memcpy(vf + 3, tmp4, 12);
+                        _mm_storeu_ps(tmp4, nrmf);
+                        std::memcpy(vf + 6, tmp4, 12);
+
+                        const Vec4 w = loadF(vu, lp.wBase + i);
+                        const IVec4 wi = loadI(vu, lp.wBase + i);
+                        std::memcpy(vf + 9, w.v, 16);
+                        const uint32_t b0 = (static_cast<uint32_t>(wi.v[0]) & mask) >> 2u;
+                        const uint32_t b1 = (w.v[1] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[1]) & mask) >> 2u);
+                        const uint32_t b2 = (w.v[2] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[2]) & mask) >> 2u);
+                        const uint32_t b3 = (w.v[3] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[3]) & mask) >> 2u);
+                        const uint32_t packedBones = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                        std::memcpy(dst + 52u, &packedBones, 4);
+                    }
+                    d.vertices = skinnedVerts.data();
+                }
+
+                if (ps2hle::gs()->submitNative(prim, d))
+                {
+                    const int32_t variant = 698;
+                    std::memcpy(vu + 52u * 16u + 8u, &variant, 4);
+                    g_nativeLit.drawn += 1;
+                    g_nativeLit.vertices += lp.nloop;
+                    return true;
+                }
+            }
+        }
+
         skin(vu, lp);
         // the skinning stage writes the skinned position (xyz) and normal (xyz) back over its inputs; a later pass
         // over the same buffer (stage table 0x13) reads them
@@ -2865,8 +3086,6 @@ namespace
         uint32_t any = 0, all = 0;
         if ((loadI(vu, 52).v[0] & 0xFFFF) == 0xE9)
             litClip(vu, lp, any, all);
-        vcs::distant::Proxies px;
-        const bool proxies = vcs::distant::workerProxies(px); // DISTANT_LIFE.md: a template ped's walkers
         if (all != 0u && !proxies)
         {
             ++g_nativeLit.culled;
@@ -2894,43 +3113,15 @@ namespace
             vf[11] = 0.0f;
         }
         d.vertices = verts.data();
-        float *k = d.constants;
-        for (int r = 0; r < 4; ++r)
-            putRow(k + r * 4, loadF(vu, 28 + r));
-        const float inv255 = bitsToFloat(0x3B808081u);
-        for (int r = 0; r < 3; ++r)
-        {
-            Vec4 row = loadF(vu, 44 + r);
-            for (int l = 0; l < 3; ++l)
-                row.v[l] *= inv255;
-            row.v[3] = 0.0f;
-            putRow(k + 16 + r * 4, row);
-        }
-        const Vec4 fog = loadF(vu, 53);
-        k[28] = (loadI(vu, 52).v[1] & 2) ? 1.0f : 0.0f;
-        k[29] = fog.v[2];
-        k[30] = fog.v[3];
-        for (int r = 0; r < 4; ++r)
-            putRow(k + 32 + r * 4, loadF(vu, 24 + r));
-        const LitLights L = litLights(vu);
-        for (int r = 0; r < 3; ++r)
-            putRow(k + 48 + r * 4, L.dir[r]);
-        for (int r = 0; r < 4; ++r)
-            putRow(k + 60 + r * 4, L.col[r]);
-        putRow(k + 76, L.ambient);
-        putRow(k + 80, L.clamp);
-        k[84] = static_cast<float>(L.alpha);
-        d.constantCount = 88;
-        const IVec4 tag = loadI(vu, 49);
-        const uint64_t tagLo = uint64_t(uint32_t(tag.v[0])) | (uint64_t(uint32_t(tag.v[1])) << 32);
+        fillLitConstants(d);
         if (proxies)
-            drawLitProxies(vu, (tagLo >> 47) & 0x7FFu, d, lp, px);
+            drawLitProxies(vu, prim, d, lp, px);
         if (all != 0u)
         {
             ++g_nativeLit.culled;
             return true;
         }
-        if (!ps2hle::gs()->submitNative((tagLo >> 47) & 0x7FFu, d))
+        if (!ps2hle::gs()->submitNative(prim, d))
         {
             ++g_nativeLit.fallback;
             return false; // (the skinned write-back above is what the VU's own run does first anyway)

@@ -2132,5 +2132,114 @@ void register_code_generator_tests()
             }
         });
     
+        tc.Run("JALR does not promote entire function to indirect fallback switch", [](TestCase &t) {
+            Function func;
+            func.name = "jalr_no_fallback";
+            func.start = 0xE000;
+            func.end = 0xE014;
+            func.isRecompiled = true;
+
+            Instruction a0 = makeNop(0xE000);
+            Instruction jalr = makeJalr(0xE004, 25, 31);
+            Instruction delay = makeNop(0xE008);
+            Instruction a3 = makeNop(0xE00C);
+
+            CodeGenerator gen({}, {});
+            std::vector<Instruction> insts = {a0, jalr, delay, a3};
+            CodeGenerator::AnalysisResult ar = gen.collectInternalBranchTargets(func, insts);
+            t.IsTrue(ar.indirectFallbackEntryPoints.empty(),
+                     "JALR must not mark all instructions as indirect fallback targets");
+            t.IsTrue(ar.resumeEntryPoints.contains(0xE00Cu),
+                     "JALR must still keep return resume entry at addr+8");
+        });
+
+        tc.Run("localRegCache caches repeated GPRs and flushes before exit", [](TestCase &t) {
+            Function func;
+            func.name = "cache_bb_test";
+            func.start = 0xE100;
+            func.end = 0xE114;
+            func.isRecompiled = true;
+
+            Instruction add1{};
+            add1.address = 0xE100;
+            add1.opcode = OPCODE_ADDIU;
+            add1.rs = 4;
+            add1.rt = 8;
+            add1.simmediate = 4;
+            Instruction add2 = add1;
+            add2.address = 0xE104;
+            add2.rs = 8;
+            add2.rt = 9;
+            add2.simmediate = 8;
+            Instruction add3 = add1;
+            add3.address = 0xE108;
+            add3.rs = 8;
+            add3.rt = 2;
+            add3.simmediate = 12;
+
+            CodeGenerator gen({}, {});
+            gen.setLocalRegCache(true);
+            std::string generated = gen.generateFunction(func, {add1, add2, add3}, false);
+            t.IsTrue(generated.find("uint64_t _lr8 = GPR_U64(ctx, 8);") != std::string::npos,
+                     "localRegCache should cache multi-use GPR $t0 (r8)");
+            t.IsTrue(generated.find("std::memcpy(&ctx->r[8], &_lr8, sizeof(uint64_t));") != std::string::npos,
+                     "localRegCache should flush dirty cached GPR on block exit");
+
+            // MTC1 + SWC1 touching the same FPR must flush memcpy(&ctx->f[...]) writes cleanly.
+            Instruction mtc1{};
+            mtc1.address = 0xE120;
+            mtc1.opcode = OPCODE_COP1;
+            mtc1.rs = COP1_MT;
+            mtc1.rt = 4;
+            mtc1.rd = 2; // fs = $f2
+            Instruction swc1{};
+            swc1.address = 0xE124;
+            swc1.opcode = OPCODE_SWC1;
+            swc1.rs = 29;
+            swc1.rt = 2;
+            swc1.simmediate = 0;
+            std::string fpuCode = gen.generateFunction(func, {mtc1, swc1}, false);
+            t.IsTrue(fpuCode.find("ctx->f[2] = _lf2;") != std::string::npos,
+                     "localRegCache must mark std::memcpy(&ctx->f[2], ...) writes dirty and flush back to ctx->f[2]");
+        });
+
+        tc.Run("loopCheckpointInterval throttles pure loops while keeping MMIO loops unthrottled", [](TestCase &t) {
+            Function func;
+            func.name = "loop_chk_test";
+            func.start = 0xE200;
+            func.end = 0xE218;
+            func.isRecompiled = true;
+
+            Instruction head = makeNop(0xE200);
+            Instruction body{};
+            body.address = 0xE204;
+            body.opcode = OPCODE_ADDIU;
+            body.rs = 4;
+            body.rt = 4;
+            body.simmediate = 1;
+            Instruction br = makeBranch(0xE208, 0);
+            br.simmediate = static_cast<uint32_t>(static_cast<int16_t>(-2)); // target 0xE204
+            Instruction delay = makeNop(0xE20C);
+
+            CodeGenerator gen({}, {});
+            gen.setLoopCheckpointInterval(32u);
+            std::string pureCode = gen.generateFunction(func, {head, body, br, delay}, false);
+            t.IsTrue(pureCode.find("++_ps2_loop_chk & 0x1Fu") != std::string::npos,
+                     "pure short counted loop should throttle eeCheckpointDue by 32");
+
+            Instruction pollBody = makeNop(0xE204);
+            pollBody.isLoad = true;
+            std::string pollCode = gen.generateFunction(func, {head, pollBody, br, delay}, false);
+            t.IsTrue(pollCode.find("_ps2_loop_chk") == std::string::npos,
+                     "memory spin-poll loop without counter must never be throttled");
+
+            Instruction mmioBody = body;
+            mmioBody.isMmio = true;
+            mmioBody.mmioAddress = 0x10008000u;
+            std::string mmioCode = gen.generateFunction(func, {head, mmioBody, br, delay}, false);
+            t.IsTrue(mmioCode.find("_ps2_loop_chk") == std::string::npos,
+                     "MMIO polling loop must never be throttled");
+        });
+
     });
 }

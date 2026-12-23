@@ -248,6 +248,13 @@ inline uint8_t ps2PathWatchExtractByteFromWrite(uint32_t writeAddr, uint32_t wat
 #ifndef PS2X_WRITE_WATCH
 #define PS2X_WRITE_WATCH 1
 #endif
+#ifndef PS2X_DIRECT_ARENA
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(_WIN32) || defined(__linux__))
+#define PS2X_DIRECT_ARENA 1
+#else
+#define PS2X_DIRECT_ARENA 0
+#endif
+#endif
 struct Ps2WriteWatch
 {
     uint32_t lo = 0;

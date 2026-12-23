@@ -20,6 +20,12 @@ namespace ps2writewatch
     uint8_t *allocate(size_t bytes); // guest RAM (zeroed); new[] when write watch is off or unavailable
     void release(uint8_t *ram);
 
+    // [gta-recomp] Direct-arena integration: attach/detach write-watch tracking to an externally
+    // reserved/committed RDRAM span (Windows MEM_WRITE_WATCH or Linux userfaultfd).
+    bool wanted();
+    bool attach(uint8_t *base, size_t bytes);
+    void detach(uint8_t *base);
+
     bool enabled();
     // the pages written since the last fold get a new generation; returns how many. One thread at a time (the one that
     // kicks the frame's chain).

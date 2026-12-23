@@ -187,7 +187,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // (world.crowd_bands, VCS_CROWD_BANDS; off).
         std::atomic<bool> g_bands{false};
         const int g_bandNearBase = static_cast<int>(envFloat("VCS_CROWD_NEAR", 25.0f));
-        const int g_bandMidBase = static_cast<int>(envFloat("VCS_CROWD_MID", 25.0f));
+        const int g_bandMidBase = static_cast<int>(envFloat("VCS_CROWD_MID", 15.0f));
         constexpr float kBandNear = 100.0f, kBandEdge = 200.0f, kBandOut = 210.0f, kBandMidSpawn = 155.0f, kBandMidFade = 120.0f;
         constexpr float kBandAdoptMax = 450.0f; // past it a ped in view is a few pixels: faded, not made a walker
         std::atomic<uint32_t> g_births{0}; // popview's births= (the ped count's rises, once a game frame)
@@ -2417,8 +2417,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             s.page = "Graphics";
             s.section = "Distance and population (experimental)";
             s.label = "Crowd bands";
-            s.help = "With the population distance raised: about 25 real people within 100 m and 25 more out to 200 m (at "
-                     "Pedestrian density 50; 10 at 0, 40 at 100), "
+            s.help = "With the population distance raised: about 25 real people within 100 m and 15 more out to 200 m (at "
+                     "Pedestrian density 50; 10/6 at 0, 40/24 at 100), "
                      "and past that the distant crowd (Distant crowds) - a person walking in from it becomes a real one in "
                      "its place, and back. Fewer real people to simulate for the same busy streets.";
             s.type = settings::Type::Toggle;

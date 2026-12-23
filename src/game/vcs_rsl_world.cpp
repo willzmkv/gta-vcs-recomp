@@ -1527,6 +1527,15 @@ namespace vcs::rslworld
         }
 
         // a CALLed packet flattened from guest RAM as the chain walker copies it (each tag's upper half, then its payload)
+        inline void appendArenaBytes(std::vector<uint8_t> &dst, const uint8_t *src, size_t n)
+        {
+            if (!n)
+                return;
+            const size_t old = dst.size();
+            dst.resize(old + n);
+            std::memcpy(dst.data() + old, src, n);
+        }
+
         // up to the RET that returns from it, with the pages it is made of (as trackOpenBlock notes them) and the raster
         // uploads in it (as observe finds them); false: not as the walker would copy it (scratchpad, nesting, no RET)
         bool flattenBlock(const uint8_t *rdram, uint32_t target, std::vector<uint8_t> &out, std::vector<uint32_t> &pages, bool &usable,
@@ -1553,12 +1562,12 @@ namespace vcs::rslworld
                     if (after + qwc * 16u > kRamMask + 1u)
                         return false;
                     addPages(pages, usable, tag, 16u + qwc * 16u);
-                    out.insert(out.end(), rdram + tag + 8, rdram + after + qwc * 16u);
+                    appendArenaBytes(out, rdram + tag + 8, (after + qwc * 16u) - (tag + 8));
                 }
                 else
                 {
                     addPages(pages, usable, tag, 16u);
-                    out.insert(out.end(), rdram + tag + 8, rdram + tag + 16);
+                    appendArenaBytes(out, rdram + tag + 8, 8u);
                     if (qwc)
                     {
                         if ((data & 0xF0000000u) == 0x70000000u || (data & kRamMask) + qwc * 16u > kRamMask + 1u)
@@ -1567,7 +1576,7 @@ namespace vcs::rslworld
                         const uint32_t code = static_cast<uint32_t>(hi >> 32);
                         if (rasters && g_rasters && id == 3u && ((code >> 24) & 0x7Eu) == 0x50u && (code & 0xFFFFu) == qwc)
                             rasters->push_back({static_cast<uint32_t>(out.size() - start), data & kRamMask, qwc * 16u});
-                        out.insert(out.end(), rdram + (data & kRamMask), rdram + (data & kRamMask) + qwc * 16u);
+                        appendArenaBytes(out, rdram + (data & kRamMask), qwc * 16u);
                     }
                 }
                 switch (id)
@@ -2072,7 +2081,7 @@ namespace vcs::rslworld
                         {
                             const uint32_t addBytes = 8u + qwc * 16u;
                             const uint8_t *src = rdram + (at & kRamMask) + 8u;
-                            g_settleInl.insert(g_settleInl.end(), src, src + addBytes);
+                            appendArenaBytes(g_settleInl, src, addBytes);
                             cur.inlLen += addBytes;
                             at += 16u + qwc * 16u;
                         }
@@ -2082,7 +2091,7 @@ namespace vcs::rslworld
                     {
                         // a world draw's REF: its VIFcodes, then the geometry as a world block (recordings, step 4c)
                         const uint8_t *src = rdram + (at & kRamMask) + 8u;
-                        g_settleInl.insert(g_settleInl.end(), src, src + 8u);
+                        appendArenaBytes(g_settleInl, src, 8u);
                         cur.inlLen += 8u;
                         cur.hasBlock = true;
                         cur.d = *want;
@@ -2458,29 +2467,37 @@ namespace vcs::rslworld
                 const size_t start = table.arena.size();
                 if (table.arena.capacity() < start + bytes)
                     table.arena.reserve(std::max(start + bytes, table.arena.capacity() * 2u));
-                const uint8_t *inl = table.arena.data() + it.prefixAt; // valid across loop because capacity >= start + bytes
+                table.arena.resize(start + bytes);
+                const uint8_t *inl = table.arena.data() + it.prefixAt;
+                uint8_t *dst = table.arena.data() + start;
                 uint32_t done = 0;
                 for (uint32_t r = it.refAt; r < it.refAt + it.refCount; ++r)
                 {
                     const RefOp &op = table.refs[r];
                     if (op.pos > done)
                     {
-                        table.arena.insert(table.arena.end(), inl + done, inl + op.pos);
+                        const uint32_t seg = op.pos - done;
+                        std::memcpy(dst, inl + done, seg);
+                        dst += seg;
                         done = op.pos;
                     }
-                    const auto *codeBytes = reinterpret_cast<const uint8_t *>(op.code);
-                    table.arena.insert(table.arena.end(), codeBytes, codeBytes + 8u);
+                    std::memcpy(dst, op.code, 8u);
+                    dst += 8u;
                     // a raster upload (as observe names them): DIRECT / DIRECTHL of the REF's own size
                     if (g_rasters && op.qwc && ((op.code[1] >> 24) & 0x7Eu) == 0x50u && (op.code[1] & 0xFFFFu) == op.qwc)
-                        table.itemRasters.push_back({static_cast<uint32_t>(table.arena.size() - start), op.addr & kRamMask, op.qwc * 16u});
+                        table.itemRasters.push_back({static_cast<uint32_t>((dst - table.arena.data()) - start), op.addr & kRamMask, op.qwc * 16u});
                     if (op.qwc)
                     {
-                        const uint8_t *refSrc = g_rdram + (op.addr & kRamMask);
-                        table.arena.insert(table.arena.end(), refSrc, refSrc + op.qwc * 16u);
+                        const uint32_t refBytes = op.qwc * 16u;
+                        std::memcpy(dst, g_rdram + (op.addr & kRamMask), refBytes);
+                        dst += refBytes;
                     }
                 }
                 if (it.prefixBytes > done)
-                    table.arena.insert(table.arena.end(), inl + done, inl + it.prefixBytes);
+                {
+                    const uint32_t tail = it.prefixBytes - done;
+                    std::memcpy(dst, inl + done, tail);
+                }
                 it.prefixRasterCount = static_cast<uint32_t>(table.itemRasters.size()) - it.prefixRastersAt;
                 it.prefixAt = static_cast<uint32_t>(start);
                 it.prefixBytes = static_cast<uint32_t>(bytes);
@@ -2513,7 +2530,7 @@ namespace vcs::rslworld
                 if (d.kind == World)
                 {
                     addPages(pages, usable, d.addr, d.qwc * 16u);
-                    table.arena.insert(table.arena.end(), g_rdram + d.addr, g_rdram + d.addr + d.qwc * 16u);
+                    appendArenaBytes(table.arena, g_rdram + d.addr, d.qwc * 16u);
                 }
                 else if (!flattenBlock(g_rdram, d.addr, table.arena, pages, usable, &table.itemRasters))
                 {

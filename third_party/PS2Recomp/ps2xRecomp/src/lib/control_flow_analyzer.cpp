@@ -121,12 +121,95 @@ namespace ps2recomp
             queueResumeEntryTarget(target);
         };
 
+        auto isSafePureLoop = [&](uint32_t target, uint32_t sourcePc) -> bool
+        {
+            if (target > sourcePc || (sourcePc + 4u - target) > 256u)
+            {
+                return false;
+            }
+
+            size_t count = 0;
+            bool hasCounterUpdate = false;
+            bool hasLoad = false;
+            for (const auto &loopInst : instructions)
+            {
+                if (loopInst.address < target || loopInst.address > sourcePc + 4u)
+                {
+                    continue;
+                }
+                ++count;
+                if (loopInst.isLoad)
+                {
+                    hasLoad = true;
+                }
+                if ((loopInst.opcode == OPCODE_ADDIU || loopInst.opcode == OPCODE_DADDIU) && loopInst.rt != 0)
+                {
+                    hasCounterUpdate = true;
+                }
+                else if (loopInst.opcode == OPCODE_SPECIAL && loopInst.rd != 0 &&
+                         (loopInst.function == SPECIAL_ADDU || loopInst.function == SPECIAL_SUBU ||
+                          loopInst.function == SPECIAL_DADDU || loopInst.function == SPECIAL_DSUBU))
+                {
+                    hasCounterUpdate = true;
+                }
+                if (loopInst.isCall || loopInst.isReturn || loopInst.isJump || loopInst.isMmio)
+                {
+                    return false;
+                }
+                if (loopInst.opcode == OPCODE_COP0)
+                {
+                    return false;
+                }
+                if (loopInst.opcode == OPCODE_SPECIAL)
+                {
+                    switch (loopInst.function)
+                    {
+                    case SPECIAL_JR:
+                    case SPECIAL_JALR:
+                    case SPECIAL_SYSCALL:
+                    case SPECIAL_BREAK:
+                    case SPECIAL_TGE:
+                    case SPECIAL_TGEU:
+                    case SPECIAL_TLT:
+                    case SPECIAL_TLTU:
+                    case SPECIAL_TEQ:
+                    case SPECIAL_TNE:
+                        return false;
+                    default:
+                        break;
+                    }
+                }
+                if (loopInst.opcode == OPCODE_REGIMM)
+                {
+                    switch (loopInst.rt)
+                    {
+                    case REGIMM_BLTZAL:
+                    case REGIMM_BGEZAL:
+                    case REGIMM_BLTZALL:
+                    case REGIMM_BGEZALL:
+                    case REGIMM_TGEI:
+                    case REGIMM_TGEIU:
+                    case REGIMM_TLTI:
+                    case REGIMM_TLTIU:
+                    case REGIMM_TEQI:
+                    case REGIMM_TNEI:
+                        return false;
+                    default:
+                        break;
+                    }
+                }
+            }
+            // Never throttle spin-wait polling loops (e.g. memory semaphore polls without an induction counter update).
+            return count > 0 && hasCounterUpdate && (!hasLoad || count > 6u);
+        };
+
         for (const auto &inst : instructions)
         {
             instructionAddresses.insert(inst.address);
+            // [gta-recomp] JALR is an indirect function call (resumes at address+8), not an intra-function switch.
             if (inst.opcode == OPCODE_SPECIAL &&
-                ((inst.function == SPECIAL_JR && inst.rs != 31) ||
-                 inst.function == SPECIAL_JALR))
+                inst.function == SPECIAL_JR &&
+                inst.rs != 31)
             {
                 hasIndirectRegisterJump = true;
                 indirectJumps.push_back(&inst);
@@ -142,6 +225,10 @@ namespace ps2recomp
             {
                 queueResumeEntryTarget(inst.address + 4u);
             }
+            else if (inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_JALR)
+            {
+                queueResumeEntryTarget(inst.address + 8u);
+            }
 
             bool isStaticJump = (inst.opcode == OPCODE_J || inst.opcode == OPCODE_JAL);
             if (inst.isBranch && inst.opcode != OPCODE_J && inst.opcode != OPCODE_JAL)
@@ -155,6 +242,10 @@ namespace ps2recomp
                 {
                     result.entryPoints.insert(target);
                     queueLoopResumeEntryTarget(target, inst.address);
+                    if (isSafePureLoop(target, inst.address))
+                    {
+                        result.safePureBackEdges.insert(inst.address);
+                    }
                 }
                 else
                 {

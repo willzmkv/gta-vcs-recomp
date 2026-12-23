@@ -205,13 +205,32 @@ namespace ps2recomp
     void ControlFlowEmitter::emitInternalTarget(uint32_t target, uint32_t sourcePc, std::string_view indent)
     {
         const bool backEdge = target <= sourcePc && !isCallLikeEdge();
-        if (backEdge || !leanDelaySlot()) // a checkpoint resumes at the target: keep it
-            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
-        if (backEdge)
+        const uint32_t interval = m_gen.m_loopCheckpointInterval;
+        const bool safePureLoop =
+            backEdge && interval > 1u && m_analysisResult.safePureBackEdges.contains(sourcePc);
+        if (safePureLoop)
         {
-            m_ss << fmt::format("{}if (runtime->eeCheckpointDue()) {{\n", indent);
-            m_ss << fmt::format("{}    return;\n", indent);
+            const bool isPow2 = (interval & (interval - 1u)) == 0u;
+            const std::string cond = isPow2
+                ? fmt::format("(++_ps2_loop_chk & 0x{:X}u) == 0u", interval - 1u)
+                : fmt::format("(++_ps2_loop_chk % {}u) == 0u", interval);
+            m_ss << fmt::format("{}if ({}) [[unlikely]] {{\n", indent, cond);
+            m_ss << fmt::format("{}    ctx->pc = 0x{:X}u;\n", indent, target);
+            m_ss << fmt::format("{}    if (runtime->eeCheckpointDue({}u)) {{\n", indent, 32u * interval);
+            m_ss << fmt::format("{}        return;\n", indent);
+            m_ss << fmt::format("{}    }}\n", indent);
             m_ss << fmt::format("{}}}\n", indent);
+        }
+        else
+        {
+            if (backEdge || !leanDelaySlot()) // a checkpoint resumes at the target: keep it
+                m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
+            if (backEdge)
+            {
+                m_ss << fmt::format("{}if (runtime->eeCheckpointDue()) {{\n", indent);
+                m_ss << fmt::format("{}    return;\n", indent);
+                m_ss << fmt::format("{}}}\n", indent);
+            }
         }
         m_ss << fmt::format("{}goto label_{:x};\n", indent, target);
     }

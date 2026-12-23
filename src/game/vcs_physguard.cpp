@@ -295,15 +295,19 @@ namespace vcs::physguard
             }
         }
 
-        void sweepSectorRange(uint8_t *rdram, uint32_t sectorsBase, uint32_t startIdx, uint32_t count,
-                              const vcs_guest::ExtendedLayout &layout) noexcept
+        void sweepSectorRange(uint8_t *rdram, uint32_t sectorsBase, uint32_t sectorsPhys, uint32_t startIdx,
+                              uint32_t count, const vcs_guest::ExtendedLayout &layout) noexcept
         {
             for (uint32_t i = 0u; i < count; ++i)
             {
                 const uint32_t idx = (startIdx + i) % kSectorCount;
-                const uint32_t secAddr = sectorsBase + idx * kSectorStride;
+                const uint32_t secOff = idx * kSectorStride;
+                const uint32_t secAddr = sectorsBase + secOff;
+                const uint32_t secPhys = sectorsPhys + secOff;
                 for (uint32_t off : kSectorListOffsets)
                 {
+                    if (readU32Raw(rdram, secPhys + off) == 0u)
+                        continue;
                     const ListRepairResult r = breakPtrListCycle(rdram, secAddr + off, kPtrNodeNextOff, kPtrNodeSize,
                                                                  kMaxGlobalListNodes, layout);
                     if (r.brokeCycle || r.brokeBadLink || r.truncated)
@@ -321,11 +325,15 @@ namespace vcs::physguard
 
             // Big buildings list array (*0x0048646C -> uint32_t[4]).
             uint32_t bigBase = 0u;
+            uint32_t bigPhys = 0u;
             if (vcs_guest::readIn(rdram, kBigBuildingsPtrAddr, bigBase, layout) && bigBase != 0u &&
-                (bigBase & 3u) == 0u && vcs_guest::inRamMasked(bigBase, kBigBuildingListCount * 4u, layout))
+                (bigBase & 3u) == 0u && vcs_guest::unmaskRam(bigBase, bigPhys) &&
+                vcs_guest::inRam(bigPhys, kBigBuildingListCount * 4u, layout))
             {
                 for (uint32_t i = 0u; i < kBigBuildingListCount; ++i)
                 {
+                    if (readU32Raw(rdram, bigPhys + i * 4u) == 0u)
+                        continue;
                     const uint32_t headAddr = bigBase + i * 4u;
                     recordListRepair(breakPtrListCycle(rdram, headAddr, kPtrNodeNextOff, kPtrNodeSize,
                                                        kMaxGlobalListNodes, layout),
@@ -335,17 +343,19 @@ namespace vcs::physguard
 
             // Sector grid (*0x00486464 -> CSector[2500]).
             uint32_t sectorsBase = 0u;
+            uint32_t sectorsPhys = 0u;
             if (vcs_guest::readIn(rdram, kSectorsPtrAddr, sectorsBase, layout) && sectorsBase != 0u &&
-                (sectorsBase & 3u) == 0u && vcs_guest::inRamMasked(sectorsBase, kSectorCount * kSectorStride, layout))
+                (sectorsBase & 3u) == 0u && vcs_guest::unmaskRam(sectorsBase, sectorsPhys) &&
+                vcs_guest::inRam(sectorsPhys, kSectorCount * kSectorStride, layout))
             {
                 if (g_forceFullScan.exchange(false, std::memory_order_acq_rel))
                 {
-                    sweepSectorRange(rdram, sectorsBase, 0u, kSectorCount, layout);
+                    sweepSectorRange(rdram, sectorsBase, sectorsPhys, 0u, kSectorCount, layout);
                     g_fullScans.fetch_add(1, std::memory_order_relaxed);
                 }
                 else
                 {
-                    sweepSectorRange(rdram, sectorsBase, g_sectorCursor, kSectorsPerFrame, layout);
+                    sweepSectorRange(rdram, sectorsBase, sectorsPhys, g_sectorCursor, kSectorsPerFrame, layout);
                     g_sectorCursor = (g_sectorCursor + kSectorsPerFrame) % kSectorCount;
                 }
             }
@@ -539,101 +549,90 @@ namespace vcs::physguard
             return res;
         }
 
-        // Fast O(N) time, O(1) space Floyd tortoise-and-hare traversal with bad-pointer detection and hard cap.
-        uint32_t slow = head;
-        uint32_t slowPhys = headPhys;
-        uint32_t fast = head;
-        bool fastAlive = true;
+        // Fast O(N) time, O(1) space Brent cycle detection (1x pointer chase per node instead of Floyd's 3x).
+        uint32_t power = 1u;
+        uint32_t lam = 1u;
+        uint32_t tortoise = head;
+        uint32_t prevPhys = headPhys;
+        uint32_t cur = readU32Raw(ram, headPhys + nextOff);
+        res.visited = 1u;
 
         for (uint32_t steps = 0u; steps < maxNodes; ++steps)
         {
-            ++res.visited;
-            const uint32_t nextSlow = readU32Raw(ram, slowPhys + nextOff);
-            if (nextSlow == 0u)
+            if (cur == 0u)
                 return res;
 
-            uint32_t nextSlowPhys = 0u;
-            if (!validNode(nextSlow, nextSlowPhys))
+            uint32_t curPhys = 0u;
+            if (!validNode(cur, curPhys))
             {
-                writeU32Raw(ram, slowPhys + nextOff, 0u);
+                writeU32Raw(ram, prevPhys + nextOff, 0u);
                 res.brokeBadLink = true;
                 return res;
             }
 
-            if (fastAlive)
+            ++res.visited;
+            if (cur == tortoise)
             {
-                uint32_t fPhys = 0u;
-                for (int k = 0; k < 2; ++k)
+                // Cycle of exact length `lam`: advance `ahead` by `lam` from `head`, then walk `entry` and `ahead`
+                // in lockstep so `aheadPrevPhys` lands directly on the back-edge tail.
+                uint32_t ahead = head;
+                uint32_t aheadPhys = headPhys;
+                uint32_t aheadPrevPhys = headPhys;
+                bool ok = true;
+                for (uint32_t i = 0u; i < lam; ++i)
                 {
-                    if (!validNode(fast, fPhys))
+                    aheadPrevPhys = aheadPhys;
+                    ahead = readU32Raw(ram, aheadPhys + nextOff);
+                    if (!validNode(ahead, aheadPhys))
                     {
-                        fastAlive = false;
-                        break;
-                    }
-                    fast = readU32Raw(ram, fPhys + nextOff);
-                    if (fast == 0u)
-                    {
-                        fastAlive = false;
+                        ok = false;
                         break;
                     }
                 }
-            }
-
-            slow = nextSlow;
-            slowPhys = nextSlowPhys;
-
-            if (fastAlive && slow == fast)
-            {
-                // Cycle detected: locate exact cycle entry, then sever the back-edge while preserving reachable nodes.
-                uint32_t entry = head;
-                uint32_t meet = slow;
-                for (uint32_t i = 0u; i < maxNodes && entry != meet; ++i)
+                if (ok)
                 {
-                    uint32_t ePhys = 0u, mPhys = 0u;
-                    if (!validNode(entry, ePhys) || !validNode(meet, mPhys))
-                        break;
-                    entry = readU32Raw(ram, ePhys + nextOff);
-                    meet = readU32Raw(ram, mPhys + nextOff);
-                }
-
-                uint32_t tail = entry;
-                uint32_t tailPhys = 0u;
-                bool cut = false;
-                if (validNode(tail, tailPhys))
-                {
-                    for (uint32_t i = 0u; i < maxNodes; ++i)
+                    uint32_t entry = head;
+                    uint32_t entryPhys = headPhys;
+                    for (uint32_t i = 0u; i < maxNodes && entry != ahead; ++i)
                     {
-                        const uint32_t nxt = readU32Raw(ram, tailPhys + nextOff);
-                        if (nxt == entry)
+                        aheadPrevPhys = aheadPhys;
+                        ahead = readU32Raw(ram, aheadPhys + nextOff);
+                        entry = readU32Raw(ram, entryPhys + nextOff);
+                        if (!validNode(ahead, aheadPhys) || !validNode(entry, entryPhys))
                         {
-                            writeU32Raw(ram, tailPhys + nextOff, 0u);
-                            cut = true;
+                            ok = false;
                             break;
                         }
-                        uint32_t nextPhys = 0u;
-                        if (!validNode(nxt, nextPhys))
-                        {
-                            writeU32Raw(ram, tailPhys + nextOff, 0u);
-                            cut = true;
-                            break;
-                        }
-                        tail = nxt;
-                        tailPhys = nextPhys;
+                    }
+                    if (ok && entry == ahead)
+                    {
+                        writeU32Raw(ram, aheadPrevPhys + nextOff, 0u);
+                        res.brokeCycle = true;
+                        return res;
                     }
                 }
-                if (!cut)
-                    writeU32Raw(ram, slowPhys + nextOff, 0u);
+                writeU32Raw(ram, prevPhys + nextOff, 0u);
                 res.brokeCycle = true;
                 return res;
             }
+
+            if (lam == power)
+            {
+                tortoise = cur;
+                power <<= 1u;
+                lam = 0u;
+            }
+            prevPhys = curPhys;
+            cur = readU32Raw(ram, curPhys + nextOff);
+            ++lam;
         }
 
-        // If `slow` landed on the terminal node (exact length maxNodes + 1), the list is acyclic and complete.
-        if (readU32Raw(ram, slowPhys + nextOff) == 0u)
+        // If `cur` already points to null (exact length maxNodes + 1), the list is acyclic and complete.
+        if (cur == 0u)
             return res;
 
-        // Exceeded maxNodes without terminating: truncate cleanly at `slow`.
-        writeU32Raw(ram, slowPhys + nextOff, 0u);
+        // Exceeded maxNodes without terminating: truncate cleanly at the last valid node.
+        writeU32Raw(ram, prevPhys + nextOff, 0u);
         res.truncated = true;
         return res;
     }

@@ -20,6 +20,7 @@
 #include "runtime/ps2_render_worker.h" // [gta-recomp]
 #include "runtime/ps2_chain_observer.h" // [gta-recomp]
 #include "runtime/ps2_write_watch.h"   // [gta-recomp]
+#include "runtime/ps2_direct_arena.h"  // [gta-recomp]
 #include "runtime/ps2_host_std.h"
 
 namespace
@@ -557,16 +558,11 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
-    if (m_rdram)
-    {
-        ps2writewatch::release(m_rdram); // [gta-recomp] runtime/ps2_write_watch.h
-        m_rdram = nullptr;
-    }
-
-    if (m_scratchpad)
+    if (m_rdram || m_scratchpad)
     {
         ps2SetScratchpadHostPtr(nullptr);
-        delete[] m_scratchpad;
+        ps2directarena::release(m_rdram, m_scratchpad); // [gta-recomp]
+        m_rdram = nullptr;
         m_scratchpad = nullptr;
     }
 
@@ -608,8 +604,8 @@ bool PS2Memory::initialize(size_t ramSize)
 {
     auto cleanup = [this]()
     {
-        ps2writewatch::release(m_rdram); // [gta-recomp]
-        delete[] m_scratchpad;
+        ps2SetScratchpadHostPtr(nullptr);
+        ps2directarena::release(m_rdram, m_scratchpad); // [gta-recomp]
         delete[] iop_ram;
         delete[] m_gsVRAM;
         delete[] m_vu0Code;
@@ -618,7 +614,6 @@ bool PS2Memory::initialize(size_t ramSize)
         delete[] m_vu1Data;
         m_rdram = nullptr;
         m_scratchpad = nullptr;
-        ps2SetScratchpadHostPtr(nullptr);
         iop_ram = nullptr;
         m_gsVRAM = nullptr;
         m_vu0Code = nullptr;
@@ -648,12 +643,10 @@ bool PS2Memory::initialize(size_t ramSize)
 
     try
     {
-        // Allocate main RAM
-        m_rdram = ps2writewatch::allocate(ramSize); // [gta-recomp] zeroed; watched for writes (runtime/ps2_write_watch.h)
-
-        // Allocate scratchpad
-        m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];
-        std::memset(m_scratchpad, 0, PS2_SCRATCHPAD_SIZE);
+        // Allocate main RAM + scratchpad (4 GiB direct virtual arena when PS2X_DIRECT_ARENA=1)
+        m_rdram = ps2directarena::allocate(ramSize, ps2writewatch::wanted(), m_scratchpad); // [gta-recomp]
+        if (!m_rdram || !m_scratchpad)
+            return false;
         ps2SetScratchpadHostPtr(m_scratchpad);
 
         // Initialize EE TLB entries (R5900 has 48 entries).

@@ -27,6 +27,7 @@
 #include "runtime/ps2_perf.h"
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_hle_survey.h"
+#include "runtime/ps2_direct_arena.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -1355,6 +1356,7 @@ bool PS2Runtime::initialize(const char *title)
             std::cerr << "Failed to initialize PS2 memory" << std::endl;
             return false;
         }
+        ps2directarena::bindRuntime(m_memory.getRDRAM(), this); // [gta-recomp]
 
         if (!syncCoreSubsystems())
         {

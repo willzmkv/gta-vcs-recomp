@@ -8,6 +8,7 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gs_world_vs.h"
 #include "dxbc/gs_lit_vs.h"
 #include "dxbc/gs_lit_inst_vs.h"
+#include "dxbc/gs_skinned_vs.h"
 #include "dxbc/gs_draw_ps0.h"
 #include "dxbc/gs_draw_ps0_dual.h"
 #include "dxbc/gs_draw_ps0_ca.h"
@@ -134,6 +135,7 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_draw_ps0.h"
 #include "spirv/gs_draw_ps0_dual.h"
 #include "spirv/gs_draw_ps0_ca.h"
+#include "spirv/gs_skinned_vs.h"
 #include "spirv/gs_draw_ps1.h"
 #include "spirv/gs_draw_ps1_dual.h"
 #include "spirv/gs_draw_ps1_ca.h"
@@ -336,6 +338,7 @@ namespace render
             {kGsDrawVS_spv, sizeof(kGsDrawVS_spv)},
             {kGsWorldVS_spv, sizeof(kGsWorldVS_spv)},
             {kGsLitVS_spv, sizeof(kGsLitVS_spv)},
+            {kGsSkinnedVS, sizeof(kGsSkinnedVS)},
             {
                 {{kGsDrawPS0_spv, sizeof(kGsDrawPS0_spv)}, {kGsDrawPS0Dual_spv, sizeof(kGsDrawPS0Dual_spv)}, {kGsDrawPS0CA_spv, sizeof(kGsDrawPS0CA_spv)}},
                 {{kGsDrawPS1_spv, sizeof(kGsDrawPS1_spv)}, {kGsDrawPS1Dual_spv, sizeof(kGsDrawPS1Dual_spv)}, {kGsDrawPS1CA_spv, sizeof(kGsDrawPS1CA_spv)}},
@@ -413,3 +416,4 @@ namespace render
         return none;
     }
 }
+            {kGsSkinnedVS_spv, sizeof(kGsSkinnedVS_spv)},

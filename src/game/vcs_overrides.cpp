@@ -40,6 +40,7 @@
 #include "game/vcs_collision_native.h"
 #include "game/vcs_distance.h"
 #include "game/vcs_distant.h"
+#include "game/vcs_sim_lod.h"
 #include "game/vcs_carcam.h"
 #include "game/vcs_footcam.h"
 #include "game/vcs_freecam.h"
@@ -59,6 +60,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -401,6 +403,79 @@ namespace
 #pragma clang fp contract(off)
 #endif
     const bool g_rwFrameSse = !(std::getenv("VCS_NATIVE_RWFRAME_SSE") && *std::getenv("VCS_NATIVE_RWFRAME_SSE") == '0');
+
+    void rwMatrixMulHost(float *dst, const float *m1, const float *m2)
+    {
+        if (g_rwFrameSse)
+        {
+            const __m128 xyzMask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+            const __m128i bias = _mm_set1_epi32(0x01000000);
+            const __m128i twoBias = _mm_set1_epi32(0x02000000);
+            __m128i minSafe = twoBias;
+            auto check = [&](__m128 v) {
+                const __m128i u = _mm_add_epi32(_mm_castps_si128(v), _mm_castps_si128(v));
+                const __m128i s = _mm_add_epi32(u, bias);
+                const __m128i safe = _mm_or_si128(s, _mm_cmpeq_epi32(s, bias));
+                minSafe = _mm_min_epu32(minSafe, safe);
+            };
+            const __m128 b0 = _mm_and_ps(_mm_loadu_ps(m2 + 0), xyzMask);
+            const __m128 b1 = _mm_and_ps(_mm_loadu_ps(m2 + 4), xyzMask);
+            const __m128 b2 = _mm_and_ps(_mm_loadu_ps(m2 + 8), xyzMask);
+            const __m128 b3 = _mm_and_ps(_mm_loadu_ps(m2 + 12), xyzMask);
+            const __m128 a0 = _mm_and_ps(_mm_loadu_ps(m1 + 0), xyzMask);
+            const __m128 a1 = _mm_and_ps(_mm_loadu_ps(m1 + 4), xyzMask);
+            const __m128 a2 = _mm_and_ps(_mm_loadu_ps(m1 + 8), xyzMask);
+            const __m128 a3 = _mm_and_ps(_mm_loadu_ps(m1 + 12), xyzMask);
+            check(b0); check(b1); check(b2); check(b3);
+            check(a0); check(a1); check(a2); check(a3);
+            auto mulRow = [&](__m128 r) -> __m128 {
+                const __m128 p0 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 0, 0, 0)), b0);
+                const __m128 p1 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1)), b1);
+                const __m128 p2 = _mm_mul_ps(_mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2)), b2);
+                const __m128 s1 = _mm_add_ps(p0, p1);
+                const __m128 s2 = _mm_add_ps(s1, p2);
+                check(p0); check(p1); check(p2); check(s1); check(s2);
+                return s2;
+            };
+            const __m128 o0 = mulRow(a0);
+            const __m128 o1 = mulRow(a1);
+            const __m128 o2 = mulRow(a2);
+            const __m128 o3 = _mm_add_ps(mulRow(a3), b3);
+            check(o3);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(minSafe, twoBias)) == 0xFFFF)
+            {
+                auto store3 = [&](uint32_t idx, __m128 v) {
+                    _mm_storel_pi(reinterpret_cast<__m64 *>(dst + idx), v);
+                    const __m128 hi = _mm_movehl_ps(v, v);
+                    _mm_store_ss(dst + idx + 2u, hi);
+                };
+                store3(0u, o0);
+                store3(4u, o1);
+                store3(8u, o2);
+                store3(12u, o3);
+                return;
+            }
+        }
+        const float b00 = m2[0],  b01 = m2[1],  b02 = m2[2];
+        const float b10 = m2[4],  b11 = m2[5],  b12 = m2[6];
+        const float b20 = m2[8],  b21 = m2[9],  b22 = m2[10];
+        const float b30 = m2[12], b31 = m2[13], b32 = m2[14];
+        const float a00 = m1[0],  a01 = m1[1],  a02 = m1[2];
+        const float a10 = m1[4],  a11 = m1[5],  a12 = m1[6];
+        const float a20 = m1[8],  a21 = m1[9],  a22 = m1[10];
+        const float a30 = m1[12], a31 = m1[13], a32 = m1[14];
+        auto row = [&](float rx, float ry, float rz, uint32_t outIdx) {
+            dst[outIdx + 0u] = ps2_fadd(ps2_fadd(ps2_fmul(rx, b00), ps2_fmul(ry, b10)), ps2_fmul(rz, b20));
+            dst[outIdx + 1u] = ps2_fadd(ps2_fadd(ps2_fmul(rx, b01), ps2_fmul(ry, b11)), ps2_fmul(rz, b21));
+            dst[outIdx + 2u] = ps2_fadd(ps2_fadd(ps2_fmul(rx, b02), ps2_fmul(ry, b12)), ps2_fmul(rz, b22));
+        };
+        row(a00, a01, a02, 0u);
+        row(a10, a11, a12, 4u);
+        row(a20, a21, a22, 8u);
+        dst[12] = ps2_fadd(ps2_fadd(ps2_fadd(ps2_fmul(a30, b00), ps2_fmul(a31, b10)), ps2_fmul(a32, b20)), b30);
+        dst[13] = ps2_fadd(ps2_fadd(ps2_fadd(ps2_fmul(a30, b01), ps2_fmul(a31, b11)), ps2_fmul(a32, b21)), b31);
+        dst[14] = ps2_fadd(ps2_fadd(ps2_fadd(ps2_fmul(a30, b02), ps2_fmul(a31, b12)), ps2_fmul(a32, b22)), b32);
+    }
 
     void rwMatrixMulDirect(uint8_t *rdram, uint32_t dstPhys, uint32_t m1Phys, uint32_t m2Phys)
     {
@@ -1440,6 +1515,155 @@ namespace
         FUN_002560d8_0x2560d8(rdram, ctx, runtime);
     }
 
+    // [gta-recomp] Passo 3.2: Fast cached dispatch for CRunningScript::ProcessOneCommand (0x002560D8).
+    // Preserves g_currentScript, guest stack frame ($sp - 0x20 / saved $ra at +0x10) for checkpoint unwinds at
+    // 0x00256164, 8-bit sign extension into $a0 and $v0, VCS_NATIVE_SCRIPT_VM=0 fallback, and
+    // VCS_NATIVE_SCRIPT_VM_VERIFY=1 parity checks.
+    PS2_GUEST_CC void scriptVmDispatchNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kScriptSpaceGlobal = 0x0048741Cu;
+        constexpr uint32_t kHandlerTableBase = 0x004BEAF0u;
+        constexpr uint32_t kResumePcAfterHandler = 0x00256164u;
+        constexpr size_t kMaxCachedOps = 2048u;
+
+        static const bool verify = [] {
+            const char *v = std::getenv("VCS_NATIVE_SCRIPT_VM_VERIFY");
+            return v && *v && *v != '0';
+        }();
+        static uint64_t s_verified = 0;
+
+        struct CachedOp
+        {
+            PS2Runtime::RecompiledFunction fn = nullptr;
+            uint32_t fnAddr = 0u;
+            int16_t delta = 0;
+            uint16_t guard = 0u;
+            bool resolved = false;
+        };
+        static PS2Runtime *s_cachedRuntime = nullptr;
+        static std::array<CachedOp, kMaxCachedOps> s_cache{};
+        if (s_cachedRuntime != runtime)
+        {
+            s_cachedRuntime = runtime;
+            s_cache.fill(CachedOp{});
+        }
+
+        const uint32_t script = GPR_U32(ctx, 4);
+        g_currentScript = script;
+
+        uint32_t base = 0u;
+        uint32_t ip = 0u;
+        std::memcpy(&base, rdram + (kScriptSpaceGlobal & PS2_RAM_MASK), 4);
+        std::memcpy(&ip, rdram + ((script + 0x10u) & PS2_RAM_MASK), 4);
+
+        const uint32_t opAddr = (base + ip) & PS2_RAM_MASK;
+        uint16_t rawOp = 0u;
+        std::memcpy(&rawOp, rdram + opAddr, 2);
+        const uint32_t op = static_cast<uint32_t>(rawOp & 0x7FFFu);
+
+        if (op >= kMaxCachedOps) [[unlikely]]
+        {
+            FUN_002560d8_0x2560d8(rdram, ctx, runtime);
+            return;
+        }
+
+        CachedOp &entry = s_cache[op];
+        if (!entry.resolved) [[unlikely]]
+        {
+            const uint32_t entOff = (kHandlerTableBase + op * 8u) & PS2_RAM_MASK;
+            int16_t delta = 0;
+            uint16_t guard = 0u;
+            uint32_t fnAddr = 0u;
+            std::memcpy(&delta, rdram + entOff, 2);
+            std::memcpy(&guard, rdram + entOff + 2u, 2);
+            std::memcpy(&fnAddr, rdram + entOff + 4u, 4);
+            entry.delta = delta;
+            entry.guard = guard;
+            entry.fnAddr = fnAddr;
+            entry.fn = (guard != 0u && fnAddr != 0u) ? runtime->lookupFunction(fnAddr) : nullptr;
+            entry.resolved = true;
+        }
+
+        if (verify)
+        {
+            const uint16_t mipsRawOp = static_cast<uint16_t>(
+                (static_cast<int32_t>(static_cast<int8_t>(rdram[(opAddr + 1u) & PS2_RAM_MASK])) << 8) |
+                static_cast<uint32_t>(rdram[opAddr]));
+            const uint32_t mipsOp = static_cast<uint32_t>(mipsRawOp) & 0x7FFFu;
+            const uint32_t entOff = (kHandlerTableBase + mipsOp * 8u) & PS2_RAM_MASK;
+            uint64_t ent64 = 0u;
+            std::memcpy(&ent64, rdram + entOff, 8);
+            const int16_t mipsDelta = static_cast<int16_t>(ent64 & 0xFFFFu);
+            const uint16_t mipsGuard = static_cast<uint16_t>((ent64 >> 16) & 0xFFFFu);
+            const uint32_t mipsFn = static_cast<uint32_t>(ent64 >> 32);
+            if (mipsRawOp != rawOp || mipsOp != op || mipsDelta != entry.delta ||
+                mipsGuard != entry.guard || (mipsGuard != 0u && mipsFn != entry.fnAddr))
+            {
+                std::fprintf(stderr,
+                             "[script-vm-verify] MISMATCH op=0x%x/0x%x delta=%d/%d guard=%u/%u fn=0x%x/0x%x\n",
+                             op, mipsOp, entry.delta, mipsDelta, entry.guard, mipsGuard, entry.fnAddr, mipsFn);
+                std::abort();
+            }
+            ++s_verified;
+            if ((s_verified % 500000u) == 0u)
+                std::fprintf(stderr, "[script-vm-verify] checked=%llu diffs=0\n",
+                             static_cast<unsigned long long>(s_verified));
+        }
+
+        const uint32_t nextIp = ip + 2u;
+        std::memcpy(rdram + ((script + 0x10u) & PS2_RAM_MASK), &nextIp, 4);
+        rdram[(script + 0x20Cu) & PS2_RAM_MASK] = (rawOp & 0x8000u) ? 1u : 0u;
+
+        const uint64_t savedRa64 = GPR_U64(ctx, 31);
+        const uint32_t savedRa32 = static_cast<uint32_t>(savedRa64);
+
+        if (entry.guard == 0u) [[unlikely]]
+        {
+            SET_GPR_S32(ctx, 4, -1);
+            SET_GPR_S32(ctx, 2, -1);
+            ctx->pc = savedRa32;
+            return;
+        }
+
+        const uint32_t savedSp32 = GPR_U32(ctx, 29);
+        const uint32_t frameSp = ADD32(savedSp32, 0xFFFFFFE0u); // sp - 0x20
+        // Push guest frame ($sp - 0x20, saved $ra at +0x10) so scheduler resumes into label_256164 on checkpoint.
+        std::memcpy(rdram + ((frameSp + 0x10u) & PS2_RAM_MASK), &savedRa64, 8);
+        SET_GPR_S32(ctx, 29, static_cast<int32_t>(frameSp));
+        SET_GPR_S32(ctx, 4, static_cast<int32_t>(ADD32(script, static_cast<uint32_t>(static_cast<int32_t>(entry.delta)))));
+        SET_GPR_U64(ctx, 5, static_cast<uint64_t>(op));
+        SET_GPR_U32(ctx, 31, kResumePcAfterHandler);
+
+        if (entry.fn) [[likely]]
+        {
+            ctx->pc = entry.fnAddr;
+            entry.fn(rdram, ctx, runtime);
+        }
+        else
+        {
+            ctx->pc = entry.fnAddr;
+            if (!runtime->dispatchGuestBranch(rdram, ctx, entry.fnAddr, 0x0025615Cu, kResumePcAfterHandler,
+                                              PS2Runtime::GuestBranchKind::IndirectCall, "JALR"))
+                return;
+        }
+
+        if (ctx->pc != kResumePcAfterHandler) [[unlikely]]
+            return; // Handler yielded/checkpointed; scheduler will resume at 0x256164 and pop guest frame.
+
+        const uint32_t rawRet = GPR_U32(ctx, 2);
+        const int32_t ret = static_cast<int32_t>(static_cast<int8_t>(rawRet & 0xFFu));
+        if (verify && ret != SRA32(static_cast<int32_t>(SLL32(rawRet, 24)), 24))
+        {
+            std::fprintf(stderr, "[script-vm-verify] sign-ext MISMATCH raw=0x%x ret=%d\n", rawRet, ret);
+            std::abort();
+        }
+        SET_GPR_S32(ctx, 4, ret);
+        SET_GPR_S32(ctx, 2, ret);
+        SET_GPR_U64(ctx, 31, savedRa64);
+        SET_GPR_S32(ctx, 29, static_cast<int32_t>(savedSp32));
+        ctx->pc = savedRa32;
+    }
+
     PS2_GUEST_CC void traceTeleport(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         float pos[3];
@@ -1814,6 +2038,1087 @@ namespace
         FUN_002723e8_0x2723e8(rdram, ctx, runtime);
     }
 
+    // Pure-leaf entity/math/lookup helpers (Frente C: 0x003F4730, 0x002852A8, 0x003E5D98, 0x0030C984, 0x004101D8, 0x001AAA38, 0x0040FFC0)
+    // and trig leaves (0x0044A2D0 sinf, 0x0044A0E0 cosf, 0x0044A648 atan2f).
+    // Kill-switches: VCS_NATIVE_HELPERS=0, VCS_NATIVE_HELPERS_VERIFY=1; VCS_NATIVE_TRIG=0, VCS_NATIVE_TRIG_VERIFY=1.
+    bool nativeHelpersEnabled()
+    {
+        static const bool on = !vcs_env::off("VCS_NATIVE_HELPERS");
+        return on;
+    }
+    bool verifyHelpersEnabled()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("VCS_NATIVE_HELPERS_VERIFY");
+            return e && *e && e[0] != '0';
+        }();
+        return on;
+    }
+    bool nativeTrigEnabled()
+    {
+        static const bool on = !vcs_env::off("VCS_NATIVE_TRIG");
+        return on;
+    }
+    bool verifyTrigEnabled()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("VCS_NATIVE_TRIG_VERIFY");
+            return e && *e && e[0] != '0';
+        }();
+        return on;
+    }
+
+    PS2Runtime::RecompiledFunction g_origFlag2Bits = nullptr;
+    PS2Runtime::RecompiledFunction g_origGetPad = nullptr;
+    PS2Runtime::RecompiledFunction g_origFtoi = nullptr;
+    PS2Runtime::RecompiledFunction g_origFloorMask = nullptr;
+    PS2Runtime::RecompiledFunction g_origVuBlend4 = nullptr;
+    PS2Runtime::RecompiledFunction g_origNoise2D = nullptr;
+    PS2Runtime::RecompiledFunction g_origSetVec4 = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatDot = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatSub = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatAdd = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatNormSq = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatNorm = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatTo3x3 = nullptr;
+    PS2Runtime::RecompiledFunction g_origQuatPosMat = nullptr;
+    PS2Runtime::RecompiledFunction g_origHanimUpdate = nullptr;
+    PS2Runtime::RecompiledFunction g_origFindAudioSpot = nullptr;
+    PS2Runtime::RecompiledFunction g_origRslDirty = nullptr;
+    PS2Runtime::RecompiledFunction g_origFindPlayer = nullptr;
+    PS2Runtime::RecompiledFunction g_origSetMoveSpeed = nullptr;
+    PS2Runtime::RecompiledFunction g_origMarkVehHit = nullptr;
+    PS2Runtime::RecompiledFunction g_origSinf = nullptr;
+    PS2Runtime::RecompiledFunction g_origCosf = nullptr;
+    PS2Runtime::RecompiledFunction g_origAtan2f = nullptr;
+
+    PS2_GUEST_CC void getFlag2BitsNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x003F4730u || !nativeHelpersEnabled())
+        {
+            g_origFlag2Bits(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *ptr = xformFastPtr(rdram, GPR_U32(ctx, 4), 0x14u, false);
+        if (!ptr)
+        {
+            g_origFlag2Bits(rdram, ctx, runtime);
+            return;
+        }
+        uint32_t word = 0;
+        std::memcpy(&word, ptr + 0x10u, 4u);
+        const uint32_t ret = (word >> ((GPR_U32(ctx, 5) & 0xFu) << 1)) & 3u;
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            g_origFlag2Bits(rdram, ctx, runtime);
+            if (GPR_U32(ctx, 2) != ret && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x3F4730 DIFF nat=%u orig=%u\n", ret, GPR_U32(ctx, 2));
+            return;
+        }
+        SET_GPR_U64(ctx, 2, ret);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void getPadNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x002852A8u || !nativeHelpersEnabled())
+        {
+            g_origGetPad(rdram, ctx, runtime);
+            return;
+        }
+        const int32_t ret = static_cast<int32_t>(0x005147A8u + static_cast<uint32_t>(GPR_S32(ctx, 4) * 0xD4));
+        SET_GPR_S32(ctx, 2, ret);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void ftoiNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0030C984u || !nativeHelpersEnabled())
+        {
+            g_origFtoi(rdram, ctx, runtime);
+            return;
+        }
+        const int32_t iv = FPU_CVT_W_S(ctx->f[12]);
+        std::memcpy(&ctx->f[0], &iv, sizeof(iv));
+        SET_GPR_S32(ctx, 2, iv);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    inline float floorMaskCore(float f)
+    {
+        if (FPU_C_OLT_S(f, 1.0f))
+            return 0.0f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4u);
+        const uint32_t shift = ((bits >> 23) + 1u) & 0x1Fu;
+        bits &= ~(0x7FFFFFu >> shift);
+        float out = 0.0f;
+        std::memcpy(&out, &bits, 4u);
+        return out;
+    }
+
+    PS2_GUEST_CC void floorMaskNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x004101D8u || !nativeHelpersEnabled())
+        {
+            g_origFloorMask(rdram, ctx, runtime);
+            return;
+        }
+        const float nat = floorMaskCore(ctx->f[12]);
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            g_origFloorMask(rdram, ctx, runtime);
+            if (std::memcmp(&ctx->f[0], &nat, 4u) != 0 && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x4101D8 DIFF nat=%.6f orig=%.6f\n", nat, ctx->f[0]);
+            return;
+        }
+        ctx->f[0] = nat;
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    inline __m128 vuBlend4Core(const float *m, const float *w)
+    {
+        const __m128 vw = _mm_loadu_ps(w);
+        __m128 acc = PS2_VMUL(_mm_loadu_ps(m + 0), _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(0, 0, 0, 0)));
+        acc = PS2_VADD(acc, PS2_VMUL(_mm_loadu_ps(m + 4), _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(1, 1, 1, 1))));
+        acc = PS2_VADD(acc, PS2_VMUL(_mm_loadu_ps(m + 8), _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(2, 2, 2, 2))));
+        acc = PS2_VADD(acc, PS2_VMUL(_mm_loadu_ps(m + 12), _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(3, 3, 3, 3))));
+        return acc;
+    }
+
+    PS2_GUEST_CC void vuBlend4Native(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x001AAA38u || !nativeHelpersEnabled())
+        {
+            g_origVuBlend4(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t outAddr = GPR_U32(ctx, 4) & ~0xFu;
+        const uint32_t mAddr = GPR_U32(ctx, 5) & ~0xFu;
+        const uint32_t wAddr = GPR_U32(ctx, 6) & ~0xFu;
+        uint8_t *outPtr = xformFastPtr(rdram, outAddr, 16u, true);
+        const uint8_t *mPtr = xformFastPtr(rdram, mAddr, 64u, false);
+        const uint8_t *wPtr = xformFastPtr(rdram, wAddr, 16u, false);
+        if (!outPtr || !mPtr || !wPtr)
+        {
+            g_origVuBlend4(rdram, ctx, runtime);
+            return;
+        }
+        alignas(16) float m[16], w[4];
+        std::memcpy(m, mPtr, 64u);
+        std::memcpy(w, wPtr, 16u);
+        const __m128 vw = _mm_load_ps(w);
+        const __m128 vf1 = _mm_load_ps(m + 0);
+        const __m128 vf2 = _mm_load_ps(m + 4);
+        const __m128 vf3 = _mm_load_ps(m + 8);
+        const __m128 vf4 = _mm_load_ps(m + 12);
+        __m128 acc = PS2_VMUL(vf1, _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(0, 0, 0, 0)));
+        acc = PS2_VADD(acc, PS2_VMUL(vf2, _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(1, 1, 1, 1))));
+        acc = PS2_VADD(acc, PS2_VMUL(vf3, _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(2, 2, 2, 2))));
+        const __m128 outVec = PS2_VADD(acc, PS2_VMUL(vf4, _mm_shuffle_ps(vw, vw, _MM_SHUFFLE(3, 3, 3, 3))));
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            alignas(16) float nat[4];
+            _mm_store_ps(nat, outVec);
+            g_origVuBlend4(rdram, ctx, runtime);
+            if (std::memcmp(nat, outPtr, 16u) != 0 && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x1AAA38 DIFF\n");
+            return;
+        }
+        ctx->vu0_vf[5] = vw;
+        ctx->vu0_vf[1] = vf1;
+        ctx->vu0_vf[3] = vf3;
+        ctx->vu0_vf[4] = vf4;
+        ctx->vu0_acc = acc;
+        ctx->vu0_vf[2] = outVec;
+        _mm_storeu_ps(reinterpret_cast<float *>(outPtr), outVec);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    bool sampleNoise2DCore(uint8_t *rdram, float fuIn, float fvIn, uint32_t tblAddr, int32_t shift,
+                           uint8_t *out1, uint8_t *out2)
+    {
+        const uint8_t *tbl = xformFastPtr(rdram, tblAddr, 0x30u, false);
+        if (!tbl || !out1 || !out2)
+            return false;
+
+        int32_t sh0 = 0, sh1 = 0;
+        uint32_t arrA = 0, arrB = 0, maskU = 0, maskV = 0;
+        std::memcpy(&sh0, tbl + 0u, 4u);
+        std::memcpy(&sh1, tbl + 4u, 4u);
+        std::memcpy(&arrA, tbl + 8u, 4u);
+        std::memcpy(&arrB, tbl + 12u, 4u);
+        std::memcpy(&maskU, tbl + 40u, 4u);
+        std::memcpy(&maskV, tbl + 44u, 4u);
+
+        const int32_t s0 = static_cast<int32_t>(1u << ((sh0 + shift) & 0x1Fu));
+        const int32_t s1 = static_cast<int32_t>(1u << ((sh1 + shift) & 0x1Fu));
+        const float u = FPU_MUL_S(fuIn, FPU_CVT_S_W(s0));
+        const float v = FPU_MUL_S(fvIn, FPU_CVT_S_W(s1));
+        const float fu = floorMaskCore(u);
+        const float fv = floorMaskCore(v);
+        const uint32_t iu = static_cast<uint32_t>(FPU_CVT_W_S(fu)) & maskU;
+        const uint32_t iv = static_cast<uint32_t>(FPU_CVT_W_S(fv)) & maskV;
+        const float du = FPU_SUB_S(u, fu);
+        const float dv = FPU_SUB_S(v, fv);
+        const float invDv = FPU_SUB_S(1.0f, dv);
+        const float dudv = FPU_MUL_S(du, dv);
+        // Guest stores du*dv in both weights[2] and weights[3] (0x4100c8 / 0x4100cc).
+        const float w[4] = {
+            FPU_MUL_S(FPU_SUB_S(1.0f, du), invDv),
+            FPU_MUL_S(du, invDv),
+            dudv,
+            dudv,
+        };
+
+        auto blendTable = [&](uint32_t arrBase, uint8_t *dst) -> bool {
+            const uint8_t *colPtr = xformFastPtr(rdram, arrBase + iu * 4u, 8u, false);
+            if (!colPtr)
+                return false;
+            uint32_t r0Addr = 0, r1Addr = 0;
+            std::memcpy(&r0Addr, colPtr + 0u, 4u);
+            std::memcpy(&r1Addr, colPtr + 4u, 4u);
+            const uint32_t off = iv * 16u;
+            const uint8_t *r0 = xformFastPtr(rdram, (r0Addr + off) & ~0xFu, 32u, false);
+            const uint8_t *r1 = xformFastPtr(rdram, (r1Addr + off) & ~0xFu, 32u, false);
+            if (!r0 || !r1)
+                return false;
+            alignas(16) float mat[16];
+            std::memcpy(mat + 0, r0 + 0u, 16u);
+            std::memcpy(mat + 4, r1 + 0u, 16u);
+            std::memcpy(mat + 8, r0 + 16u, 16u);
+            std::memcpy(mat + 12, r1 + 16u, 16u);
+            const __m128 acc = vuBlend4Core(mat, w);
+            _mm_storeu_ps(reinterpret_cast<float *>(dst), acc);
+            return true;
+        };
+        return blendTable(arrA, out1) && blendTable(arrB, out2);
+    }
+
+    bool runSampleNoise2DNative(uint8_t *rdram, R5900Context *ctx)
+    {
+        return sampleNoise2DCore(rdram, ctx->f[12], ctx->f[13], GPR_U32(ctx, 4), GPR_S32(ctx, 7),
+                                 xformFastPtr(rdram, GPR_U32(ctx, 5) & ~0xFu, 16u, true),
+                                 xformFastPtr(rdram, GPR_U32(ctx, 6) & ~0xFu, 16u, true));
+    }
+
+    PS2Runtime::RecompiledFunction g_origVec4Scale = nullptr;
+    PS2Runtime::RecompiledFunction g_origVec4Add = nullptr;
+    PS2Runtime::RecompiledFunction g_origNoiseVec4 = nullptr;
+
+    PS2_GUEST_CC void vec4ScaleNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0032E530u || !nativeHelpersEnabled())
+        {
+            g_origVec4Scale(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *dst = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, true);
+        const uint8_t *src = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, false);
+        if (!dst || !src)
+        {
+            g_origVec4Scale(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t savedCsr = _mm_getcsr();
+        _mm_setcsr(savedCsr | 0x8040u);
+        alignas(16) float v[4];
+        std::memcpy(v, src, 16u);
+        const __m128 res = PS2_VMUL(_mm_load_ps(v), _mm_set1_ps(ctx->f[12]));
+        _mm_setcsr(savedCsr);
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            alignas(16) float nat[4];
+            _mm_store_ps(nat, res);
+            g_origVec4Scale(rdram, ctx, runtime);
+            if (std::memcmp(nat, dst, 16u) != 0 && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x32E530 DIFF\n");
+            return;
+        }
+        ctx->vu0_vf[1] = res;
+        _mm_storeu_ps(reinterpret_cast<float *>(dst), res);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void vec4AddNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0032E388u || !nativeHelpersEnabled())
+        {
+            g_origVec4Add(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *dst = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, true);
+        const uint8_t *a = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, false);
+        const uint8_t *b = xformFastPtr(rdram, GPR_U32(ctx, 6), 16u, false);
+        if (!dst || !a || !b)
+        {
+            g_origVec4Add(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t savedCsr = _mm_getcsr();
+        _mm_setcsr(savedCsr | 0x8040u);
+        alignas(16) float va[4], vb[4];
+        std::memcpy(va, a, 16u);
+        std::memcpy(vb, b, 16u);
+        const __m128 res = PS2_VADD(_mm_load_ps(vb), _mm_load_ps(va));
+        _mm_setcsr(savedCsr);
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            alignas(16) float nat[4];
+            _mm_store_ps(nat, res);
+            g_origVec4Add(rdram, ctx, runtime);
+            if (std::memcmp(nat, dst, 16u) != 0 && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x32E388 DIFF\n");
+            return;
+        }
+        ctx->vu0_vf[1] = res;
+        _mm_storeu_ps(reinterpret_cast<float *>(dst), res);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    bool runSampleNoiseVec4Native(uint8_t *rdram, R5900Context *ctx)
+    {
+        const uint32_t outAddr = GPR_U32(ctx, 4);
+        const uint32_t tblAddr = GPR_U32(ctx, 5);
+        uint8_t *outPtr = xformFastPtr(rdram, outAddr & ~0xFu, 16u, true);
+        const uint8_t *tbl = xformFastPtr(rdram, tblAddr, 0x30u, false);
+        if (!outPtr || !tbl)
+            return false;
+        int32_t idx0 = 0, idx1 = 0;
+        float blend = 0.0f;
+        std::memcpy(&idx0, tbl + 0x10u, 4u);
+        std::memcpy(&idx1, tbl + 0x14u, 4u);
+        std::memcpy(&blend, tbl + 0x24u, 4u);
+        if (static_cast<uint32_t>(idx0) > 1u || static_cast<uint32_t>(idx1) > 1u)
+            return false;
+
+        alignas(16) float rowA[16]{}, rowB[16]{};
+        for (int32_t sh = 0; sh < 3; ++sh)
+        {
+            if (!sampleNoise2DCore(rdram, ctx->f[12], ctx->f[13], tblAddr, sh,
+                                     reinterpret_cast<uint8_t *>(rowA + sh * 4),
+                                     reinterpret_cast<uint8_t *>(rowB + sh * 4)))
+                return false;
+        }
+        const float w[4] = {1.0f, 0.5f, 0.25f, 0.0f};
+        const __m128 vecA = vuBlend4Core(rowA, w);
+        const __m128 vecB = vuBlend4Core(rowB, w);
+        const __m128 v0 = (idx0 == 0) ? vecA : vecB;
+        const __m128 v1 = (idx1 == 0) ? vecA : vecB;
+        const uint32_t savedCsr = _mm_getcsr();
+        _mm_setcsr(savedCsr | 0x8040u);
+        const __m128 s0 = PS2_VMUL(v0, _mm_set1_ps(FPU_SUB_S(1.0f, blend)));
+        const __m128 s1 = PS2_VMUL(v1, _mm_set1_ps(blend));
+        const __m128 res = PS2_VADD(s1, s0);
+        _mm_setcsr(savedCsr);
+        ctx->vu0_vf[1] = res;
+        _mm_storeu_ps(reinterpret_cast<float *>(outPtr), res);
+        SET_GPR_S32(ctx, 2, static_cast<int32_t>(outAddr));
+        return true;
+    }
+
+    PS2_GUEST_CC void sampleNoiseVec4Native(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0040FCC8u || !nativeHelpersEnabled())
+        {
+            g_origNoiseVec4(rdram, ctx, runtime);
+            return;
+        }
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            uint8_t *outPtr = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, true);
+            const R5900Context saved = *ctx;
+            if (!outPtr || !runSampleNoiseVec4Native(rdram, ctx))
+            {
+                *ctx = saved;
+                g_origNoiseVec4(rdram, ctx, runtime);
+                return;
+            }
+            uint8_t nat[16];
+            std::memcpy(nat, outPtr, 16u);
+            const int32_t natRet = GPR_S32(ctx, 2);
+            *ctx = saved;
+            const uint32_t ra = GPR_U32(ctx, 31);
+            g_origNoiseVec4(rdram, ctx, runtime);
+            if (ctx->pc == ra &&
+                (GPR_S32(ctx, 2) != natRet || std::memcmp(nat, outPtr, 16u) != 0) &&
+                diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+            {
+                std::fprintf(stderr, "[helpers-verify] 0x40FCC8 DIFF\n");
+            }
+            return;
+        }
+        if (!runSampleNoiseVec4Native(rdram, ctx))
+        {
+            g_origNoiseVec4(rdram, ctx, runtime);
+            return;
+        }
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void sampleNoiseMap2DNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0040FFC0u || !nativeHelpersEnabled())
+        {
+            g_origNoise2D(rdram, ctx, runtime);
+            return;
+        }
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            uint8_t *out1 = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, true);
+            uint8_t *out2 = xformFastPtr(rdram, GPR_U32(ctx, 6), 16u, true);
+            const R5900Context saved = *ctx;
+            if (!out1 || !out2 || !runSampleNoise2DNative(rdram, ctx))
+            {
+                *ctx = saved;
+                g_origNoise2D(rdram, ctx, runtime);
+                return;
+            }
+            uint8_t nat1[16], nat2[16];
+            std::memcpy(nat1, out1, 16u);
+            std::memcpy(nat2, out2, 16u);
+            *ctx = saved;
+            const uint32_t ra = GPR_U32(ctx, 31);
+            g_origNoise2D(rdram, ctx, runtime);
+            if (ctx->pc == ra &&
+                (std::memcmp(nat1, out1, 16u) != 0 || std::memcmp(nat2, out2, 16u) != 0) &&
+                diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+            {
+                std::fprintf(stderr, "[helpers-verify] 0x40FFC0 DIFF\n");
+            }
+            return;
+        }
+        if (!runSampleNoise2DNative(rdram, ctx))
+        {
+            g_origNoise2D(rdram, ctx, runtime);
+            return;
+        }
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    inline int32_t floatUlpDiff(float a, float b)
+    {
+        if (a == b)
+            return 0;
+        int32_t ia = 0, ib = 0;
+        std::memcpy(&ia, &a, 4u);
+        std::memcpy(&ib, &b, 4u);
+        if (ia < 0)
+            ia = static_cast<int32_t>(0x80000000u - static_cast<uint32_t>(ia));
+        if (ib < 0)
+            ib = static_cast<int32_t>(0x80000000u - static_cast<uint32_t>(ib));
+        const int64_t d = static_cast<int64_t>(ia) - static_cast<int64_t>(ib);
+        return static_cast<int32_t>(d < 0 ? -d : d);
+    }
+
+    PS2_GUEST_CC void sinfNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0044A2D0u || !nativeTrigEnabled())
+        {
+            g_origSinf(rdram, ctx, runtime);
+            return;
+        }
+        const float x = ctx->f[12];
+        const float nat = std::isfinite(x) ? std::sinf(x) : (x - x);
+        if (verifyTrigEnabled()) [[unlikely]]
+        {
+            static std::atomic<int32_t> maxUlp{0};
+            g_origSinf(rdram, ctx, runtime);
+            const int32_t ulp = floatUlpDiff(nat, ctx->f[0]);
+            if (ulp > maxUlp.load(std::memory_order_relaxed))
+            {
+                maxUlp.store(ulp, std::memory_order_relaxed);
+                if (ulp > 4)
+                    std::fprintf(stderr, "[trig-verify] sinf(%.7g) nat=%.8g orig=%.8g ulp=%d\n", x, nat, ctx->f[0], ulp);
+            }
+            return;
+        }
+        ctx->f[0] = nat;
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void cosfNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0044A0E0u || !nativeTrigEnabled())
+        {
+            g_origCosf(rdram, ctx, runtime);
+            return;
+        }
+        const float x = ctx->f[12];
+        const float nat = std::isfinite(x) ? std::cosf(x) : (x - x);
+        if (verifyTrigEnabled()) [[unlikely]]
+        {
+            static std::atomic<int32_t> maxUlp{0};
+            g_origCosf(rdram, ctx, runtime);
+            const int32_t ulp = floatUlpDiff(nat, ctx->f[0]);
+            if (ulp > maxUlp.load(std::memory_order_relaxed))
+            {
+                maxUlp.store(ulp, std::memory_order_relaxed);
+                if (ulp > 4)
+                    std::fprintf(stderr, "[trig-verify] cosf(%.7g) nat=%.8g orig=%.8g ulp=%d\n", x, nat, ctx->f[0], ulp);
+            }
+            return;
+        }
+        ctx->f[0] = nat;
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2Runtime::RecompiledFunction g_origFloorf = nullptr;
+
+    PS2_GUEST_CC void floorfNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float x = ctx->f[12];
+        if (ctx->pc != 0x0044A1E8u || !nativeTrigEnabled() || !std::isfinite(x))
+        {
+            g_origFloorf(rdram, ctx, runtime);
+            return;
+        }
+        const float nat = std::floorf(x);
+        if (verifyTrigEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            g_origFloorf(rdram, ctx, runtime);
+            if (std::memcmp(&nat, &ctx->f[0], 4u) != 0 && diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[trig-verify] floorf(%.7g) nat=%.8g orig=%.8g\n", x, nat, ctx->f[0]);
+            return;
+        }
+        ctx->f[0] = nat;
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void atan2fNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float y = ctx->f[12], x = ctx->f[13];
+        if (ctx->pc != 0x0044A648u || !nativeTrigEnabled() || !std::isfinite(y) || !std::isfinite(x) ||
+            (y == 0.0f && x == 0.0f))
+        {
+            g_origAtan2f(rdram, ctx, runtime);
+            return;
+        }
+        const float nat = std::atan2f(y, x);
+        if (verifyTrigEnabled()) [[unlikely]]
+        {
+            static std::atomic<int32_t> maxUlp{0};
+            g_origAtan2f(rdram, ctx, runtime);
+            const int32_t ulp = floatUlpDiff(nat, ctx->f[0]);
+            if (ulp > maxUlp.load(std::memory_order_relaxed))
+            {
+                maxUlp.store(ulp, std::memory_order_relaxed);
+                if (ulp > 4)
+                    std::fprintf(stderr, "[trig-verify] atan2f(%.7g,%.7g) nat=%.8g orig=%.8g ulp=%d\n",
+                                 y, x, nat, ctx->f[0], ulp);
+            }
+            return;
+        }
+        ctx->f[0] = nat;
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void setVec4Native(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x00473238u || !nativeHelpersEnabled())
+        {
+            g_origSetVec4(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *out = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, true);
+        if (!out)
+        {
+            g_origSetVec4(rdram, ctx, runtime);
+            return;
+        }
+        const float v[4] = {ctx->f[12], ctx->f[13], ctx->f[14], ctx->f[15]};
+        std::memcpy(out, v, 16u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    inline float quatDotCore(const float *a, const float *b)
+    {
+        return FPU_ADD_S(FPU_ADD_S(FPU_ADD_S(FPU_MUL_S(a[0], b[0]), FPU_MUL_S(a[1], b[1])),
+                                   FPU_MUL_S(a[2], b[2])),
+                         FPU_MUL_S(a[3], b[3]));
+    }
+
+    inline void quatTo3x3Core(const float *q, float *m)
+    {
+        const float x = q[0], y = q[1], z = q[2], w = q[3];
+        const float x2 = FPU_ADD_S(x, x), y2 = FPU_ADD_S(y, y), z2 = FPU_ADD_S(z, z);
+        const float xx = FPU_MUL_S(x, x2), wx = FPU_MUL_S(w, x2);
+        m[2] = FPU_SUB_S(FPU_MUL_S(x, z2), FPU_MUL_S(w, y2));
+        m[1] = FPU_ADD_S(FPU_MUL_S(x, y2), FPU_MUL_S(w, z2));
+        m[6] = FPU_ADD_S(FPU_MUL_S(y, z2), wx);
+        m[10] = FPU_SUB_S(1.0f, FPU_ADD_S(xx, FPU_MUL_S(y, y2)));
+        m[0] = FPU_SUB_S(1.0f, FPU_ADD_S(FPU_MUL_S(y, y2), FPU_MUL_S(z, z2)));
+        m[5] = FPU_SUB_S(1.0f, FPU_ADD_S(xx, FPU_MUL_S(z, z2)));
+        m[4] = FPU_SUB_S(FPU_MUL_S(x, y2), FPU_MUL_S(w, z2));
+        m[8] = FPU_ADD_S(FPU_MUL_S(x, z2), FPU_MUL_S(w, y2));
+        m[9] = FPU_SUB_S(FPU_MUL_S(y, z2), wx);
+    }
+
+    PS2_GUEST_CC void quatDotNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x00405140u || !nativeHelpersEnabled())
+        {
+            g_origQuatDot(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *a = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, false);
+        const uint8_t *b = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, false);
+        if (!a || !b)
+        {
+            g_origQuatDot(rdram, ctx, runtime);
+            return;
+        }
+        float fa[4], fb[4];
+        std::memcpy(fa, a, 16u);
+        std::memcpy(fb, b, 16u);
+        ctx->f[0] = quatDotCore(fa, fb);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    template <uint32_t Pc, PS2Runtime::RecompiledFunction *Orig, bool Add>
+    PS2_GUEST_CC void quatAddSubNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != Pc || !nativeHelpersEnabled())
+        {
+            (*Orig)(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t dstAddr = GPR_U32(ctx, 4);
+        uint8_t *dst = xformFastPtr(rdram, dstAddr, 16u, true);
+        const uint8_t *src = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, false);
+        if (!dst || !src)
+        {
+            (*Orig)(rdram, ctx, runtime);
+            return;
+        }
+        float fa[4], fb[4];
+        std::memcpy(fa, dst, 16u);
+        std::memcpy(fb, src, 16u);
+        for (int i = 0; i < 4; ++i)
+            fa[i] = Add ? FPU_ADD_S(fa[i], fb[i]) : FPU_SUB_S(fa[i], fb[i]);
+        std::memcpy(dst, fa, 16u);
+        SET_GPR_U64(ctx, 2, GPR_U64(ctx, 4));
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void quatNormSqNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x00404FE0u || !nativeHelpersEnabled())
+        {
+            g_origQuatNormSq(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *q = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, false);
+        if (!q)
+        {
+            g_origQuatNormSq(rdram, ctx, runtime);
+            return;
+        }
+        float fq[4];
+        std::memcpy(fq, q, 16u);
+        ctx->f[0] = quatDotCore(fq, fq);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void quatNormalizeNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x00405010u || !nativeHelpersEnabled())
+        {
+            g_origQuatNorm(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *q = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, true);
+        if (!q)
+        {
+            g_origQuatNorm(rdram, ctx, runtime);
+            return;
+        }
+        float fq[4];
+        std::memcpy(fq, q, 16u);
+        const float n2 = quatDotCore(fq, fq);
+        if (FPU_C_EQ_S(n2, 0.0f))
+        {
+            fq[3] = 1.0f;
+        }
+        else
+        {
+            const float inv = FPU_DIV_S(1.0f, FPU_SQRT_S(n2));
+            fq[0] = FPU_MUL_S(fq[0], inv);
+            fq[3] = FPU_MUL_S(fq[3], inv);
+            fq[1] = FPU_MUL_S(fq[1], inv);
+            fq[2] = FPU_MUL_S(fq[2], inv);
+        }
+        std::memcpy(q, fq, 16u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void quatTo3x3Native(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x00404D70u || !nativeHelpersEnabled())
+        {
+            g_origQuatTo3x3(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *q = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, false);
+        uint8_t *m = xformFastPtr(rdram, GPR_U32(ctx, 5), 44u, true);
+        if (!q || !m)
+        {
+            g_origQuatTo3x3(rdram, ctx, runtime);
+            return;
+        }
+        float fq[4], fm[12];
+        std::memcpy(fq, q, 16u);
+        std::memcpy(fm, m, 44u);
+        quatTo3x3Core(fq, fm);
+        std::memcpy(m, fm, 44u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void quatPosToMatNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0024E420u || !nativeHelpersEnabled())
+        {
+            g_origQuatPosMat(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *q = xformFastPtr(rdram, GPR_U32(ctx, 4), 16u, false);
+        uint8_t *m = xformFastPtr(rdram, GPR_U32(ctx, 5), 44u, true);
+        if (!q || !m)
+        {
+            g_origQuatPosMat(rdram, ctx, runtime);
+            return;
+        }
+        float fq[4], fm[12];
+        std::memcpy(fq, q, 16u);
+        std::memcpy(fm, m, 44u);
+        quatTo3x3Core(fq, fm);
+        std::memcpy(m, fm, 44u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    bool runHanimHierarchyUpdateNative(uint8_t *rdram, uint32_t hierAddr)
+    {
+        const uint8_t *hier = xformFastPtr(rdram, hierAddr, 0x40u, false);
+        if (!hier)
+            return false;
+        int32_t numNodes = 0;
+        uint32_t matrixArrayAddr = 0, nodeInfoAddr = 0, parentFrameAddr = 0;
+        std::memcpy(&numNodes, hier + 0x04u, 4u);
+        std::memcpy(&matrixArrayAddr, hier + 0x28u, 4u);
+        std::memcpy(&nodeInfoAddr, hier + 0x30u, 4u);
+        std::memcpy(&parentFrameAddr, hier + 0x34u, 4u);
+
+        alignas(16) float rootMat[16]{};
+        rootMat[0] = 1.0f;
+        rootMat[5] = 1.0f;
+        rootMat[10] = 1.0f;
+        rootMat[15] = 1.0f;
+        if (parentFrameAddr)
+        {
+            const uint8_t *pf = xformFastPtr(rdram, parentFrameAddr, 8u, false);
+            if (!pf)
+                return false;
+            uint32_t nodeAddr = 0;
+            std::memcpy(&nodeAddr, pf + 4u, 4u);
+            if (nodeAddr)
+            {
+                const uint8_t *node = xformFastPtr(rdram, nodeAddr, 0x9Cu, false);
+                if (!node)
+                    return false;
+                uint32_t rootNodeAddr = 0;
+                std::memcpy(&rootNodeAddr, node + 0x98u, 4u);
+                const uint8_t *rootNode = xformFastPtr(rdram, rootNodeAddr, 4u, false);
+                if (!rootNode)
+                    return false;
+                if ((rootNode[3] & 1u) != 0u)
+                    return false; // let RslNodeGetLtm sync dirty parent hierarchy natively on next call
+                std::memcpy(rootMat, node + 0x50u, 64u);
+            }
+        }
+        if (numNodes <= 0)
+            return true;
+
+        const uint64_t animStride = 0x24u;
+        const uint8_t *animBytes = xformFastPtr(rdram, hierAddr + 0x38u, static_cast<uint64_t>(numNodes) * animStride, false);
+        const uint8_t *infoBytes = xformFastPtr(rdram, nodeInfoAddr, static_cast<uint64_t>(numNodes) * 8u, false);
+        uint8_t *matOutBytes = xformFastPtr(rdram, matrixArrayAddr, static_cast<uint64_t>(numNodes) * 64u, true);
+        if (!animBytes || !infoBytes || !matOutBytes)
+            return false;
+
+        alignas(16) float localMat[16]{};
+        localMat[3] = 0.0f;
+        localMat[7] = 0.0f;
+        localMat[11] = 0.0f;
+        localMat[15] = 1.0f;
+
+        const float *matStack[32]{};
+        int stackTop = 0;
+        const float *curParent = rootMat;
+
+        for (int32_t i = 0; i < numNodes; ++i)
+        {
+            const uint8_t *a = animBytes + static_cast<uint32_t>(i) * 0x24u;
+            float fq[4], ft[3];
+            std::memcpy(fq, a + 0x08u, 16u);
+            std::memcpy(ft, a + 0x18u, 12u);
+            quatTo3x3Core(fq, localMat);
+            localMat[12] = ft[0];
+            localMat[13] = ft[1];
+            localMat[14] = ft[2];
+
+            float *outM = reinterpret_cast<float *>(matOutBytes + static_cast<uint32_t>(i) * 64u);
+            rwMatrixMulHost(outM, localMat, curParent);
+
+            const uint8_t *info = infoBytes + static_cast<uint32_t>(i) * 8u;
+            uint32_t rslNodeAddr = 0;
+            std::memcpy(&rslNodeAddr, info + 4u, 4u);
+            if (rslNodeAddr)
+            {
+                uint8_t *rslNode = xformFastPtr(rdram, rslNodeAddr, 0x90u, true);
+                if (!rslNode)
+                    return false;
+                std::memcpy(rslNode + 0x10u, localMat, 64u);
+                std::memcpy(rslNode + 0x50u, outM, 64u);
+                rslNode[3] = static_cast<uint8_t>(rslNode[3] & 0xFDu);
+            }
+            const uint8_t treeFlags = info[2] & 3u;
+            if (treeFlags == 1u)
+            {
+                if (stackTop <= 0)
+                    return false;
+                curParent = matStack[--stackTop];
+            }
+            else if (treeFlags == 2u)
+            {
+                if (stackTop >= 32)
+                    return false;
+                matStack[stackTop++] = curParent;
+                curParent = outM;
+            }
+            else if (treeFlags == 0u)
+            {
+                curParent = outM;
+            }
+        }
+        return true;
+    }
+
+    PS2_GUEST_CC void hanimHierarchyUpdateNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0024E8D0u || !nativeHelpersEnabled())
+        {
+            g_origHanimUpdate(rdram, ctx, runtime);
+            return;
+        }
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            const uint32_t hierAddr = GPR_U32(ctx, 4);
+            const uint8_t *hier = xformFastPtr(rdram, hierAddr, 0x40u, false);
+            int32_t numNodes = 0;
+            uint32_t matAddr = 0;
+            if (hier)
+            {
+                std::memcpy(&numNodes, hier + 4u, 4u);
+                std::memcpy(&matAddr, hier + 0x28u, 4u);
+            }
+            uint8_t *matBytes = (hier && numNodes > 0) ? xformFastPtr(rdram, matAddr, static_cast<uint64_t>(numNodes) * 64u, true) : nullptr;
+            if (!matBytes)
+            {
+                g_origHanimUpdate(rdram, ctx, runtime);
+                return;
+            }
+            std::vector<uint8_t> savedMats(matBytes, matBytes + static_cast<size_t>(numNodes) * 64u);
+            const R5900Context saved = *ctx;
+            if (!runHanimHierarchyUpdateNative(rdram, hierAddr))
+            {
+                std::memcpy(matBytes, savedMats.data(), savedMats.size());
+                *ctx = saved;
+                g_origHanimUpdate(rdram, ctx, runtime);
+                return;
+            }
+            std::vector<uint8_t> natMats(matBytes, matBytes + static_cast<size_t>(numNodes) * 64u);
+            std::memcpy(matBytes, savedMats.data(), savedMats.size());
+            *ctx = saved;
+            const uint32_t ra = GPR_U32(ctx, 31);
+            g_origHanimUpdate(rdram, ctx, runtime);
+            if (ctx->pc == ra)
+            {
+                for (int32_t i = 0; i < numNodes; ++i)
+                {
+                    for (uint32_t col : {0u, 4u, 8u, 16u, 20u, 24u, 32u, 36u, 40u, 48u, 52u, 56u})
+                    {
+                        if (std::memcmp(natMats.data() + i * 64u + col, matBytes + i * 64u + col, 4u) != 0)
+                        {
+                            if (diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                                std::fprintf(stderr, "[helpers-verify] 0x24E8D0 DIFF node=%d off=%u\n", i, col);
+                            return;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (!runHanimHierarchyUpdateNative(rdram, GPR_U32(ctx, 4)))
+        {
+            g_origHanimUpdate(rdram, ctx, runtime);
+            return;
+        }
+        SET_GPR_S32(ctx, 2, 1);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void findNearestAudioSpotNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x002796A0u || !nativeHelpersEnabled())
+        {
+            g_origFindAudioSpot(rdram, ctx, runtime);
+            return;
+        }
+        const int32_t targetType = GPR_S32(ctx, 4);
+        const uint8_t *posBytes = xformFastPtr(rdram, GPR_U32(ctx, 5), 12u, false);
+        uint8_t *outIdxBytes = xformFastPtr(rdram, GPR_U32(ctx, 6), 4u, true);
+        const uint8_t *arrBytes = xformFastPtr(rdram, 0x00511960u, 64u * 48u, false);
+        if (!posBytes || !outIdxBytes || !arrBytes)
+        {
+            g_origFindAudioSpot(rdram, ctx, runtime);
+            return;
+        }
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        std::memcpy(&px, posBytes + 0u, 4u);
+        std::memcpy(&py, posBytes + 4u, 4u);
+        std::memcpy(&pz, posBytes + 8u, 4u);
+        float bestD = 60.0f;
+        int32_t found = 0, bestIdx = 0;
+        std::memcpy(&bestIdx, outIdxBytes, 4u);
+        for (int32_t i = 0; i < 64; ++i)
+        {
+            const uint8_t *e = arrBytes + static_cast<uint32_t>(i) * 48u;
+            int32_t typ = 0;
+            std::memcpy(&typ, e + 0u, 4u);
+            if (typ == targetType)
+            {
+                float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+                std::memcpy(&ex, e + 16u, 4u);
+                std::memcpy(&ey, e + 20u, 4u);
+                std::memcpy(&ez, e + 24u, 4u);
+                const float dx = FPU_SUB_S(px, ex), dy = FPU_SUB_S(py, ey), dz = FPU_SUB_S(pz, ez);
+                const float d = FPU_SQRT_S(FPU_ADD_S(FPU_ADD_S(FPU_MUL_S(dx, dx), FPU_MUL_S(dy, dy)), FPU_MUL_S(dz, dz)));
+                if (FPU_C_OLT_S(d, bestD))
+                {
+                    bestD = d;
+                    bestIdx = i;
+                    found = 1;
+                }
+            }
+        }
+        if (verifyHelpersEnabled()) [[unlikely]]
+        {
+            static std::atomic<uint64_t> diffs{0};
+            const int32_t savedIdx = [&] { int32_t t = 0; std::memcpy(&t, outIdxBytes, 4u); return t; }();
+            const uint32_t ra = GPR_U32(ctx, 31);
+            g_origFindAudioSpot(rdram, ctx, runtime);
+            if (ctx->pc != ra)
+                return; // Mid-loop eeCheckpointDue() yield; caller will resume at ctx->pc.
+            int32_t origIdx = 0;
+            std::memcpy(&origIdx, outIdxBytes, 4u);
+            if ((GPR_S32(ctx, 2) != found || (found && origIdx != bestIdx) || (!found && origIdx != savedIdx)) &&
+                diffs.fetch_add(1, std::memory_order_relaxed) < 20)
+                std::fprintf(stderr, "[helpers-verify] 0x2796A0 DIFF nat=%d(%d) orig=%d(%d) type=%d\n",
+                             found, bestIdx, GPR_S32(ctx, 2), origIdx, targetType);
+            return;
+        }
+        if (found)
+            std::memcpy(outIdxBytes, &bestIdx, 4u);
+        SET_GPR_S32(ctx, 2, found);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void rslNodeIsDirtyNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x001B4FA8u || !nativeHelpersEnabled())
+        {
+            g_origRslDirty(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t *node = xformFastPtr(rdram, GPR_U32(ctx, 4), 0x9Cu, false);
+        if (!node)
+        {
+            g_origRslDirty(rdram, ctx, runtime);
+            return;
+        }
+        uint32_t rootAddr = 0;
+        std::memcpy(&rootAddr, node + 0x98u, 4u);
+        const uint8_t *root = xformFastPtr(rdram, rootAddr, 4u, false);
+        if (!root)
+        {
+            g_origRslDirty(rdram, ctx, runtime);
+            return;
+        }
+        SET_GPR_U64(ctx, 2, root[3] & 1u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void findPlayerEntityPtrNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0024A430u || !nativeHelpersEnabled())
+        {
+            g_origFindPlayer(rdram, ctx, runtime);
+            return;
+        }
+        const uint8_t idx = rdram[0x004CD128u & PS2_RAM_MASK];
+        uint32_t ptr = 0;
+        std::memcpy(&ptr, rdram + ((0x004E4910u + static_cast<uint32_t>(idx) * 400u) & PS2_RAM_MASK), 4u);
+        SET_GPR_S32(ctx, 2, static_cast<int32_t>(ptr));
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void setMoveSpeedNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x003562C0u || !nativeHelpersEnabled())
+        {
+            g_origSetMoveSpeed(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *ent = xformFastPtr(rdram, GPR_U32(ctx, 4), 0x150u, true);
+        const uint8_t *vec = xformFastPtr(rdram, GPR_U32(ctx, 5), 16u, false);
+        if (!ent || !vec)
+        {
+            g_origSetMoveSpeed(rdram, ctx, runtime);
+            return;
+        }
+        std::memcpy(ent + 0x140u, vec, 16u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    PS2_GUEST_CC void markVehicleHitNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != 0x0043B558u || !nativeHelpersEnabled())
+        {
+            g_origMarkVehHit(rdram, ctx, runtime);
+            return;
+        }
+        uint8_t *veh = xformFastPtr(rdram, GPR_U32(ctx, 4), 0x218u, true);
+        if (!veh)
+        {
+            g_origMarkVehHit(rdram, ctx, runtime);
+            return;
+        }
+        veh[0x215u] = 1u;
+        veh[0x216u] = 0u;
+        std::memcpy(veh + 0x1F8u, rdram + (0x004CD104u & PS2_RAM_MASK), 4u);
+        std::memcpy(veh + 0x1FCu, rdram + (0x004CD104u & PS2_RAM_MASK), 4u);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
     // VCS_SKID_LOG=1: cAudioManager::ProcessVehicleSkidding (FUN_001BA600, a1 = cVehicleParams) inputs for vehicles
     // with a wheel not in the normal state
     PS2_GUEST_CC void logSkidding(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1903,6 +3208,7 @@ namespace
         vcs::installParticleTimingHooks(runtime); // particle fades and emitters on the time step (game/vcs_particle_timing.h)
         vcs::installEffectsTimingHooks(runtime);  // lightning, clouds, shake ... at 30 a second (game/vcs_effects_timing.h)
         vcs::installSirenTimingHooks(runtime);    // emergency siren / horn tap history (game/vcs_siren_timing.h)
+        vcs::sim_lod::install(runtime);           // ambient vehicle simulation LOD (after distance & physics timing)
         vcs::installScriptFixHooks(runtime); // mission scripts stuck above 30 fps (game/vcs_script_fixes.h)
         vcs::installMovieHooks(runtime);     // STINGS / INTRO played natively (game/vcs_movie.h)
         vcs::loading::install(runtime);      // fast save-load splash skip & idle poll step (game/vcs_loading.h)
@@ -1937,6 +3243,8 @@ namespace
             runtime.replaceFunction(0x00198408u, &tracePedWorldRemove);
             runtime.replaceFunction(0x002560D8u, &traceScriptCommand);
         }
+        if (!std::getenv("VCS_NATIVE_SCRIPT_VM") || std::getenv("VCS_NATIVE_SCRIPT_VM")[0] != '0')
+            runtime.replaceFunction(0x002560D8u, &scriptVmDispatchNative);
         if (std::getenv("VCS_TRACE_SECTORS"))
             runtime.replaceFunction(0x00240ED8u, &traceSector);
         if (std::getenv("VCS_TRACE_CELL"))
@@ -1980,6 +3288,66 @@ namespace
                 runtime.replaceFunction(0x0039E050u, &transformPointsNative<0x0039E050u, &g_origXformE050>);
         }
         vcs::col::install(runtime);
+        if (nativeHelpersEnabled())
+        {
+            if ((g_origFlag2Bits = runtime.lookupFunction(0x003F4730u)))
+                runtime.replaceFunction(0x003F4730u, &getFlag2BitsNative);
+            if ((g_origGetPad = runtime.lookupFunction(0x002852A8u)))
+                runtime.replaceFunction(0x002852A8u, &getPadNative);
+            if ((g_origFtoi = runtime.lookupFunction(0x0030C984u)))
+                runtime.replaceFunction(0x0030C984u, &ftoiNative);
+            if ((g_origFloorMask = runtime.lookupFunction(0x004101D8u)))
+                runtime.replaceFunction(0x004101D8u, &floorMaskNative);
+            if ((g_origVuBlend4 = runtime.lookupFunction(0x001AAA38u)))
+                runtime.replaceFunction(0x001AAA38u, &vuBlend4Native);
+            if ((g_origNoise2D = runtime.lookupFunction(0x0040FFC0u)))
+                runtime.replaceFunction(0x0040FFC0u, &sampleNoiseMap2DNative);
+            if ((g_origSetVec4 = runtime.lookupFunction(0x00473238u)))
+                runtime.replaceFunction(0x00473238u, &setVec4Native);
+            if ((g_origQuatDot = runtime.lookupFunction(0x00405140u)))
+                runtime.replaceFunction(0x00405140u, &quatDotNative);
+            if ((g_origQuatSub = runtime.lookupFunction(0x004050F0u)))
+                runtime.replaceFunction(0x004050F0u, &quatAddSubNative<0x004050F0u, &g_origQuatSub, false>);
+            if ((g_origQuatAdd = runtime.lookupFunction(0x004050A8u)))
+                runtime.replaceFunction(0x004050A8u, &quatAddSubNative<0x004050A8u, &g_origQuatAdd, true>);
+            if ((g_origQuatNormSq = runtime.lookupFunction(0x00404FE0u)))
+                runtime.replaceFunction(0x00404FE0u, &quatNormSqNative);
+            if ((g_origQuatNorm = runtime.lookupFunction(0x00405010u)))
+                runtime.replaceFunction(0x00405010u, &quatNormalizeNative);
+            if ((g_origQuatTo3x3 = runtime.lookupFunction(0x00404D70u)))
+                runtime.replaceFunction(0x00404D70u, &quatTo3x3Native);
+            if ((g_origQuatPosMat = runtime.lookupFunction(0x0024E420u)))
+                runtime.replaceFunction(0x0024E420u, &quatPosToMatNative);
+            if ((g_origHanimUpdate = runtime.lookupFunction(0x0024E8D0u)))
+                runtime.replaceFunction(0x0024E8D0u, &hanimHierarchyUpdateNative);
+            if ((g_origFindAudioSpot = runtime.lookupFunction(0x002796A0u)))
+                runtime.replaceFunction(0x002796A0u, &findNearestAudioSpotNative);
+            if ((g_origRslDirty = runtime.lookupFunction(0x001B4FA8u)))
+                runtime.replaceFunction(0x001B4FA8u, &rslNodeIsDirtyNative);
+            if ((g_origFindPlayer = runtime.lookupFunction(0x0024A430u)))
+                runtime.replaceFunction(0x0024A430u, &findPlayerEntityPtrNative);
+            if ((g_origSetMoveSpeed = runtime.lookupFunction(0x003562C0u)))
+                runtime.replaceFunction(0x003562C0u, &setMoveSpeedNative);
+            if ((g_origMarkVehHit = runtime.lookupFunction(0x0043B558u)))
+                runtime.replaceFunction(0x0043B558u, &markVehicleHitNative);
+            if ((g_origVec4Scale = runtime.lookupFunction(0x0032E530u)))
+                runtime.replaceFunction(0x0032E530u, &vec4ScaleNative);
+            if ((g_origVec4Add = runtime.lookupFunction(0x0032E388u)))
+                runtime.replaceFunction(0x0032E388u, &vec4AddNative);
+            if ((g_origNoiseVec4 = runtime.lookupFunction(0x0040FCC8u)))
+                runtime.replaceFunction(0x0040FCC8u, &sampleNoiseVec4Native);
+        }
+        if (nativeTrigEnabled())
+        {
+            if ((g_origSinf = runtime.lookupFunction(0x0044A2D0u)))
+                runtime.replaceFunction(0x0044A2D0u, &sinfNative);
+            if ((g_origCosf = runtime.lookupFunction(0x0044A0E0u)))
+                runtime.replaceFunction(0x0044A0E0u, &cosfNative);
+            if ((g_origAtan2f = runtime.lookupFunction(0x0044A648u)))
+                runtime.replaceFunction(0x0044A648u, &atan2fNative);
+            if ((g_origFloorf = runtime.lookupFunction(0x0044A1E8u)))
+                runtime.replaceFunction(0x0044A1E8u, &floorfNative);
+        }
         vcs::physguard::install(runtime);  // physics NaN/Inf/bounds & sector/entry list cycle guard (game/vcs_physguard.h)
         vcs::spawnguard::install(runtime); // CWorld::Add / CPhysical::Add vtable & AddPed args guard (after physguard & distance)
         vcs::rwcheck::install(runtime);    // RSL hierarchy & RslObject ownership/delete guard (game/vcs_rwcheck.h)

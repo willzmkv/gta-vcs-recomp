@@ -12,8 +12,9 @@ struct GSNativeDraw
 {
     enum Kind : uint32_t
     {
-        VcsWorld = 1, // render/shaders/gs_draw.hlsl vs_world: prelit world (float3 pos, float3 uv, uint rgba; 32 bytes)
-        VcsLit = 2,   // vs_lit: skinned + lit models (float3 skinned pos, float3 uv, float3 normal, pad; 48 bytes)
+        VcsWorld = 1,   // render/shaders/gs_draw.hlsl vs_world: prelit world (float3 pos, float3 uv, uint rgba; 32 bytes)
+        VcsLit = 2,     // vs_lit: skinned + lit models (float3 skinned pos, float3 uv, float3 normal, pad; 48 bytes)
+        VcsSkinned = 3, // vs_skinned: GPU-skinned static ped/model mesh + per-draw bone matrices in b2 (56 bytes)
     };
     uint32_t kind = 0;
     bool transient = false;         // vertices change from draw to draw: sent with the frame, not cached
@@ -25,10 +26,14 @@ struct GSNativeDraw
     float constants[124] = {};      // the vertex program's parameters (layout per kind, gs_draw.hlsl cbuffer Native)
     uint32_t constantCount = 0;
     // VcsLit drawn once per instance (vs_lit_inst; the distant proxies): per instance kInstanceFloats - the window
-    // matrix, the clip-test matrix and the light direction rows (constants 0-15, 32-47, 48-59) - the rest shared
+    // matrix, the clip-test matrix and the light direction rows (constants 0-15, 32-47, 48-59) - the rest shared.
+    // For VcsSkinned, instances points to instanceCount * 16 floats (4x4 column/row matrix vectors per bone, up to kMaxSkinBones).
     static constexpr uint32_t kInstanceFloats = 44, kMaxInstances = 64; // (gs_draw.hlsl VCS_LIT_INSTANCES)
+    static constexpr uint32_t kMaxSkinBones = (kMaxInstances * kInstanceFloats) / 16u; // 176 bones in b2
     const float *instances = nullptr;
-    uint32_t instanceCount = 0;     // 0: a plain draw
+    uint32_t instanceCount = 0;     // VcsLit: instance count (0 = plain); VcsSkinned: bone matrix count
+    static constexpr uint32_t instanceFloatsPerEntry(uint32_t drawKind) { return drawKind == VcsSkinned ? 16u : kInstanceFloats; }
+    uint32_t instanceBytes() const { return instanceCount * instanceFloatsPerEntry(kind) * 4u; }
 };
 
 class GSRasterBackend

@@ -43,5 +43,6 @@ namespace render
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).
+        rhi::ShaderCode skinnedVS;        // Frente E GPU skinning (VcsSkinned)
     const GsShaders &gsShaders(rhi::Backend backend);
 }

@@ -4,6 +4,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_direct_arena.h"
 
 #include <immintrin.h>
 
@@ -112,6 +113,7 @@ namespace vcs::anim
             }
             wr32(rdram, args + s.argCount * 4u, 0);
             alignas(16) static thread_local R5900Context ctx;
+            ps2directarena::TlsContextScope tlsScope(&ctx);
             // Copy active CPU/FPU state used by animation callbacks (skip ~850B VU0/COP0 register blocks)
             static_assert(offsetof(R5900Context, sa) < offsetof(R5900Context, vu0_vf));
             std::memcpy(&ctx, s.base, offsetof(R5900Context, vu0_vf));
