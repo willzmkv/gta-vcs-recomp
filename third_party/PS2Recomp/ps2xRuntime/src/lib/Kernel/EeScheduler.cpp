@@ -1819,6 +1819,8 @@ void EeScheduler::makeDormant(GuestThread &item)
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;
+    // [gta-recomp] a ChangeThreadPriority is dropped when the thread exits or is terminated (upstream 5261e83)
+    item.currentPriority = item.initialPriority;
     item.wait = {};
     item.resumeCompletion = {};
     item.suspendCount = 0;

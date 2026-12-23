@@ -1022,7 +1022,20 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+// [gta-recomp] CVT.S.W rounds toward zero like the EE (upstream 4a2fad2, checked there against ps2autotests): an integer
+// with more than 24 significant bits loses its low bits instead of rounding to the nearest float. The game's random
+// numbers are 31-bit integers scaled to 0..1: rounded to nearest, the largest ones came out as exactly 1.
+inline float ps2_cvt_s_w(int32_t value)
+{
+    if (static_cast<uint32_t>(value) + 0x01000000u <= 0x02000000u) [[likely]] // exact below 2^24 in magnitude
+        return static_cast<float>(value);
+    uint32_t magnitude = value < 0 ? 0u - static_cast<uint32_t>(value) : static_cast<uint32_t>(value);
+    const int dropped = std::bit_width(magnitude) - 24;
+    magnitude &= ~((1u << dropped) - 1u);
+    const float truncated = static_cast<float>(magnitude);
+    return value < 0 ? -truncated : truncated;
+}
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 // [gta-recomp] The EE FPU's CVT.W.S always truncates (rounds toward zero) and saturates: it has no rounding-mode
 // control and no NaN / infinity (exponent 255 is just a large number). nearbyintf rounded to nearest, so every
