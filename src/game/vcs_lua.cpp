@@ -205,6 +205,22 @@ namespace vcs::lua
             return lua_yield(L, 1);
         }
 
+        // load(chunk [, name [, mode [, env]]]) for text only: Lua does not check bytecode, and a crafted chunk corrupts
+        // the process's memory. A mod's "b" / "bt" mode is ignored; string.dump is removed with it.
+        int l_load_text(lua_State *L)
+        {
+            const bool hasEnv = !lua_isnone(L, 4);
+            lua_settop(L, 4);
+            lua_pushliteral(L, "t");
+            lua_replace(L, 3);
+            if (!hasEnv)
+                lua_settop(L, 3); // (a nil env would be the chunk's environment)
+            lua_pushvalue(L, lua_upvalueindex(1));
+            lua_insert(L, 1);
+            lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+            return lua_gettop(L);
+        }
+
         // game.native(opcode, arg1, arg2, ...)
         int l_game_native(lua_State *L)
         {
@@ -1025,6 +1041,15 @@ end
                 lua_setglobal(L, ban);
             }
 
+            // Text chunks only (l_load_text), and nothing that makes bytecode.
+            lua_getglobal(L, "load");
+            lua_pushcclosure(L, l_load_text, 1);
+            lua_setglobal(L, "load");
+            lua_getglobal(L, LUA_STRLIBNAME);
+            lua_pushnil(L);
+            lua_setfield(L, -2, "dump");
+            lua_pop(L, 1);
+
             lua_pushcfunction(L, l_print); lua_setglobal(L, "print");
             lua_pushcfunction(L, l_wait); lua_setglobal(L, "wait");
 
@@ -1488,6 +1513,15 @@ end
             vm.deadline = ps2x::hostNow() + std::chrono::milliseconds(kWatchdogMs);
             const char *script = R"LUA(
 assert(io == nil and os == nil and debug == nil and package == nil and dofile == nil and loadfile == nil)
+assert(string.dump == nil and ("").dump == nil)
+assert(load("return 41 + 1")() == 42)
+assert(load("return x", "c", "t", {x = 7})() == 7)
+local parts, at = {"return ", "5"}, 0
+assert(load(function() at = at + 1; return parts[at] end)() == 5)
+for _, mode in ipairs({"t", "b", "bt"}) do
+    local f, err = load("\27Lua\84\0\25\147\r\n\26\n", "bytecode", mode)
+    assert(f == nil and err:find("binary chunk"))
+end
 assert(fs.write("data.txt", "hello-vcs") == true)
 assert(fs.read("save/data.txt") == "hello-vcs")
 local okBad = pcall(function() fs.read("../escape.txt") end)
