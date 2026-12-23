@@ -56,28 +56,46 @@ namespace vcs
             const RUNTIME_FUNCTION *table = nullptr;
             size_t count = 0;
         };
-        const Pdata &mainPdata()
+        Pdata readPdata(HMODULE module)
         {
-            static const Pdata p = [] {
-                Pdata d;
-                const auto *image = reinterpret_cast<const unsigned char *>(GetModuleHandleW(nullptr));
-                const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image);
-                const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(image + dos->e_lfanew);
-                const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-                d.base = reinterpret_cast<uintptr_t>(image);
-                d.end = d.base + nt->OptionalHeader.SizeOfImage;
-                d.table = reinterpret_cast<const RUNTIME_FUNCTION *>(image + dir.VirtualAddress);
-                d.count = dir.Size / sizeof(RUNTIME_FUNCTION);
-                return d;
+            Pdata d;
+            const auto *image = reinterpret_cast<const unsigned char *>(module);
+            const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image);
+            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(image + dos->e_lfanew);
+            const IMAGE_DATA_DIRECTORY &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+            d.base = reinterpret_cast<uintptr_t>(image);
+            d.end = d.base + nt->OptionalHeader.SizeOfImage;
+            d.table = reinterpret_cast<const RUNTIME_FUNCTION *>(image + dir.VirtualAddress);
+            d.count = dir.Size / sizeof(RUNTIME_FUNCTION);
+            return d;
+        }
+        // vcs.exe first, then the system's DLLs a frame may be in: the C runtime's memcpy / memset / allocator and the
+        // kernel's calls. Read once, before any thread is stopped; these stay loaded to the end.
+        const std::vector<Pdata> &modules()
+        {
+            static const std::vector<Pdata> all = [] {
+                std::vector<Pdata> v{readPdata(GetModuleHandleW(nullptr))};
+                for (const wchar_t *name : {L"ntdll.dll", L"kernelbase.dll", L"kernel32.dll", L"ucrtbase.dll", L"vcruntime140.dll", L"msvcrt.dll"})
+                    if (HMODULE m = GetModuleHandleW(name))
+                        v.push_back(readPdata(m));
+                return v;
             }();
-            return p;
+            return all;
+        }
+        const Pdata *moduleOf(DWORD64 pc)
+        {
+            for (const Pdata &p : modules())
+                if (pc >= p.base && pc < p.end)
+                    return p.count ? &p : nullptr;
+            return nullptr;
         }
         PRUNTIME_FUNCTION lookupFunction(DWORD64 pc, DWORD64 *imageBase)
         {
-            const Pdata &p = mainPdata();
-            *imageBase = p.base;
-            if (pc < p.base || pc >= p.end || !p.count)
+            const Pdata *const found = moduleOf(pc);
+            if (!found)
                 return nullptr;
+            const Pdata &p = *found;
+            *imageBase = p.base;
             const DWORD rva = static_cast<DWORD>(pc - p.base);
             size_t lo = 0, hi = p.count;
             while (lo < hi)
@@ -101,7 +119,7 @@ namespace vcs
         }
         // up to n return addresses of a suspended thread's stack from its context. A fault while unwinding (a thread
         // caught where its unwind data does not describe the stack yet) ends the walk instead of the process. Only
-        // through vcs.exe's code: a frame in another module (a system DLL) ends the walk.
+        // through vcs.exe's code and modules()'s: a frame in another module (a driver) ends the walk.
         int unwindFrames(CONTEXT u, uintptr_t *out, int n)
         {
             int count = 0;
@@ -110,7 +128,7 @@ namespace vcs
                 for (; count < n;)
                 {
                     DWORD64 imageBase = 0;
-                    if (u.Rip < mainPdata().base || u.Rip >= mainPdata().end)
+                    if (!moduleOf(u.Rip))
                         break;
                     PRUNTIME_FUNCTION fe = lookupFunction(u.Rip, &imageBase);
                     if (!fe)
@@ -276,6 +294,7 @@ namespace vcs
                     callersOf.emplace_back(p, comma ? comma : p + std::strlen(p));
                     p = comma ? comma + 1 : p + std::strlen(p);
                 }
+            modules(); // read before the first thread is stopped
             std::unordered_map<uintptr_t, bool> callerMatch; // host RIP -> its function is one of callersOf
             auto symbolName = [](uintptr_t addr) -> std::string {
                 alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 256];
