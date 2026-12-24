@@ -444,7 +444,9 @@ namespace menuscreen
             {
                 chevron(right - 4, cy, true, ink);
                 chevron(right - 34, cy, false, ink);
-                const std::string count = std::to_string(std::max(0, choiceIndex(s, shownValue(s))) + 1) + " / " + std::to_string(s.choices.size());
+                std::string count = std::to_string(std::max(0, choiceIndex(s, shownValue(s))) + 1) + " / " + std::to_string(s.choices.size());
+                if (locked(s) && s.lockedText && !s.lockedText().empty()) // not one of the choices
+                    count.clear();
                 const float cw = width(kFontBody, 27, count);
                 text(kFontBody, 27, box(right - 58 - cw, y, cw + 2, kRowH), soft, count);
                 text(kFontBody, 27, box(right - 58 - cw - 16 - 400, y, 400, kRowH), ink, valueText(s), ui::Align::Right);

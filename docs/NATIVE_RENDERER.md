@@ -876,6 +876,22 @@ By quality mode (the same place, Vulkan, no MSAA, the game's highest cap of 100 
 | Performance | 1920x1080 | 100 fps, 6.5 / 1.9 | 81 fps, 12.3 / 8.9 |
 | Ultra Performance | 1280x720 | 100 fps, 5.0 / 1.8 | 90 fps, - / 8.8 |
 
+(That table was not guarded against other programs on the card. Off has no fixed value there, 60 to 72 fps with the street's
+traffic: the 59.5 -> 35.5 above is another run than this 72 -> 43, about 40 % less in both.)
+
+The project owner's screen, 3840x1620, their MSAA 2x with Off, samples repeated while another program's test ran:
+
+| 3840x1620 | Drawn at | FSR 3.1 | FSR 4.1 |
+|---|---|---|---|
+| Off | 3840x1620 | 87-100 fps, 9.2-11.4 | |
+| Native AA | 3840x1620 | 65 fps, 15.3 / 2.7 | 51 fps, 19.5 / 6.7 |
+| Quality | 2560x1080 | 96 fps, 8.7 / 1.4 | 72 fps, 13.9 / 6.4 |
+| Balanced | 2258x952 | 100 fps, 8.1 / 1.3 | 75 fps, 13.3 / 6.4 |
+| Performance | 1920x810 | 98 fps, 6.9 / 1.1 | 79 fps, 12.4 / 6.5 |
+| Ultra Performance | 1280x540 | 97 fps, 6.6 / 1.3 | 80 fps, 11.3 / 6.9 |
+
+So 4.1 is slower than Off there in every mode, and 3.1 gives the card room but no more fps: Off is already near the cap.
+
 4.1's cost follows the output's size, not the mode: 8.8 ms at 3840x2160, 6.5 at 3840x1620, 4.4 at 2560x1440 (Performance; 4.3
 without sharpening). AMD publishes 2.05 ms for an RX 7800 XT at 2560x1440: here it takes about twice that, on a slightly smaller
 card. The debug-view flag, on by mistake until 2026-12-24, was not the cause; why is not known.

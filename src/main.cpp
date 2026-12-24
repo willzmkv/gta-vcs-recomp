@@ -704,7 +704,8 @@ namespace
         s.label = "Upscaler";
         s.help = "Draws the game smaller and enlarges it to the window with AMD FSR: more frames per second when the "
                  "graphics card is the limit. FSR 3.1 and FSR 4.1 rebuild the detail from the frames before (Upscaler "
-                 "quality says how much smaller they draw) and replace MSAA; FSR 4.1 looks best and costs more. FSR 1 "
+                 "quality says how much smaller they draw) and replace MSAA; FSR 4.1 looks best and costs the most: on RX 6000 "
+                 "and RX 7000 cards it can be slower than Off. FSR 1 "
                  "only sharpens, and uses Render resolution. 3.1 and 4.1 need Vulkan or Direct3D 12 on Windows; 4.1 a "
                  "Radeon RX 6000 or newer (AMD's library picks the model for the card: INT8 up to RX 7000, FP8 on RX 9000).";
         s.type = Type::Choice;
