@@ -16,6 +16,7 @@
 #include "game/vcs_input.h"
 #include "game/vcs_keymap_view.h"
 #include "game/vcs_loading.h"
+#include "game/vcs_splash.h"
 #include "game/vcs_lua.h"
 #include "game/vcs_lua_hud_model.h"
 #include "game/vcs_memory.h"
@@ -3299,6 +3300,37 @@ namespace vcs
             return ok ? 0 : 1;
         }
 
+        // vcs::splash::widen: a wide loading picture on a screen of another shape - its plain sides go on, nothing is stretched
+        int checkWideSplash()
+        {
+            constexpr int kW = 160, kH = 90; // 16:9, blue; `busy`: its right edge is not plain
+            auto art = [&](bool busy) {
+                std::vector<uint8_t> p(kW * kH * 4u, 255u);
+                for (int y = 0; y < kH; ++y)
+                    for (int x = 0; x < kW; ++x)
+                    {
+                        uint8_t *q = p.data() + (y * kW + x) * 4;
+                        q[0] = static_cast<uint8_t>(x == 40 ? 255 : 10);
+                        q[1] = static_cast<uint8_t>(busy && x > 150 && (y / 8) % 2 ? 250 : 20);
+                        q[2] = 200;
+                    }
+                return p;
+            };
+            std::vector<uint8_t> out;
+            int w = 0, at = 0;
+            auto blue = [&](int x) { const uint8_t *q = out.data() + (45 * w + x) * 4; return q[0] == 10 && q[1] == 20 && q[2] == 200 && q[3] == 255; };
+            auto mark = [&] { return out[(45 * w + at + 40) * 4u] == 255; };
+            const bool same = vcs::splash::widen(art(false), kW, kH, 16.0f / 9.0f, out, w, at) && w == kW && at == 0 && mark();
+            const bool wide = vcs::splash::widen(art(false), kW, kH, 64.0f / 27.0f, out, w, at) && w == 213 && at == 26 && blue(0) && blue(w - 1) && mark();
+            const bool right = vcs::splash::widen(art(true), kW, kH, 32.0f / 9.0f, out, w, at) && w == 320 && at == 160 && blue(0) && mark();
+            const bool cut = vcs::splash::widen(art(false), kW, kH, 1.6f, out, w, at) && w == 144 && at == -5 && blue(0) && mark();
+            const bool narrow = !vcs::splash::widen(art(false), kW, kH, 4.0f / 3.0f, out, w, at);
+            const bool ok = same && wide && right && cut && narrow;
+            std::fprintf(stderr, "[selftest] %s wide-splash (16:9=%d 21:9=%d 32:9 busy edge=%d 16:10=%d 4:3=%d)\n", ok ? "ok  " : "FAIL", int(same),
+                         int(wide), int(right), int(cut), int(narrow));
+            return ok ? 0 : 1;
+        }
+
         // [gta-recomp][sa] Task 3.3: vcs_physguard, vcs_spawnguard, vcs_rwcheck pure seams.
         int checkStabilityGuards(PS2Runtime &runtime)
         {
@@ -4951,6 +4983,7 @@ namespace vcs
         failures += checkHookHelpers(runtime);
         failures += checkSchedulerDeferAndIdle(runtime);
         failures += checkLoadingPolicy();
+        failures += checkWideSplash();
         failures += checkStabilityGuards(runtime);
         failures += checkTemporalGuards(runtime);
         failures += checkAudioPacingAndMcJst();

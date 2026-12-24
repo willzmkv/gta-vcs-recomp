@@ -1159,6 +1159,15 @@ frame). It is called from many load paths (`0x346BAC`, `0x3C817C`, `0x45F3E4`, `
 is being loaded). **There is no title menu**: with an empty card the game goes from the loading screens straight into
 the opening sequence (the reference scenes' "flyover"), where Start does nothing; the frontend menu is the pause menu.
 
+**Loading screens in widescreen** (2026-12-24, `src/game/vcs_splash.cpp`; read from the generated code): `FUN_0021E170(a0 =
+message, 0: no progress bar; a2 = the picture's name, "loadsc7", 0: the last one)`. Its one call of the sprite routine
+`0x3DFF20` returns to `0x21E300`; the bar `0x21DFB0(f12 = 0..1)` is drawn in 480x272 units over the 4:3 picture: 32,246 ..
+147,254, white under (237,130,180), a black edge one unit out, a shadow (alpha 204) at 34,248 .. 151,258. The disc's pictures
+(`SPLASH/LOADSC0..11.XTX`, 512x512) are 4:3 with heads at the top edge and the logo in the corner: they can be neither cut
+nor stretched to a wide screen. With a mod's `SPLASH/LOADSC<n>.png` the window shows that one through the movies' path
+(`ps2ShowMovieFrame`) with the bar drawn on it, and the hooks leave out the game's splash and bar, so the frames beneath
+are black. It ends at the first frame kicked that is not a loading screen's.
+
 **Scope mask** (2026-11-06, the user's request to check the sniper scope at 16:9): the 2D pass `FUN_0021F348` draws a
 black mask before `CHud::Draw` (0x21f768) when the HUD's +0x2C28 is set (SET_BINOCULARS_MODE) or the weapon is 0x12,
 0x1E, 0x1F or 0x27 in camera mode 7, 8, 0x27, 0x28, 0x2E or 0x2F (5a's table). Each bar is a rect built by

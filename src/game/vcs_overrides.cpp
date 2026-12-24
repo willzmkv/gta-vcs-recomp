@@ -17,6 +17,7 @@
 #include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_loading.h"
+#include "game/vcs_splash.h"
 #include "game/vcs_physguard.h"
 #include "game/vcs_rwcheck.h"
 #include "game/vcs_spawnguard.h"
@@ -3221,6 +3222,7 @@ namespace
         vcs::sim_lod::install(runtime);           // ambient vehicle simulation LOD (after distance & physics timing)
         vcs::installScriptFixHooks(runtime); // mission scripts stuck above 30 fps (game/vcs_script_fixes.h)
         vcs::installMovieHooks(runtime);     // STINGS / INTRO played natively (game/vcs_movie.h)
+        vcs::splash::install(runtime);       // wide loading pictures from a mod (game/vcs_splash.h)
         vcs::loading::install(runtime);      // fast save-load splash skip & idle poll step (game/vcs_loading.h)
         const bool stream = vcs::installStreamHooks(runtime); // disc streaming without the IOP (game/vcs_stream.h)
         const bool sound = vcs::installSoundHooks(runtime);   // sound without the IOP (game/vcs_sound.h)

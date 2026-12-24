@@ -18,6 +18,7 @@
 
 #include "game/vcs_lua.h"
 #include "game/vcs_sfxmod.h"
+#include "game/vcs_splash.h"
 #include "game/vcs_stream.h"
 #include "game/vcs_trainer.h"
 #include "platform/platform.h"
@@ -327,6 +328,19 @@ namespace vcs::mods
             return out;
         }
 
+        // Wide loading pictures (vcs::splash): the .png in the mod's SPLASH folder, by the disc's names
+        std::vector<fs::path> splashesIn(const fs::path &folder)
+        {
+            std::vector<fs::path> out;
+            std::error_code ec, ec2;
+            for (const auto &entry : fs::directory_iterator(folder, ec))
+                if (entry.is_directory(ec2) && lower(utf8(entry.path().filename())) == "splash")
+                    for (const auto &file : fs::directory_iterator(entry.path(), ec2))
+                        if (lower(file.path().extension().string()) == ".png")
+                            out.push_back(file.path());
+            return out;
+        }
+
         fs::path findRoot(const fs::path &exeDir)
         {
             if (const char *dir = std::getenv("VCS_MODLOADER_DIR"); dir && *dir)
@@ -406,6 +420,13 @@ namespace vcs::mods
                         }
                     }
             vcs::setStreamFiles(files);
+            std::vector<vcs::splash::PictureFile> splashes; // SPLASH/LOADSC0.png ...: wide loading pictures
+            if (mods && !(filesOff && *filesOff == '0'))
+                for (const Mod &m : g_mods)
+                    if (settings::value(m.key))
+                        for (const fs::path &file : splashesIn(m.path))
+                            splashes.push_back({utf8(file.stem()), utf8(file), m.priority});
+            vcs::splash::setPictures(std::move(splashes));
             {
                 std::vector<std::pair<std::string, fs::path>> activeMods;
                 std::vector<vcs::textmod::ModSource> textSources;

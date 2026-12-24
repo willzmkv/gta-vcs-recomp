@@ -22,6 +22,7 @@
 // VCS_TRACE_IM2D=<n>: log n Im2D calls (caller, primitive, vertex count, the first vertices' raw words) and markers at
 // the 2D pass's calls (VCS_TRACE_IM2D_MARKERS=<1..6>), from 30 s on.
 #include "game/vcs_hud.h"
+#include "game/vcs_splash.h"
 #include "game/vcs_hook.h"
 
 #include "game/vcs_trainer.h"
@@ -599,6 +600,7 @@ namespace vcs
             if (traceNow())
                 std::fprintf(stderr, "[im2d] --- loading screen (%08x)\n", kLoadingScreen);
             g_inLoading = true;
+            splash::onLoadingScreen(rdram, ctx); // a wide picture in its place (vcs_splash.cpp)
             g_origLoadingScreen(rdram, ctx, runtime);
         }
     }
@@ -609,6 +611,7 @@ namespace vcs
             std::fprintf(stderr, "[im2d] --- frame kick\n");
         g_inHud = false;
         g_inMenu = false;
+        splash::onFrameKick(g_inLoading);
         g_inLoading = false;
         g_inRadar = false;
         g_textCentred = false;
