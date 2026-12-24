@@ -88,7 +88,7 @@ those from the mod. VCS's model archive has no directory on the disc (game-inter
 each entry its sectors, and its model infos keep each name's key, so a file named after a model finds its entry.
 
 - **In a mod**: `<model name>.mdl` (`admiral.mdl`), `<texture dictionary>.xtx` (`admiral.xtx`: the TXD store's
-  names) or `#<streaming index>.<anything>` (`#1234.bin`) for an archive entry, and a loose disc file by its own name (`AMERICAN.GXT`, `ENGLISH.GXT`, `MAIN.SCM`, `MASTER.PSP` and other `.psp` frontend layouts), anywhere in the mod's folder. The priority slider decides between two mods with the same entry. **Any size**: a smaller file is
+  names) or `#<streaming index>.<anything>` (`#1234.bin`) for an archive entry, and a loose disc file by its own name (`AMERICAN.GXT`, `ENGLISH.GXT`, `MAIN.SCM`, a start-up screen `SPLASH/*.XTX` in a folder of that name, `MASTER.PSP` and other `.psp` frontend layouts), anywhere in the mod's folder. The priority slider decides between two mods with the same entry. **Any size**: a smaller file is
   padded with zeros; a larger one has its record moved past the end of the disc (the streaming info's offset and
   size, LSN 0x180000 on, and the archive's size raised to reach it), where only the mod's bytes are served - the
   game allocates the mod's size and the entry touches no neighbour; the game's values come back when the mod goes.

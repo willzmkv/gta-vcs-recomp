@@ -129,7 +129,7 @@ Drop any mod into its own folder inside `modloader/` and toggle or reorder it **
 |---|---|
 | **HD Hands** | Cutscene-quality articulated hands grafted onto **all 14 of Vic's outfits** |
 | **HD Hud** | Sharper HUD, radar and weapon icons remastered for high resolutions |
-| **PT-BR (VCS.rec)** | Brazilian Portuguese translation ready to toggle on/off in **F2 → Mods** |
+| **PT-BR (VCS.rec)** | Brazilian Portuguese translation by **WanntedReneggade** ("Tradução Definitiva GTA VCS PS2", included with permission): the game's texts and start-up screens, ready to toggle on/off in **F2 → Mods** |
 
 ### Supported PC & PS2 mod formats
 - **Texture Packs:** PCSX2-style DDS (BC7) or PNG replacement packs ([docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)).

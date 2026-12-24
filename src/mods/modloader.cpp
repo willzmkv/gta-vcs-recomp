@@ -294,7 +294,7 @@ namespace vcs::mods
 
         // Game files (vcs::setStreamFiles): GTA3PS2.IMG entries - `<model name>.mdl`, `<texture dictionary>.xtx`, or
         // `#<streaming index>.<any>` as tools/img.py extracts the entries it has no name for; loose disc files (.gxt,
-        // .scm); PC VC cars - `<model name>.dff`, and the `.txd` of the same name (only beside a .dff: a PC mod's other
+        // .scm, SPLASH/*.xtx); PC VC cars - `<model name>.dff`, and the `.txd` of the same name (only beside a .dff: a PC mod's other
         // dictionaries - hud, generic - hold VC's textures, not VCS's); anywhere in the mod (dumps/ aside)
         std::vector<fs::path> gameFilesIn(const fs::path &folder)
         {
@@ -387,8 +387,9 @@ namespace vcs::mods
                         for (const fs::path &file : list)
                         {
                             const std::string ext = lower(file.extension().string());
-                            const bool loose = ext == ".gxt" || ext == ".scm" || ext == ".psp" || ext == ".cfg" || ext == ".dat"; // a disc file, by its whole name
-                            const bool txd = ext == ".xtx" && file.stem().string()[0] != '#';
+                            const bool loose = ext == ".gxt" || ext == ".scm" || ext == ".psp" || ext == ".cfg" || ext == ".dat" ||
+                                               (ext == ".xtx" && lower(utf8(file.parent_path().filename())) == "splash"); // a disc file, by its whole name
+                            const bool txd = ext == ".xtx" && !loose && file.stem().string()[0] != '#';
                             vcs::StreamFile f{utf8(loose ? file.filename() : file.stem()), utf8(file), m.name, m.priority, txd};
                             if (ext == ".dff" || ext == ".txd")
                             {
