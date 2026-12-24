@@ -8,6 +8,7 @@
 #include "debug/scrub.h"
 #include "game/vcs_bugshot.h"
 #include "game/vcs_diag.h"
+#include "game/vcs_display.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_guest.h"
 #include "game/vcs_hle_untimed.h"
@@ -453,6 +454,23 @@ namespace vcs
                 }
                 std::fprintf(stderr, "[selftest] %s world arena dirty spans (%u of %u patterns wrong)\n", bad ? "FAIL" : "ok  ",
                              bad, 1u << kN);
+                if (bad)
+                    ++fails;
+            }
+
+            // 1c. The Moon keeps its shape wherever the camera puts it: 40,000 places a hundredth of a pixel apart.
+            {
+                const vcs::MoonCorners first = vcs::moonCorners(0.0f, 0.0f, 33.17f, 44.31f);
+                uint32_t bad = 0u;
+                for (int k = 0; k < 40000; ++k)
+                {
+                    const float x = 120.0f + static_cast<float>(k) * 0.01f, y = 300.0f - static_cast<float>(k) * 0.007f;
+                    const vcs::MoonCorners c = vcs::moonCorners(x, y, 33.17f, 44.31f);
+                    const float middle = static_cast<float>(c.x0 + c.x1) / 32.0f;
+                    if (c.x1 - c.x0 != first.x1 - first.x0 || c.y1 - c.y0 != first.y1 - first.y0 || std::fabs(middle - x) > 0.08f)
+                        ++bad;
+                }
+                std::fprintf(stderr, "[selftest] %s the Moon's corners (%u places wrong)\n", bad ? "FAIL" : "ok  ", bad);
                 if (bad)
                     ++fails;
             }
