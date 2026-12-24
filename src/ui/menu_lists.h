@@ -7,6 +7,7 @@
 
 namespace ui
 {
+    std::vector<vcs::menu::ListRow> trainerTexts(); // tests: every page of the trainer in English, its titles as labels
     vcs::menu::ListSource &trainerList();
     vcs::menu::ListSource &modSettingsList();
     vcs::menu::ListSource &gameList(); // save, load, delete, a new game

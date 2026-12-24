@@ -1911,6 +1911,17 @@ through the rig (font objects, the menu's help-bar items, and every `C<n><ACTION
 control texts differ from the game's table in RAM (C*VEWE2 is "~S~ + ~X~" there and "R1 button" in the game, C*DOARM
 "L1 and R1" / "L2 and R2", C*FLUP "left analog stick up" / "up directional button" ...) - read text from the game.
 
+**The game's language (2026-12-24).** The preferences object (`FUN_004769A0()`) holds it at +4: 0 .. 4, the text loader
+`FUN_003FA960`'s jump table at 0x4C2E50 (again at 0x3FADB0 and 0x3FAEF0) being ENGLISH, FRENCH, GERMAN, ITALIAN and SPANISH.GXT;
+`AMERICAN.GXT` is on the disc and never loaded. 0x2AF57C writes it (the menu layouts' `HOOK_LANGUAGE_MODE`, FEL_ENG ..). A
+translation sits over one of those files, so the number says nothing about the language shown: `src/game/vcs_text_language.cpp`
+reads it from two words of the loaded text (`*0x48A2A0`: {entries, count}, an entry {text, key[8]}, sorted), `FEM_YES`
+(Yes / Sim / Oui / Ja / Sì / Sí) and `FEB_MAP` (Map / Mapa / Carte / Karte / Mappa / Mapa). Checked with each of the disc's six texts
+served as `ENGLISH.GXT` and with two Portuguese ones.
+
+**A script prints a big text** with 0x0055 (key, ms, style) or 0x011D (key, number, ms, style); a key is the type byte 0x0A and a
+zero-ended string (read from `MAIN.SCM`: `55 00 0A "M_FAIL" 00 08 E8 03 07 01`).
+
 **Translated text (2026-11-17).** The English the game shows is the disc's `ENGLISH.GXT` (its control texts agree with
 the official French, German, Italian and Spanish ones on every key read: C0FLUP the d-pad's up in all five);
 `AMERICAN.GXT` is the other text above. A disc with a fan translation written over `ENGLISH.GXT` (the user's: Portuguese,

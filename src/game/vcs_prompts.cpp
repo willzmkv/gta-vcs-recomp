@@ -25,6 +25,7 @@
 // Original: the table goes back to the font's own, the expander runs the game's code: the game exactly as it was.
 #include "game/vcs_prompts.h"
 
+#include "menu/language.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_glyph_art.h"
 #include "game/vcs_input.h"
@@ -2017,7 +2018,7 @@ namespace vcs::prompts
         }).detach();
     }
 
-    std::string controlName(char16_t token, bool portuguese)
+    std::string controlName(char16_t token)
     {
         int ctx = Foot, ctl = -1, set = g_shownSet.load(std::memory_order_relaxed);
         if (token >= kTokenBase && token < kTokenBase + 0x40 * kCtxCount)
@@ -2042,7 +2043,7 @@ namespace vcs::prompts
             {
                 const size_t end = std::min(spec.find(',', at), spec.size());
                 const char *name = platform::keyName(std::atoi(spec.substr(at, end - at).c_str()));
-                out += (out.empty() ? "" : " / ") + std::string(name ? name : "");
+                out += (out.empty() ? "" : " / ") + menu::local(name ? name : "");
                 at = end + 1;
             }
             return out;
@@ -2059,21 +2060,16 @@ namespace vcs::prompts
                       {"rs", {"R3", "RS", "RS"}},           {"back", {"Select", "View", "-"}}, {"start", {"Start", "Menu", "+"}}};
         for (const auto &n : kNames)
             if (button == n.button)
-                return n.names[f] ? n.names[f] : button == "west" ? (portuguese ? "Quadrado" : "Square") : (portuguese ? "Triângulo" : "Triangle");
+                return n.names[f] ? n.names[f] : button == "west" ? menu::tr("Square") : menu::tr("Triangle");
         // the D-pad and the sticks, with the way they are pushed
         const size_t under = button.find('_');
         const std::string what = button.substr(0, under), way = under == std::string::npos ? "" : button.substr(under + 1);
-        out = what == "dpad" ? (portuguese ? "Direcional" : "D-pad")
-              : what == "lstick" ? (portuguese ? "Analógico esquerdo" : "Left stick")
-                                 : (portuguese ? "Analógico direito" : "Right stick");
-        static const struct
-        {
-            const char *way, *pt, *en;
-        } kWays[] = {{"u", "cima", "up"}, {"d", "baixo", "down"}, {"l", "esquerda", "left"}, {"r", "direita", "right"}};
+        out = what == "dpad" ? "D-pad" : what == "lstick" ? "Left stick" : "Right stick";
+        static constexpr const char *kWays[][2] = {{"u", " up"}, {"d", " down"}, {"l", " left"}, {"r", " right"}};
         for (const auto &w : kWays)
-            if (way == w.way)
-                out += std::string(portuguese ? " para " : " ") + (portuguese ? w.pt : w.en);
-        return out;
+            if (way == w[0])
+                out += w[1];
+        return menu::local(out);
     }
 
     void onFrameKick(uint8_t *rdram)

@@ -4,6 +4,7 @@
 set(VCS_KIT "${CMAKE_SOURCE_DIR}/launcher")
 set(VCS_KIT_SOURCES
     kit.cpp
+    language.cpp
     look.cpp
     map_page.cpp
     map_picture.cpp

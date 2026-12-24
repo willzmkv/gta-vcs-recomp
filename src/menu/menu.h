@@ -47,8 +47,9 @@ namespace vcs::menu
         MapSource *map = nullptr;
     };
     void setLists(const Lists &lists);
+    // tests: "missing", "long" and the table's own errors, a line each - of the settings, of `rows` and of `words`, all English
+    std::string textReport(const std::vector<ListRow> &rows, const std::vector<std::string> &words);
     std::string listText(); // tests: the list shown, "label<tab>value" rows between " | " (the map: its marks)
-    bool portuguese(); // the menu's language
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...
     void close();   // it fades out over the game, which goes on at once

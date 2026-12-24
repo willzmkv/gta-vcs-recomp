@@ -1959,3 +1959,14 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - **FSR 3.1 and 4.1 have AMD's quality modes, Quality by default** (the user, 2026-12-24): the upscaler decides the drawn size;
   FSR 1 keeps Render resolution. No INT8 / FP8 choice for 4.1, which the user asked for: AMD's library picks by the card and
   has no call for it, and a switch that changes nothing would mislead.
+
+## 2026-12-24 - The global menu speaks the game's language; WanntedReneggade's Brazilian Portuguese
+
+- **The whole menu is in the language of the text the game has loaded** (the user: it was half in Portuguese, half in English),
+  not Windows'. Six languages: English, Brazilian Portuguese, French, German, Italian, Spanish. The source keeps its English texts;
+  `src/menu/texts.inc` holds each with its five translations, looked up when it is drawn, so the settings registry, `vcs.ini` and
+  the old F2 / F5 panels are unchanged (those panels stay in English until they go). Names that mods bring stay as written.
+- **The bundled PT-BR mod is WanntedReneggade's "Tradução Definitiva GTA VCS PS2"**, included with permission (the user), credited in
+  the README and in the mod's folder. Taken: `ENGLISH.GXT` and the three translated `SPLASH` screens. Left out: `GAME.DTZ`, the whole
+  game data changed only so that the big font draws "ä" as "ã" - this port draws the tilde itself, and a replaced `GAME.DTZ` would undo every
+  other mod's; the four texts that relied on it have a real "Ã" instead. Like every bundled mod it is not in the repository.

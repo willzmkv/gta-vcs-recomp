@@ -24,7 +24,7 @@ namespace vcs::records
         std::vector<std::string> messages; // the newest first
     };
 
-    void ask(bool portuguese); // any thread: what follows is read anew (the language of the controls' names only)
+    void ask(); // any thread: what follows is read anew
     std::shared_ptr<const Snapshot> snapshot(); // null until the game has answered the last ask()
 
     // Game thread, at the frame kick. False: the game is stopping in the middle of a call; return at once.

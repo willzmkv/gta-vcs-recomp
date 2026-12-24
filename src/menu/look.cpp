@@ -13,21 +13,6 @@ namespace menuscreen
     float g_unit = 1, g_ox = 0, g_oy = 0;
     bool g_gamepad = false;
 
-    bool portuguese()
-    {
-        static const bool pt = [] {
-            if (const char *e = std::getenv("VCS_MENU_LANG"); e && *e)
-                return e[0] == 'p' || e[0] == 'P';
-#ifdef _WIN32
-            return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
-#else
-            const char *lang = std::getenv("LANG");
-            return lang && lang[0] == 'p' && lang[1] == 't';
-#endif
-        }();
-        return pt;
-    }
-
     std::string upper(std::string s)
     {
         for (size_t i = 0; i < s.size(); ++i)

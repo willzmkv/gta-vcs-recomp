@@ -17,7 +17,7 @@ namespace vcs::guestcall
     constexpr uint32_t kText = 0x0048A2A0u;     // the text object; the routines make one when there is none
 
     // The game's UTF-16 to UTF-8: `~n~` is a new line, a control's token its name in brackets, the colours go.
-    inline std::string textAt(const uint8_t *ram, uint32_t at, bool portuguese)
+    inline std::string textAt(const uint8_t *ram, uint32_t at)
     {
         std::string out;
         auto put = [&](uint32_t c) {
@@ -39,7 +39,7 @@ namespace vcs::guestcall
                 const uint32_t token = vcs_guest::rd16(ram, at + 2);
                 if (token == 'n')
                     out += '\n';
-                else if (const std::string name = prompts::controlName(static_cast<char16_t>(token), portuguese); !name.empty())
+                else if (const std::string name = prompts::controlName(static_cast<char16_t>(token)); !name.empty())
                     out += "[" + name + "]";
                 n += 2;
                 at += 4;

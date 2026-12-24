@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "menu/language.h"
 #include "platform/platform.h"
 #include "render/draw.h"
 #include "render/font.h"
@@ -36,8 +37,8 @@ namespace menuscreen
     // what slides moves by whole pixels: a glyph is drawn anew for every quarter of one
     inline float whole(float pixels) { return std::round(pixels); }
 
-    bool portuguese();
-    inline const char *tr(const char *pt, const char *en) { return portuguese() ? pt : en; }
+    using vcs::menu::local;
+    using vcs::menu::tr;
     std::string upper(std::string s); // capitals: ASCII and Latin-1's accents
 
     void text(Font font, float size, Rect r, core::Color color, std::string_view s, ui::Align a = ui::Align::Left);

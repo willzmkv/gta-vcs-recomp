@@ -162,14 +162,14 @@ namespace menuscreen
         std::vector<Row> legendRows(const MapSnapshot &map)
         {
             std::vector<Row> rows;
-            const char *off = tr("Não mostrar", "Hidden");
+            const char *off = tr("Hidden");
             if (map.kinds.size() == 3)
-                rows.push_back({Row::Collectables, tr("Colecionáveis", "Collectables"), map.kind < 0 ? off : map.kinds[size_t(map.kind)]});
+                rows.push_back({Row::Collectables, tr("Collectables"), map.kind < 0 ? off : map.kinds[size_t(map.kind)]});
             for (const auto &p : map.places)
                 rows.back().places.push_back({p.x, p.y});
             if (!map.empires.empty())
             {
-                rows.push_back({Row::Empires, tr("Impérios", "Empires"), map.empiresShown ? tr("Mostrar", "Shown") : off});
+                rows.push_back({Row::Empires, tr("Empires"), map.empiresShown ? tr("Shown") : off});
                 if (map.empiresShown)
                     for (const MapEmpire &e : map.empires)
                         rows.back().places.push_back({e.x, e.y});
@@ -221,7 +221,7 @@ namespace menuscreen
             pushOpacity(g_legendIn);
             pushOffset(whole(u(-520 * (1 - g_legendIn))), 0);
             rect(box(kLegendX, kLegendY, kLegendW, height), rgb(kPanel, 222), Corners(u(6)));
-            text(kFontDisplay, 25, box(kLegendX + 20, kLegendY + 6, 340, 48), rgb(kWhite), tr("LEGENDA", "LEGEND"));
+            text(kFontDisplay, 25, box(kLegendX + 20, kLegendY + 6, 340, 48), rgb(kWhite), tr("LEGEND"));
             const float room = height - 58 - 12, most = std::max(0.0f, float(rows.size()) * kLegendRow - room);
             if (g_row >= 0)
                 g_legendScroll = std::clamp(g_legendScroll, float(g_row + 1) * kLegendRow - room, float(g_row) * kLegendRow);
@@ -542,11 +542,11 @@ namespace menuscreen
         // ---- the footer ----
         const bool option = g_row >= 0 && rows[size_t(g_row)].kind != Row::Marks;
         const bool remove = !option && target && under == target;
-        const int hit = footer({{option ? tr("MUDAR", "CHANGE") : remove ? tr("REMOVER DESTINO", "REMOVE DESTINATION") : tr("MARCAR DESTINO", "SET DESTINATION"), "ENTER", "A"},
+        const int hit = footer({{option ? tr("CHANGE") : remove ? tr("REMOVE DESTINATION") : tr("SET DESTINATION"), "ENTER", "A"},
                                 {"ZOOM", "+ -", "LT RT"},
-                                {tr("ONDE ESTOU", "MY POSITION"), "R", "Y"},
-                                {tr("LEGENDA", "LEGEND"), "TAB", "X"},
-                                {tr("VOLTAR", "BACK"), "ESC", "B"}});
+                                {tr("MY POSITION"), "R", "Y"},
+                                {tr("LEGEND"), "TAB", "X"},
+                                {tr("BACK"), "ESC", "B"}});
         if (hit == 0)
             chosen = true;
         if (chosen && option)

@@ -128,7 +128,7 @@ namespace vcs::map
                 std::memcpy(m_ram + m_call->item(), key.data(), key.size());
                 std::string found;
                 if ((*m_call)(guestcall::kFindText, rd32(m_ram, guestcall::kText), m_call->item(), at))
-                    found = guestcall::trimmed(guestcall::textAt(m_ram, at, false));
+                    found = guestcall::trimmed(guestcall::textAt(m_ram, at));
                 return m_texts[key] = found;
             }
 

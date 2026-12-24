@@ -15,6 +15,7 @@
 #include "ui/theme.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -183,13 +184,25 @@ namespace menuscreen
             return hit;
         }
 
+        // The help's letters: 28 units, smaller for a text that would run into the footer (some languages say it longer).
+        constexpr float kHelpW = 690, kHelpH = 610, kHelpText = 28, kHelpLeast = 22;
+        float helpSize(const std::string &help, float room)
+        {
+            float size = kHelpText;
+            while (size > kHelpLeast && ui::paragraphHeight(kFontBody, u(size), u(kHelpW), help, 1.32f) > u(room))
+                --size;
+            return size;
+        }
+
         void helpColumn(const std::string &name, const std::string &help)
         {
-            text(kFontDisplay, 34, box(1180, 194, 690, 52), rgb(kWhite), upper(name));
-            gradient(box(1180, 256, 690, 3), rgb(kPink), rgb(kPink, 0), {}, Gradient::Horizontal);
-            const float h = ui::paragraph(kFontBody, u(28), box(1180, 280, 690, 520), rgb(kDim), help, 1.32f);
+            const std::string title = upper(name);
+            text(kFontDisplay, 34 * std::min(1.0f, kHelpW / std::max(1.0f, width(kFontDisplay, 34, title))), box(1180, 194, kHelpW, 52), rgb(kWhite), title);
+            gradient(box(1180, 256, kHelpW, 3), rgb(kPink), rgb(kPink, 0), {}, Gradient::Horizontal);
+            const float size = helpSize(help, g_refusal.empty() ? kHelpH : kHelpH - 130);
+            const float h = ui::paragraph(kFontBody, u(size), box(1180, 280, kHelpW, 520), rgb(kDim), help, 1.32f);
             if (!g_refusal.empty())
-                ui::paragraph(kFontBody, u(28), {ux(1180), uy(280) + h + u(24), u(690), u(200)}, rgb(kPinkHi), g_refusal, 1.32f);
+                ui::paragraph(kFontBody, u(28), {ux(1180), uy(280) + h + u(24), u(690), u(200)}, rgb(kPinkHi), local(g_refusal), 1.32f);
         }
 
         void factsColumn(const std::vector<vcs::menu::ListFact> &facts)
@@ -223,20 +236,7 @@ namespace menuscreen
             return out;
         }
 
-        std::string tabName(const std::string &page)
-        {
-            static const struct
-            {
-                const char *en, *pt;
-            } names[] = {{"Display", "Tela"},           {"Graphics", "Gráficos"},     {"Audio", "Áudio"},         {"Game", "Jogo"},
-                         {"Keyboard", "Teclado"},       {"Gamepad", "Controle"},      {"Keyboard & mouse", "Teclado e mouse"},
-                         {"Enhancements", "Melhorias"}, {"Advanced", "Avançado"},     {"Debug", "Depuração"}};
-            if (portuguese())
-                for (const auto &n : names)
-                    if (page == n.en)
-                        return upper(n.pt);
-            return upper(page);
-        }
+        std::string tabName(const std::string &page) { return upper(local(page)); }
 
         std::vector<const settings::Spec *> rowsOf(const std::string &page)
         {
@@ -264,16 +264,16 @@ namespace menuscreen
             const int v = shownValue(s);
             if (locked(s) && s.lockedText)
                 if (const std::string t = s.lockedText(); !t.empty())
-                    return t;
+                    return local(t);
             if (s.type == settings::Type::Choice)
             {
                 const int i = choiceIndex(s, v);
-                return i >= 0 ? s.choices[size_t(i)].label : std::to_string(v);
+                return i >= 0 ? local(s.choices[size_t(i)].label) : std::to_string(v);
             }
             if (s.format.empty())
                 return std::to_string(v);
             char buf[64];
-            std::snprintf(buf, sizeof(buf), s.format.c_str(), v);
+            std::snprintf(buf, sizeof(buf), local(s.format).c_str(), v);
             return buf;
         }
 
@@ -329,7 +329,7 @@ namespace menuscreen
             rectEx(r, fill, fill, Corners(r.h * 0.5f), on ? rgb(kPinkHi) : selected ? rgb(kInk, 120) : rgb(kWhite, 130), std::max(1.0f, u(1.5f)));
             circle(r.x + r.h * 0.5f + (r.w - r.h) * anim.t, r.y + r.h * 0.5f, r.h * 0.36f, rgb(kWhite));
             if (words)
-                text(kFontBody, 27, box(right - 262, y, 182, kRowH), ink, on ? tr("Sim", "On") : tr("Não", "Off"), ui::Align::Right);
+                text(kFontBody, 27, box(right - 262, y, 182, kRowH), ink, on ? tr("On") : tr("Off"), ui::Align::Right);
         }
 
         // the track, 200 wide, `room` before the right edge for the value
@@ -353,7 +353,7 @@ namespace menuscreen
         }
 
         // ---- a key being bound: the next one pressed is for it (menu.h, capturing) ----
-        std::string keyLabel(int key) { return key && g_keyName ? g_keyName(key) : "-"; }
+        std::string keyLabel(int key) { return key && g_keyName ? local(g_keyName(key)) : "-"; }
 
         void capture(const std::string &what)
         {
@@ -386,7 +386,7 @@ namespace menuscreen
                 rectEx(r, selected ? rgb(kInk, current ? 40 : 12) : rgb(kWhite, 14), selected ? rgb(kInk, current ? 40 : 12) : rgb(kWhite, 14),
                        Corners(u(5)), selected ? rgb(kInk, current ? 230 : 90) : rgb(kWhite, 70), std::max(1.0f, u(current ? 2.5f : 1.3f)));
             text(kFontBody, capturing ? 22.0f : 25.0f, {r.x + u(8), r.y, r.w - u(16), r.h}, capturing ? rgb(kWhite) : ink,
-                 capturing ? tr("Aperte uma tecla", "Press a key") : name, ui::Align::Centre);
+                 capturing ? tr("Press a key") : name, ui::Align::Centre);
             return clicked(r);
         }
 
@@ -416,10 +416,11 @@ namespace menuscreen
             const float cy = r.y + r.h * 0.5f, right = kListX + kListW - 18;
             const core::Color ink = rgb(selected ? kInk : kWhite), soft = selected ? rgb(kInk, 165) : rgb(kMuted);
             pushOpacity(editable(s) ? 1.0f : 0.45f);
+            const std::string name = local(s.label);
             const float room = s.type == settings::Type::Key && second(s) ? 470.0f : hasSlider(s) ? 400.0f : kListW * 0.58f;
-            text(kFontBody, 29, box(kListX + 18, y, room, kRowH), ink, s.label);
+            text(kFontBody, 29, box(kListX + 18, y, room, kRowH), ink, name);
             if (s.apply == settings::Apply::Restart && settings::changedSinceStart(s.key))
-                text(kFontBody, 34, box(kListX + 26 + std::min(width(kFontBody, 29, s.label), room - 24), y, 24, kRowH), rgb(selected ? 0xC0247A : kPink), "*");
+                text(kFontBody, 34, box(kListX + 26 + std::min(width(kFontBody, 29, name), room - 24), y, 24, kRowH), rgb(selected ? 0xC0247A : kPink), "*");
             switch (s.type)
             {
             case settings::Type::Toggle:
@@ -474,7 +475,7 @@ namespace menuscreen
             }
             case settings::Type::Action:
                 text(kFontDisplay, 24, box(right - 420, y, 420, kRowH), selected ? ink : rgb(kPinkHi),
-                     upper(confirming(s.key) ? tr("Tem certeza?", "Are you sure?") : !s.button.empty() ? s.button : tr("Aplicar", "Apply")),
+                     upper(confirming(s.key) ? tr("Are you sure?") : !s.button.empty() ? local(s.button) : tr("Apply")),
                      ui::Align::Right);
                 if (clicked(r))
                     activate(s);
@@ -549,7 +550,7 @@ namespace menuscreen
             {
                 const float ry = kListTop + l.at[size_t(i)] - g_scroll;
                 if (l.heads[size_t(i)] && ry > kListTop - 8 && ry - kHeadH < kListTop + kListH)
-                    text(kFontDisplay, 31, box(kListX, ry - kHeadH, kListW, kHeadH - 6), rgb(kWhite), upper(section(i)));
+                    text(kFontDisplay, 31, box(kListX, ry - kHeadH, kListW, kHeadH - 6), rgb(kWhite), upper(local(section(i))));
                 if (ry + kRowH <= kListTop || ry >= kListTop + kListH)
                     continue;
                 row(i, ry, i == g_row);
@@ -566,7 +567,7 @@ namespace menuscreen
             text(kFontBody, 27, box(kListX + width(kFontBody, 27, cur), 874, 200, 44), rgb(kMuted), total);
         }
 
-        void nothingHere() { text(kFontBody, 28, box(kListX, kListTop, 900, kRowH), rgb(kDim), tr("Nada por aqui.", "Nothing here.")); }
+        void nothingHere() { text(kFontBody, 28, box(kListX, kListTop, 900, kRowH), rgb(kDim), tr("Nothing here.")); }
 
         void resetPage(const std::string &page)
         {
@@ -624,20 +625,19 @@ namespace menuscreen
             drawList(l, section, [&](int i, float y, bool selected) { settingRow(*rows[size_t(i)], y, selected); });
 
             const settings::Spec &now = *rows[size_t(g_row)];
-            std::string help = now.help;
+            std::string help = local(now.help);
             auto add = [&help](const std::string &more) { help += (help.empty() ? "" : " ") + more; };
             if (now.apply == settings::Apply::Restart)
-                add(settings::changedSinceStart(now.key) ? tr("* Mudou: vale depois de reiniciar o jogo.", "* Changed: applies after the game restarts.")
-                                                         : tr("Vale depois de reiniciar o jogo.", "Applies after the game restarts."));
+                add(settings::changedSinceStart(now.key) ? tr("* Changed: applies after the game restarts.")
+                                                         : tr("Applies after the game restarts."));
             if (settings::overridden(now.key))
-                add(std::string(tr("Travado: a variável de ambiente ", "Locked: the environment variable ")) + now.env +
-                    tr(" decide nesta execução.", " sets it for this run."));
+                add(local("Locked: the environment variable " + now.env + " sets it for this run."));
             else if (locked(now) && !now.lockedNote.empty())
-                add(now.lockedNote);
+                add(local(now.lockedNote));
             if (now.type == settings::Type::Key)
-                add(now.optional ? tr("Escolha e aperte uma tecla, um botão do mouse ou gire a roda.", "Select it, then press a key or mouse button or turn the wheel.")
-                                 : tr("Escolha e aperte uma tecla.", "Select it, then press a key."));
-            helpColumn(now.label, help);
+                add(now.optional ? tr("Select it, then press a key or mouse button or turn the wheel.")
+                                 : tr("Select it, then press a key."));
+            helpColumn(local(now.label), help);
         }
 
         // ---- the game's own lists: the trainer, the mods' settings (list.h) ----
@@ -796,12 +796,12 @@ namespace menuscreen
 
         bool hub(Rect window, const Nav &nav, float shown) // false: back to the game
         {
-            const HubItem items[] = {{kMap, tr("Mapa", "Map"), 0},
-                                     {kGame, tr("Jogo", "Game"), theme::icon::kSave},
-                                     {kSettings, tr("Configurações", "Settings"), theme::icon::kSettings},
+            const HubItem items[] = {{kMap, tr("Map"), 0},
+                                     {kGame, tr("Game"), theme::icon::kSave},
+                                     {kSettings, tr("Settings"), theme::icon::kSettings},
                                      {kMods, "Mods", theme::icon::kMod},
                                      {kTrainer, "Trainer", theme::icon::kCrossedTools},
-                                     {kQuit, tr("Sair do jogo", "Quit game"), theme::icon::kClose}};
+                                     {kQuit, tr("Quit game"), theme::icon::kClose}};
             pushOffset(panelSlide(shown), 0);
             panel(window);
             if (const ImageEntry &logo = imageInfo(ImageId::GameLogo); logo.valid)
@@ -823,7 +823,7 @@ namespace menuscreen
                 popOpacity();
             }
             popOffset();
-            const int hit = footer({{tr("SELECIONAR", "SELECT"), "ENTER", "A"}, {tr("CONTINUAR", "RESUME"), "ESC", "B"}});
+            const int hit = footer({{tr("SELECT"), "ENTER", "A"}, {tr("RESUME"), "ESC", "B"}});
             if (chosen || hit == 0)
             {
                 const int page = items[g_hubRow].page;
@@ -848,7 +848,7 @@ namespace menuscreen
         bool mapBar(Rect window, const Nav &nav) // false: to the game's own map
         {
             rect({window.x, window.y, window.w, uy(116) - window.y}, rgb(kBar, 225));
-            const char *names[] = {tr("MAPA", "MAP"), tr("RESUMO", "BRIEF"), tr("PROGRESSO", "PROGRESS")};
+            const char *names[] = {tr("MAP"), tr("BRIEF"), tr("PROGRESS")};
             float w[3], total = 0;
             for (int i = 0; i < 3; ++i)
                 total += (w[i] = width(kFontDisplay, 36, names[i])) + (i ? 46 : 0);
@@ -965,7 +965,7 @@ namespace menuscreen
             const int n = int(names.size());
             g_tab = std::clamp(g_tab, 0, n - 1);
             int to = !wasCapturing && (nav.previous || nav.next) ? (g_tab + (nav.next ? 1 : n - 1)) % n : -1;
-            title(nullptr, tr("CONFIGURAÇÕES", "SETTINGS"));
+            title(nullptr, tr("SETTINGS"));
             std::vector<std::string> shownNames;
             for (const std::string &p : names)
                 shownNames.push_back(tabName(p));
@@ -988,7 +988,7 @@ namespace menuscreen
             g_tab = own ? std::clamp(g_tab, 0, 1) : 0;
             int to = own && !wasCapturing && (nav.previous || nav.next) ? 1 - g_tab : -1;
             if (own)
-                if (const int hit = chips({"MODS", tr("AJUSTES DOS MODS", "MOD SETTINGS")}, g_tab); hit >= 0 && !wasCapturing)
+                if (const int hit = chips({"MODS", tr("MOD SETTINGS")}, g_tab); hit >= 0 && !wasCapturing)
                     to = hit;
             if (to >= 0 && to != g_tab)
             {
@@ -1009,7 +1009,7 @@ namespace menuscreen
             vcs::menu::ListSource *list = source();
             if (!list)
                 break;
-            const char *name = g_page == kTrainer ? "TRAINER" : g_page == kGame ? tr("JOGO", "GAME") : tr("SAIR DO JOGO", "QUIT GAME");
+            const char *name = g_page == kTrainer ? "TRAINER" : g_page == kGame ? tr("GAME") : tr("QUIT GAME");
             const std::string page = list->title();
             page.empty() ? title(nullptr, name) : title(name, page.c_str());
             if (!gameList(*list, keys))
@@ -1041,12 +1041,12 @@ namespace menuscreen
             prompts.push_back(p);
         };
         if (!capture && key)
-            prompt(kBind, {tr("TROCAR TECLA", "BIND"), "ENTER", "A"});
+            prompt(kBind, {tr("BIND"), "ENTER", "A"});
         if (!capture && key && slotSpec(*row, g_slot).optional)
-            prompt(kClear, {tr("LIMPAR", "CLEAR"), "DEL", "X"});
+            prompt(kClear, {tr("CLEAR"), "DEL", "X"});
         if (!capture && !rows.empty())
-            prompt(kReset, {confirming("#reset") ? tr("RESTAURAR TUDO?", "RESET ALL OF IT?") : tr("RESTAURAR PÁGINA", "RESET PAGE"), "R", "Y"});
-        prompt(kBack, {capture ? tr("CANCELAR", "CANCEL") : tr("VOLTAR", "BACK"), "ESC", "B"});
+            prompt(kReset, {confirming("#reset") ? tr("RESET ALL OF IT?") : tr("RESET PAGE"), "R", "Y"});
+        prompt(kBack, {capture ? tr("CANCEL") : tr("BACK"), "ESC", "B"});
         const int hit = footer(prompts), what = hit >= 0 ? does[size_t(hit)] : -1;
         if (wasCapturing) // that press was for the key
         {
@@ -1079,6 +1079,94 @@ namespace menuscreen
                 go(kHub);
         }
         return true;
+    }
+
+    std::string textReport(const std::vector<ListRow> &rows, const std::vector<std::string> &words)
+    {
+        using vcs::menu::Language;
+        std::vector<std::string> lines = vcs::menu::tableErrors();
+        auto add = [&lines](std::string line) {
+            for (size_t at = 0; (at = line.find('\n', at)) != std::string::npos; at += 2)
+                line.replace(at, 1, "\\n");
+            if (std::find(lines.begin(), lines.end(), line) == lines.end())
+                lines.push_back(line);
+        };
+        auto known = [&add](const std::string &english) {
+            // two letters in a row: a word (F1, R2, "~450 m", "720p" are the same in every language)
+            const bool words = std::adjacent_find(english.begin(), english.end(), [](unsigned char a, unsigned char b) { return std::isalpha(a) && std::isalpha(b); }) != english.end();
+            if (words && !vcs::menu::translated(english))
+                add("missing\t" + english);
+        };
+        // every language's words in the room the row has for them (its label, what stands at the right)
+        auto fits = [&add](const std::string &label, float labelRoom, const std::string &value, float valueRoom, float both, bool button) {
+            for (int i = 0; i < int(Language::Count); ++i)
+            {
+                const std::string l = local(label, Language(i)), v = button ? upper(local(value, Language(i))) : local(value, Language(i));
+                const float lw = width(kFontBody, 29, l), vw = width(button ? kFontDisplay : kFontBody, button ? 24.0f : 27.0f, v);
+                if (lw > labelRoom || vw > valueRoom || lw + vw > both)
+                    add(std::string("long\t") + vcs::menu::languageName(Language(i)) + "\t" + l + "\t" + v + "\t" + std::to_string(int(lw)) + " + " +
+                        std::to_string(int(vw)) + " in " + std::to_string(int(labelRoom)) + ", " + std::to_string(int(valueRoom)) + ", " + std::to_string(int(both)));
+            }
+        };
+        // the help beside it (with what a row can add below its own text)
+        auto helpFits = [&add](const std::string &label, const std::string &help, const char *more) {
+            for (int i = 0; i < int(Language::Count); ++i)
+            {
+                const std::string text = local(help, Language(i)) + " " + local(more, Language(i));
+                if (const float h = ui::paragraphHeight(kFontBody, u(kHelpLeast), u(kHelpW), text, 1.32f) / g_unit; h > kHelpH)
+                    add(std::string("long\t") + vcs::menu::languageName(Language(i)) + "\t" + local(label, Language(i)) + "\thelp " + std::to_string(int(h)));
+            }
+        };
+        for (const settings::Spec &s : settings::all())
+        {
+            known(s.page);
+            known(s.section);
+            if (s.hidden || s.section == "Installed mods")
+                continue;
+            for (const std::string &t : {s.label, s.help, s.lockedNote, s.button})
+                known(t);
+            helpFits(s.label, s.help, s.apply == settings::Apply::Restart ? "* Changed: applies after the game restarts." : s.lockedNote.c_str());
+            constexpr float kLabel = kListW * 0.58f;
+            if (s.type == settings::Type::Choice)
+                for (const settings::Choice &c : s.choices)
+                {
+                    if (s.label != "Graphics card") // (their own names)
+                        known(c.label);
+                    fits(s.label, kLabel, c.label, 400, kListW - 150 - width(kFontBody, 27, "00 / 00"), false);
+                }
+            else if (s.type == settings::Type::Integer)
+            {
+                known(s.format);
+                fits(s.label, kLabel, "", 0, kListW, false);
+                for (int i = 0; i < int(Language::Count); ++i)
+                {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), local(s.format, Language(i)).c_str(), s.max);
+                    if (width(kFontBody, 27, buf) > 90)
+                        add(std::string("long\t") + vcs::menu::languageName(Language(i)) + "\t" + s.label + "\t" + buf);
+                }
+            }
+            else if (s.type == settings::Type::Action)
+                fits(s.label, kLabel, s.button.empty() ? "Apply" : s.button, 420, kListW - 60, true);
+            else
+                fits(s.label, s.partner.empty() ? kLabel : 470.0f, "", 0, kListW, false);
+        }
+        for (const ListRow &r : rows)
+        {
+            for (const std::string &t : {r.section, r.label, r.value, r.help})
+                known(t);
+            helpFits(r.label, r.help, "");
+            fits(r.label, r.kind == ListRow::Action && r.value.empty() ? kListW - 60 : kListW * 0.58f, r.value, 420, kListW - 100, false);
+        }
+        for (const std::string &w : words)
+        {
+            known(w);
+            fits("", 0, w, 200, kListW, false); // (a key's name in its box)
+        }
+        std::string out;
+        for (const std::string &l : lines)
+            out += l + "\n";
+        return out;
     }
 
     std::string listText()

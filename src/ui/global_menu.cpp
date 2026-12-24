@@ -3,6 +3,8 @@
 
 #include "game/vcs_frontend.h"
 #include "game/vcs_map.h"
+#include "game/vcs_text_language.h"
+#include "menu/language.h"
 #include "menu/menu.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
@@ -22,9 +24,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ui
 {
@@ -166,6 +170,17 @@ namespace ui
                 reply("ok " + vcs::menu::listText());
                 return;
             }
+            if (args.rfind("texts ", 0) == 0) // gmenu texts FILE: what the languages lack (menu.h, textReport)
+            {
+                std::vector<std::string> words;
+                for (int k = 1; k < platform::KEY_COUNT; ++k)
+                    if (const char *name = platform::keyName(k); name && *name && std::strcmp(name, "?") != 0)
+                        words.push_back(name);
+                std::ofstream file(std::filesystem::path(args.substr(6)), std::ios::binary);
+                file << vcs::menu::textReport(trainerTexts(), words);
+                reply(file ? "ok" : "error cannot write " + args.substr(6));
+                return;
+            }
             if (args.rfind("mouse ", 0) == 0)
             {
                 // (commands run on the main thread, as drawGlobalMenu)
@@ -198,6 +213,8 @@ namespace ui
     void drawGlobalMenu()
     {
         g_wasCapturing = vcs::menu::capturing();
+        const int language = vcs::textlanguage::current(); // the game's, whatever page is open
+        vcs::menu::setLanguage(language >= 0 ? vcs::menu::Language(language) : vcs::menu::systemLanguage());
         bool request = false, close = false;
         std::string page;
         {

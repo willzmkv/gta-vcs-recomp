@@ -51,6 +51,7 @@
 #include "game/vcs_physics_timing.h"
 #include "game/vcs_prompts.h"
 #include "game/vcs_records.h"
+#include "game/vcs_text_language.h"
 #include "game/vcs_map.h"
 #include "game/vcs_renderer_native.h"
 #include "game/vcs_rsl_native.h"
@@ -2033,6 +2034,7 @@ namespace
         vcs::onFrameKick();                         // the HUD context ends (game/vcs_hud.h)
         vcs::frontend::onFrameKick();               // the pause menu's drawing is over (game/vcs_frontend.h)
         vcs::prompts::onFrameKick(rdram);           // the button prompts' glyphs to the renderer (game/vcs_prompts.h)
+        vcs::textlanguage::onFrameKick(rdram);      // the language of its text, for the global menu (game/vcs_text_language.h)
         if (!vcs::records::onFrameKick(rdram, ctx, runtime)) // the global menu's Brief and Stats (game/vcs_records.h)
             return;
         if (!vcs::map::onFrameKick(rdram, ctx, runtime)) // its map (game/vcs_map.h)

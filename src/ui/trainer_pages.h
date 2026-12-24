@@ -24,6 +24,7 @@ namespace ui::trainerpages
         StoryList,
         JobList,
     };
+    constexpr int kPageCount = JobList + 1;
     enum class Value
     {
         None,

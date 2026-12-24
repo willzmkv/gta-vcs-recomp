@@ -35,11 +35,11 @@ namespace vcs::records
         constexpr uint32_t kScrollKind = 0xE0u, kBriefKind = 3u;
         constexpr uint32_t kMaxLines = 400;
 
-        std::atomic<bool> g_asked{false}, g_portuguese{false};
+        std::atomic<bool> g_asked{false};
         std::mutex g_mutex;
         std::shared_ptr<const Snapshot> g_snapshot;
 
-        std::string textAt(const uint8_t *ram, uint32_t at) { return guestcall::textAt(ram, at, g_portuguese); }
+        using guestcall::textAt;
 
         // FUN_0028A6B0, which gives the key as a string object of the game's
         uint32_t ratingKey(const uint8_t *ram, int32_t rating)
@@ -103,11 +103,10 @@ namespace vcs::records
         }
     }
 
-    void ask(bool portuguese)
+    void ask()
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_snapshot.reset();
-        g_portuguese = portuguese;
         g_asked = true;
     }
 

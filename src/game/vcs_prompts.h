@@ -23,6 +23,6 @@ namespace vcs::prompts
     // renderer.
     void onFrameKick(uint8_t *rdram);
     // The name of the control a `~c~` token of the game's text stands for (the original X, O, T, S or one of ours), as the
-    // glyph set shown has it: "E", "LB", "L1". Empty: no control's (a colour).
-    std::string controlName(char16_t token, bool portuguese);
+    // glyph set shown has it: "E", "LB", "L1", in the menu's language. Empty: no control's (a colour).
+    std::string controlName(char16_t token);
 }

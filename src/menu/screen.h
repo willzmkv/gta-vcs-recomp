@@ -27,7 +27,7 @@ namespace menuscreen
     float panelSlide(float shown); // pixels: how far left of its place the hub's panel is
     float panelRight();            // its right edge, pixels
     void setLists(const vcs::menu::Lists &lists);
-    bool portuguese();
+    std::string textReport(const std::vector<vcs::menu::ListRow> &rows, const std::vector<std::string> &words);
     std::string listText();
     bool busy();
     bool capturing();

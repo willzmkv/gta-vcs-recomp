@@ -11,7 +11,7 @@ show in the second one only. One more run ("pause", skipped with --boot) checks 
 Start and a key bound to Start, silence while it is open, a cutscene left alone; and one ("pages") the keys bound and
 cleared, a page reset, the trainer's rows and a script mod's settings; a third ("saves"), on a copy of the card, saves, replaces, deletes and
 loads a game, starts a new one and quits; a fourth ("records") reads Brief and Stats against the game's memory and its own pages; a fifth ("map") the map, its
-destination and its legend.
+destination and its legend; a sixth ("texts") the languages: every text the menu shows translated, and none too long for its place.
 --boot: over the loading screens, without waiting for the card's game. Default OUT:
 build/gmenu_check. Exit code 0 = pass.
 """
@@ -141,7 +141,7 @@ def run(backend, out, port, boot, results):
         g.quit()
         with open(g.log_path, errors="replace") as f:
             bad = [line.strip() for line in f if re.search(r"\[gmenu\]|\[rhi\].*\b(error|corruption)\b|VUID", line, re.I)
-                   and not re.search(r"validation (layer|on|enabled)", line, re.I)]
+                   and not re.search(r"validation (layer|on|enabled)|the game's text is in", line, re.I)]
         check("no renderer or menu errors in the log", not bad, bad[:3])
     except Exception as e:  # noqa: BLE001 - one renderer's failure must not hide the others
         check("run", False, repr(e))
@@ -280,7 +280,7 @@ def run_pages(out, port, results):
     g = None
     try:
         g = rig.Game.start(save=rig.default_save(), name="gmenu_pages", port=port,
-                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_TEST_MODS": "1",
+                           env={"VCS_MENU_LANG": "en", "VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_TEST_MODS": "1",
                                 "PS2X_HIDDEN_WINDOW": "1280x720", "PS2X_CAPTURE_SIZE": "1280x720",
                                 "VCS_MODLOADER_DIR": os.path.abspath(os.path.dirname(mod))})
         g.wait_ingame()
@@ -872,13 +872,53 @@ def run_map(out, port, results):
     results["map"] = checks
 
 
+def run_texts(out, port, results):
+    """The menu's languages (src/menu/language.h): the one it takes from the game's text, and the table - "gmenu texts"
+    writes what lacks a translation and what is wider than its room in any of the six; the literals in the source, here."""
+    checks = []
+    out = os.path.abspath(os.path.join(out, "texts"))
+    os.makedirs(out, exist_ok=True)
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    with open(os.path.join(ROOT, "src", "menu", "texts.inc"), encoding="utf-8") as f:
+        table = set(re.findall(r"^(?:\{\{|SAME\()(%s)" % quoted, f.read(), re.M))
+    lacking = []
+    for name in ("menu/screen.cpp", "menu/look.cpp", "menu/map_page.cpp", "ui/menu_lists.cpp"):
+        with open(os.path.join(ROOT, "src", name), encoding="utf-8") as f:
+            for call in re.findall(r'\btr\(((?:[^()"]|%s)*)\)' % quoted, f.read()):
+                lacking += ["%s %s" % (name, t) for t in re.findall(quoted, call) if t not in table]
+    checks.append(("the source's texts are in the table", not lacking and len(table) > 600, "; ".join(lacking)))
+    g = None
+    try:
+        g = rig.Game.start(save=rig.default_save(), name="gmenu_texts", port=port,
+                           env={"VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "", "PS2X_HIDDEN_WINDOW": "1920x1080"})
+        g.wait_ingame()
+        g.cmd("gmenu settings")
+        time.sleep(1.0)
+        path = os.path.join(out, "texts.txt")
+        if os.path.exists(path):
+            os.remove(path)
+        g.cmd("gmenu texts " + path)
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        checks.append(("every text translated, every one in its room", not lines, "%d: %s" % (len(lines), " / ".join(lines[:8]))))
+        with open(g.log_path, encoding="utf-8", errors="replace") as f:
+            found = re.findall(r'\[gmenu\] the game\'s text is in "(\w+)"', f.read())
+        checks.append(("the language of the game's text is known", bool(found), found))
+    except Exception as e:
+        checks.append(("texts", False, repr(e)))
+    finally:
+        if g:
+            g.quit()
+    results["texts"] = checks
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "build", "gmenu_check"))
     p.add_argument("--backends", default="d3d12,vulkan,d3d11" if os.name == "nt" else "vulkan")
     p.add_argument("--port", type=int, default=47700)
     p.add_argument("--boot", action="store_true")
-    p.add_argument("--only", default="", help="only these of pause,pages,saves,records,map")
+    p.add_argument("--only", default="", help="only these of pause,pages,saves,records,map,texts")
     a = p.parse_args()
     results, threads = {}, []
     for i, b in enumerate(a.backends.split(",") if not a.only else ()):
@@ -887,7 +927,7 @@ def main():
         threads.append(t)
         time.sleep(1)
     if not a.boot:
-        for k, part in enumerate((run_pause, run_pages, run_saves, run_records, run_map)):
+        for k, part in enumerate((run_pause, run_pages, run_saves, run_records, run_map, run_texts)):
             if a.only and part.__name__[4:] not in a.only.split(","):
                 continue
             t = threading.Thread(target=part, args=(a.out, a.port + 9 + k, results))
