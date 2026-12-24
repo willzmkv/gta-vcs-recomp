@@ -303,6 +303,9 @@ itself ("GTA Vice City Stories Launcher vX"), so the file has no heading. Follow
 - Peds that fists, bats and knives pass through while bullets and cars hurt them: melee only tries the attacker's
   near peds (+0x6F8), and a ped the game's pointer check calls invalid is dropped from them every frame - the PS2's 70
   slots compiled into it were the cause once (game-internals.md 12h, `VCS_PED_VALID`); `tools/melee_check.py` shows it.
+- Textures of the world swapped or pieces of it deformed for single frames while driving (a pavement as a wall, grass as
+  asphalt): chunk records on the GPU left over from another chunk. `PS2X_ARENA_VERIFY=1` must log 0 stale; the switches that
+  separate the paths are `PS2X_ARENA_PERSISTENT=0`, `PS2X_HW_INDIRECT=0` and `PS2X_HW_ARENA_FALLBACK=1` (NATIVE_CXX_REWRITE.md, E1).
 - First things to grep in a log: `[ee] thread N -> dormant`, `[guest-branch:unlisted-resume]`.
 
 ## Working style for long autonomous runs

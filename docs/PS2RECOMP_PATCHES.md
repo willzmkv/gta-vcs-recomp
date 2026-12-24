@@ -313,6 +313,7 @@ source with a `[gta-recomp]` comment and listed here.
 | `ps2xRuntime/include/ps2_runtime_macros.h` (`ps2_cvt_s_w`) | `[gta-recomp]` CVT.S.W rounds toward zero (upstream `4a2fad2`) | The EE thread runs in the host's rounding (to nearest): an integer above 2^24 could become the next float up |
 | `ps2xRuntime/include/runtime/ps2_address.h` | `[gta-recomp]` VU0 code and VU1 data are special addresses too (upstream `4056daf`) | A direct write to them went to main RAM at 0x01000000 and up |
 | `ps2xRuntime/src/lib/Kernel/EeScheduler.cpp` (`makeDormant`) | `[gta-recomp]` A thread's priority goes back to its initial one when it exits (upstream `5261e83`) | As the EE kernel does |
+| `ps2xRuntime/src/lib/gs/gs_hw.cpp` (with `src/render/world_gpu_types.h`) | `[gta-recomp]` `prepareArenaBatch` uploads changed chunk records with `render::forEachDirtySpan`; its own loop lost the last changed record of a span cut short by its gap (one-frame wrong textures and shapes in the world, 2026-12-24). `PS2X_ARENA_VERIFY=1` counts records whose GPU copy is stale |
 
 ## Upstream since our base, checked on 2026-12-23
 

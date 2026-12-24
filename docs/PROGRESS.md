@@ -1600,6 +1600,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `PS2X_HW_EARLY_DECODE=0`, `PS2X_HW_DECODE_VERIFY=1` | `gs_hw.cpp`: disable parallel VRAM snapshot decoding on helper threads (`makeDecodeEarly`), or verify decoded pixels against `DecodeTexture` |
 | `PS2X_HW_EARLY_PNG=0`, `PS2X_HW_EARLY_STOCHASTIC=0` | `gs_hw.cpp`: force pack PNG decoding/mips or `isStochasticSurface()` back onto the GS thread instead of helpers |
 | `PS2X_HW_EXEC_CACHE=0`, `PS2X_HW_MERGE_PRUNE=0` | `gs_hw.cpp`: disable `RhiExecutor` 2-way mesh/texture/pipe/target/constant caches or merged `MeshCreate` pruning |
+| `PS2X_ARENA_VERIFY=1` | `gs_hw.cpp`: after each upload of the world chunks' records, count those whose GPU copy is not what the frame draws, and log the totals (`[gs-hw] arena verify`); must stay 0 (NATIVE_CXX_REWRITE.md, E1) |
 | `PS2X_HW_MAX_TEXTURES=<n>`, `PS2X_HW_MAX_MESHES=<n>`, `PS2X_HW_UPLOAD_LOG=1` | `gs_hw.cpp`: override decoded texture/mesh LRU limits (defaults `6000` / `32768`) or log 5 s upload rates |
 | `VCS_TEXKEY_ANYADDR=0`, `VCS_TEXKEY_ORIGIN=0` | `gs_hw.cpp`: keep `tbp0` in content-addressed texture keys (`ANYADDR=0`) or stop preserving displaced `(0,0)` uploads in `m_uploadAtOrigin` across nonzero-offset transfers (`ORIGIN=0`) |
 | `VCS_ANISO_3D=0`, `VCS_TEX1_MIPS=0`, `tex1mips [0\|1]` | `gs_hw.cpp` / `gs_draw.hlsl`: allow hardware AF on 2D/HUD draws (`ANISO_3D=0`) or ignore PS2 `TEX1` `MXL`/`MMIN`/`K` mip bias on 3D textures (`TEX1_MIPS=0`, runtime toggle `tex1mips`) |

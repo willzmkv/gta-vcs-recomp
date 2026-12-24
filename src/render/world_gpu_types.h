@@ -328,4 +328,26 @@ namespace render
             }
         }
     }
+
+    // The runs of elements in [0, n) that changed (same(k) false), as upload(first, count). Two runs with at most `maxGap`
+    // unchanged elements between them are joined: a few bytes too many cost less than one more copy command.
+    template <typename Same, typename Upload>
+    void forEachDirtySpan(uint32_t n, uint32_t maxGap, Same &&same, Upload &&upload)
+    {
+        uint32_t i = 0u;
+        while (i < n)
+        {
+            if (same(i))
+            {
+                ++i;
+                continue;
+            }
+            uint32_t end = i + 1u; // one past the last changed element found
+            for (uint32_t k = end; k < n && k - end <= maxGap; ++k)
+                if (!same(k))
+                    end = k + 1u;
+            upload(i, end - i);
+            i = end;
+        }
+    }
 }

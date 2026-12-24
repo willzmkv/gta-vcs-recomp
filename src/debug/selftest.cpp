@@ -423,6 +423,40 @@ namespace vcs
                     ++fails;
             }
 
+            // 1b. forEachDirtySpan: every pattern of changed / unchanged over 14 elements. After the uploads the copy equals
+            // the source, each span starts and ends on a changed element, and only gaps of up to maxGap are joined. (Until
+            // 2026-12-24 a span cut short by its gap lost its last changed element: one-frame wrong textures.)
+            {
+                constexpr uint32_t kN = 14u, kGap = 4u;
+                uint32_t bad = 0u;
+                for (uint32_t mask = 0u; mask < (1u << kN); ++mask)
+                {
+                    uint32_t src[kN], dst[kN];
+                    for (uint32_t k = 0u; k < kN; ++k)
+                    {
+                        src[k] = 100u + k;
+                        dst[k] = (mask >> k & 1u) ? 0u : src[k];
+                    }
+                    bool good = true;
+                    uint32_t next = 0u; // first element a new span may start at
+                    render::forEachDirtySpan(
+                        kN, kGap, [&](uint32_t k) { return dst[k] == src[k]; },
+                        [&](uint32_t first, uint32_t count) {
+                            good = good && count > 0u && first >= next && first + count <= kN && (mask >> first & 1u) &&
+                                   (count == 0u || (mask >> (first + count - 1u) & 1u));
+                            for (uint32_t k = first; k < first + count && k < kN; ++k)
+                                dst[k] = src[k];
+                            next = first + count + kGap + 1u;
+                        });
+                    if (!good || std::memcmp(src, dst, sizeof(src)) != 0)
+                        ++bad;
+                }
+                std::fprintf(stderr, "[selftest] %s world arena dirty spans (%u of %u patterns wrong)\n", bad ? "FAIL" : "ok  ",
+                             bad, 1u << kN);
+                if (bad)
+                    ++fails;
+            }
+
             // 2. buildWorldStripIndices: degenerate strip restart filtering, prefixCounts, AABB, boundingSphere.
             {
                 struct WorldVert

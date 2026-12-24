@@ -3692,6 +3692,21 @@ namespace
             static const bool on = !(std::getenv("PS2X_ARENA_PERSISTENT") && *std::getenv("PS2X_ARENA_PERSISTENT") == '0');
             return on;
         }
+        // [gta-recomp] PS2X_ARENA_VERIFY=1: after each upload, count the chunks whose GPU copy is not what this frame draws
+        // (a chunk drawn with the texture or the indices of the one that had its place before); must stay 0
+        static bool arenaVerify()
+        {
+            static const bool on = std::getenv("PS2X_ARENA_VERIFY") && *std::getenv("PS2X_ARENA_VERIFY") == '1';
+            return on;
+        }
+        uint64_t m_arenaStale = 0, m_arenaVerified = 0, m_arenaVerifyRuns = 0;
+        void reportArenaVerify(size_t chunks)
+        {
+            m_arenaVerified += chunks;
+            if (++m_arenaVerifyRuns % 2000u == 0u)
+                std::fprintf(stderr, "[gs-hw] arena verify: %llu chunks, %llu stale after their upload\n",
+                             (unsigned long long)m_arenaVerified, (unsigned long long)m_arenaStale);
+        }
         static bool litBatchEnabled()
         {
             static const bool on = !(std::getenv("PS2X_LIT_BATCH") && *std::getenv("PS2X_LIT_BATCH") == '0');
@@ -4239,39 +4254,22 @@ namespace
                         auto uploadDirtySpans = [&](rhi::Buffer &dstBuf, auto &shadowVec, const auto &srcVec) {
                             using ElemT = typename std::decay_t<decltype(srcVec)>::value_type;
                             const uint32_t n = static_cast<uint32_t>(srcVec.size());
-                            uint32_t i = 0u;
-                            while (i < n)
-                            {
-                                if (std::memcmp(&shadowVec[m_frameChunkBase + i], &srcVec[i], sizeof(ElemT)) == 0)
-                                {
-                                    ++i;
-                                    continue;
-                                }
-                                uint32_t spanEnd = i + 1u;
-                                uint32_t cleanRun = 0u;
-                                while (spanEnd < n)
-                                {
-                                    if (std::memcmp(&shadowVec[m_frameChunkBase + spanEnd], &srcVec[spanEnd], sizeof(ElemT)) == 0)
-                                    {
-                                        if (++cleanRun > 4u)
-                                            break;
-                                    }
-                                    else
-                                    {
-                                        cleanRun = 0u;
-                                    }
-                                    ++spanEnd;
-                                }
-                                spanEnd -= cleanRun;
-                                const uint32_t cnt = spanEnd - i;
-                                std::memcpy(&shadowVec[m_frameChunkBase + i], &srcVec[i], size_t(cnt) * sizeof(ElemT));
-                                m_dev.updateBufferRegion(dstBuf, size_t(m_frameChunkBase + i) * sizeof(ElemT), &srcVec[i],
-                                                         size_t(cnt) * sizeof(ElemT));
-                                i = spanEnd + cleanRun;
-                            }
+                            const auto same = [&](uint32_t k) {
+                                return std::memcmp(&shadowVec[m_frameChunkBase + k], &srcVec[k], sizeof(ElemT)) == 0;
+                            };
+                            render::forEachDirtySpan(n, 4u, same, [&](uint32_t first, uint32_t count) {
+                                std::memcpy(&shadowVec[m_frameChunkBase + first], &srcVec[first], size_t(count) * sizeof(ElemT));
+                                m_dev.updateBufferRegion(dstBuf, size_t(m_frameChunkBase + first) * sizeof(ElemT), &srcVec[first],
+                                                         size_t(count) * sizeof(ElemT));
+                            });
+                            if (arenaVerify())
+                                for (uint32_t k = 0u; k < n; ++k)
+                                    m_arenaStale += same(k) ? 0u : 1u;
                         };
                         uploadDirtySpans(*m_chunkMetaBuf, m_gpuChunkMetaShadow, m_batchMetaTmp);
                         uploadDirtySpans(*m_chunkConstBuf, m_gpuChunkConstShadow, m_batchConstTmp);
+                        if (arenaVerify())
+                            reportArenaVerify(m_batchMetaTmp.size());
                     }
                     else
                     {
