@@ -335,6 +335,11 @@ namespace vcs::trainer
         Saved g_saved; // game thread
         std::atomic<bool> g_hasSaved{false};
 
+        std::atomic<bool> g_placeAsked{false}, g_placeDropped{false};
+        Saved g_place;             // game thread: where the player saved (keepPlace)
+        uint32_t g_placeUntil = 0; // the game's clock at which the script would have come by
+        constexpr float kFarFromSafehouse = 60.0f; // metres: the ground is loaded well past that
+
         std::string fmt(const char *format, ...)
         {
             char buffer[256];
@@ -1073,6 +1078,38 @@ namespace vcs::trainer
         }
     } // namespace
 
+    static void moveTo(Scm &code, uint32_t area, float x, float y, float z);
+
+    void keepPlace() { g_placeAsked.store(true, std::memory_order_relaxed); }
+    void dropPlace() { g_placeDropped.store(true, std::memory_order_relaxed); }
+
+    static void watchPlace(uint8_t *ram, uint32_t ped, uint32_t time, bool inGame)
+    {
+        if (g_placeDropped.exchange(false, std::memory_order_relaxed) || !inGame)
+            g_place.valid = false;
+        if (!inGame)
+            return;
+        const float x = rdf(ram, ped + kPedPosition), y = rdf(ram, ped + kPedPosition + 4);
+        if (g_placeAsked.exchange(false, std::memory_order_relaxed))
+        {
+            g_place = {true, x, y, rdf(ram, ped + kPedPosition + 8), rd32(ram, kCurrArea)};
+            g_placeUntil = time + 5000; // (it comes within half a second)
+        }
+        if (!g_place.valid)
+            return;
+        if (std::hypot(x - g_place.x, y - g_place.y) > kFarFromSafehouse)
+        {
+            g_place.valid = false;
+            const Saved at = g_place;
+            queue([at](uint8_t *, Scm &code, std::string &) {
+                moveTo(code, at.area, at.x, at.y, at.z);
+                return true;
+            });
+        }
+        else if (time > g_placeUntil)
+            g_place.valid = false;
+    }
+
     void install(PS2Runtime &runtime)
     {
         g_toggles[WarpIntoSpawned] = true; // a spawned vehicle is to be driven
@@ -1136,6 +1173,7 @@ namespace vcs::trainer
         }
         if (inGame)
             watchFinale(ram, ped, time, running);
+        watchPlace(ram, ped, time, inGame);
         if (!running || !inGame || !g_pending.empty())
             return;
         ++g_runFrames;

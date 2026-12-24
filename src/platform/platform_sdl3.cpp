@@ -732,6 +732,7 @@ namespace platform
     int64_t inputSnapshotNs() { return g_snapshotNs.load(std::memory_order_acquire); }
 
     bool quitRequested() { return g_quit; }
+    void requestQuit() { g_quit = true; }
 
     void beginFrame()
     {

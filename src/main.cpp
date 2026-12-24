@@ -16,6 +16,7 @@
 #include "debug/game_info.h"
 #include "debug/profiler.h"
 #include "debug/rig.h"
+#include "game/vcs_saves.h"
 #include "game/vcs_trainer.h"
 #include "debug/selftest.h"
 #include "debug/watchdog.h"
@@ -1204,6 +1205,7 @@ int main(int argc, char *argv[])
         paths.cdImage = isoPath;
         paths.mcRoot = data / "mc0";
         PS2Runtime::setIoPaths(paths);
+        vcs::saves::setCard(paths.mcRoot);
 
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)

@@ -2,7 +2,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "menu/list.h"
+#include "menu/menu.h"
 
 #include <string>
 
@@ -20,7 +20,9 @@ namespace menuscreen
     void reset(const std::string &page);
     bool draw(core::Rect window, const Nav &nav); // false: the menu wants to close
     float blur(); // how much of the game shows blurred behind (KitFrame::blur)
-    void setLists(vcs::menu::ListSource *trainer, vcs::menu::ListSource *modSettings);
+    void setLists(const vcs::menu::Lists &lists);
+    bool portuguese();
+    bool busy();
     bool capturing();
     std::string takeRequest(); // menu.h
     std::string describe();

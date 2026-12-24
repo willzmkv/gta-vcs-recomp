@@ -200,8 +200,8 @@ as with L1). It does nothing of this while a control is bound to the wheel or wh
 ## The pause menu
 
 Escape (Start) opens the port's own menu and pauses the game, sound included; Escape goes back a page and closes it, Start (or
-the key bound to it) closes it from any page. Its Map and Game rows open the game's own menu, below, until the new pages are
-made. F2 opens it at its settings and F5 at the trainer (their own panels only where it cannot come: over the game's own menu).
+the key bound to it) closes it from any page. Its Map row opens the game's own menu, below, until the new page is
+made. **Game** saves (on foot, outside missions; anywhere), loads, deletes and starts a new game. F2 opens it at its settings and F5 at the trainer (their own panels only where it cannot come: over the game's own menu).
 On the Keyboard pages Enter, then a key, binds; Left / Right picks the first or the second key, Delete or Backspace (the
 right mouse button) clears it, and R twice puts the page back to its defaults. In cutscenes, while the game loads and in the Save menu the key does what it always did. F2 > Keyboard > **New pause
 menu** off (`VCS_NEW_PAUSE_MENU=0`) gives the game's own menu back to Escape.

@@ -167,7 +167,7 @@ namespace vcs
                     if (mixBuf.size() < size_t(frames) * 2u)
                         mixBuf.resize(size_t(frames) * 2u);
                     const bool mixed = vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames);
-                    const int target = m_held.load(std::memory_order_relaxed) ? 0 : kFadeFrames;
+                    const int target = m_held.load(std::memory_order_relaxed) || m_muted.load(std::memory_order_relaxed) ? 0 : kFadeFrames;
                     if (m_fade != kFadeFrames || target != kFadeFrames) // out before the sound is held, in after it
                     {
                         const int16_t *in = mixed ? mixBuf.data() : stereo;
@@ -210,6 +210,7 @@ namespace vcs
 
             void setSink(Spu2::SampleSink sink) { m_spu.setSampleSink(std::move(sink)); }
             void hold(bool held) { m_held.store(held, std::memory_order_relaxed); }
+            void mute(bool muted) { m_muted.store(muted, std::memory_order_relaxed); }
 
             // IOP time: the SPU2 mixes up to it in steps of 32 samples, so its IRQs reach the music stream on time
             void clock(uint64_t eeCycles)
@@ -1383,7 +1384,7 @@ namespace vcs
 
             std::mutex m_mutex;
             static constexpr int kFadeFrames = 480; // 10 ms
-            std::atomic<bool> m_held{false};
+            std::atomic<bool> m_held{false}, m_muted{false};
             int m_fade = kFadeFrames;      // the output's gain, 0..kFadeFrames (under m_mutex)
             uint64_t m_heldCycles = 0;     // EE cycles passed while held, not yet a sample
             Spu2 m_spu;
@@ -1587,6 +1588,12 @@ namespace vcs
     {
         if (g_engine)
             g_engine->hold(held);
+    }
+
+    void muteSound(bool muted)
+    {
+        if (g_engine)
+            g_engine->mute(muted);
     }
 
     bool installSoundHooks(PS2Runtime &)

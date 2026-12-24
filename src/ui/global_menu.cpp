@@ -164,8 +164,8 @@ namespace ui
 
     bool toggleGlobalMenu(const std::string &page)
     {
-        if (globalMenuWaitingForKey())
-            return true; // the press was for the key
+        if (globalMenuWaitingForKey() || vcs::menu::busy())
+            return true; // the press was for the key; or not now
         if (!g_open && (g_failed || !settings::value("controls.new_pause_menu") || vcs::frontend::open() || settingsMenuOpen() || trainerMenuOpen()))
             return false;
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -188,7 +188,7 @@ namespace ui
         }
         const int key = settings::value("controls.global_menu_key");
         const bool physical = !ps2control::hiddenMode() && !ImGui::GetIO().WantTextInput;
-        if (key && !vcs::menu::capturing() && ((physical && platform::keyPressed(key)) || ps2control::keyPressed(key)))
+        if (key && !vcs::menu::capturing() && !vcs::menu::busy() && ((physical && platform::keyPressed(key)) || ps2control::keyPressed(key)))
         {
             if (vcs::menu::isOpen())
                 request = close = true;
@@ -201,7 +201,7 @@ namespace ui
         }
         const bool start = startHeld();
         static bool startWas = false;
-        if (vcs::menu::capturing())
+        if (vcs::menu::capturing() || vcs::menu::busy())
         {
             startWas = true; // the key being bound may become Start's
             request = false;
@@ -223,7 +223,7 @@ namespace ui
             std::string error;
             if (vcs::menu::init(assets(), error))
             {
-                vcs::menu::setLists(&trainerList(), &modSettingsList());
+                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList()});
                 vcs::menu::open(page);
             }
             else

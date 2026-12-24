@@ -22,6 +22,7 @@
 #include "game/vcs_frontend.h"
 #include "util/env.h"
 
+#include "debug/rig.h"
 #include "game/vcs_sound.h"
 #include "game/vcs_stream.h"
 #include "platform/platform.h"
@@ -29,10 +30,12 @@
 #include "ps2_runtime_macros.h"
 #include "render/presenter.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_host_std.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -708,6 +711,143 @@ namespace vcs::frontend
             return false;
         }
 
+        // ---- the global menu's errands (startErrand) -----------------------------------------------------------------
+        std::atomic<ErrandState> g_errandState{ErrandState::None};
+        std::atomic<int> g_errandAsked{-1}; // what * 8 + slot, taken by the game thread
+        struct Run // game thread
+        {
+            Errand what = Errand::Save;
+            int slot = 0;
+            bool opened = false;    // the menu came up
+            bool confirmed = false; // Yes was pressed
+            bool failed = false;    // one of its failure pages came
+            bool leaving = false;
+            bool asked = false;     // Save: the script that opens its page is started
+            int frames = 0;
+            std::string pressedOn;  // the page of the last Cross, and the frames since: it takes a few to change
+            int sincePress = 0;
+            std::chrono::steady_clock::time_point deadline{};
+        } g_run;
+
+        void endRun(bool ok, const char *why)
+        {
+            std::fprintf(stderr, "[menu] errand %d (slot %d) %s: %s\n", static_cast<int>(g_run.what), g_run.slot + 1, ok ? "done" : "failed", why);
+            g_errandState.store(ok ? ErrandState::Done : ErrandState::Failed, std::memory_order_release);
+        }
+
+        // the item to press on this page; null: nothing yet
+        const char *errandItem(const std::string &page, bool tabBar)
+        {
+            static const char *const kSaveSlots[8] = {"SaveSlot1", "SaveSlot2", "SaveSlot3", "SaveSlot4", "SaveSlot5", "SaveSlot6", "SaveSlot7", "SaveSlot8"};
+            Run &r = g_run;
+            if (tabBar)
+                return "Game_t";
+            if (page == "LOAD_PAGE")
+                return r.what == Errand::Load ? "LoadGame_MI" : r.what == Errand::Delete ? "DeleteGame_MI" : r.what == Errand::NewGame ? "NewGame_MI" : nullptr;
+            if ((page == "LOAD_GAME_SLOT_PAGE" && r.what == Errand::Load) || (page == "DELETE_GAME_SLOT_PAGE" && r.what == Errand::Delete) ||
+                (page == "SAVE_GAME_SLOT_PAGE" && r.what == Errand::Save))
+                return kSaveSlots[r.slot];
+            if (page == "SURE_SAVE_GAME_PAGE")
+                return "Yes"; // to the slots
+            if ((page == "YESNO_LOAD_GAME_PAGE" && r.what == Errand::Load) || (page == "YESNO_DELETE_GAME_PAGE" && r.what == Errand::Delete) ||
+                (page == "YESNO_SAVE_GAME_PAGE" && r.what == Errand::Save) || (page == "SURE_NEW_GAME_PAGE" && r.what == Errand::NewGame))
+                return "Yes";
+            if (page == "SAVE_RESULT" || page == "DELETE_SUCCESS" || page == "SAVE_CHEAT_WARN")
+                return "OK";
+            if (page == "DELETE_FAILED" || page == "SAVE_NOCARD" || page == "DELETE_NOCARD" || page == "LOAD_NOCARD" || page == "FAIL_LOAD_GAME_PAGE")
+            {
+                r.failed = true;
+                return page == "FAIL_LOAD_GAME_PAGE" ? "Ok" : "OK";
+            }
+            if (page == "YESNO_FORMAT_GAME_PAGE") // never from here
+            {
+                r.failed = true;
+                return "No";
+            }
+            return nullptr; // the ..._PROCESS pages: the card is at work
+        }
+
+        // one game frame of the errand running, into g.out; false: none is
+        bool errandStep(const Menu &m)
+        {
+            if (const int asked = g_errandAsked.exchange(-1, std::memory_order_acquire); asked >= 0)
+            {
+                g_run = {};
+                g_run.what = static_cast<Errand>(asked / 8);
+                g_run.slot = asked % 8;
+                g_run.deadline = ps2x::hostNow() + std::chrono::seconds(60);
+                g.goal = {};
+                g.taps.clear();
+                g.rest = false;
+            }
+            if (g_errandState.load(std::memory_order_relaxed) != ErrandState::Running)
+                return false;
+            Run &r = g_run;
+            g.out = 0;
+            ++r.frames;
+            ++r.sincePress;
+            if (ps2x::hostNow() > r.deadline)
+            {
+                endRun(false, "it took too long");
+                return true;
+            }
+            if (!m.open)
+            {
+                if (r.opened)
+                    endRun(r.confirmed && !r.failed, r.failed ? "a failure page" : r.confirmed ? "the menu closed after Yes" : "the menu closed before Yes");
+                else if (r.frames > 240)
+                    endRun(false, "the menu did not open");
+                else if (r.what != Errand::Save && r.frames > 4 && r.frames % 4 == 1) // (a few frames for the pause to end)
+                    g.out = kStart;
+                return true;
+            }
+            r.opened = true;
+            if (g.rest)
+            {
+                g.rest = false;
+                return true;
+            }
+            if (!g.goal.item)
+            {
+                const std::string page = m.active ? itemName(m.active) : std::string();
+                // after the Yes, a page to choose on again: done, out
+                r.leaving = r.leaving || ((r.confirmed || r.failed) && (m.tabBar || page == "LOAD_PAGE" || page.find("_SLOT_PAGE") != std::string::npos));
+                if (r.leaving)
+                {
+                    g.out = r.frames % 8 == 0 ? kStart : 0;
+                    return true;
+                }
+                if (page == r.pressedOn && r.sincePress < 60)
+                    return true;
+                const char *name = errandItem(page, m.tabBar);
+                if (!name)
+                    return true;
+                for (uint32_t item : pointers(m.active + 0x2C))
+                    if (itemName(item) == name)
+                        g.goal = {m.active, item, Goal::Select, 0, 0, 240};
+            }
+            const uint32_t item = g.goal.item;
+            g.out = goalStep(m);
+            g.rest = g.out != 0;
+            if (g.out == kCross && item)
+            {
+                r.pressedOn = itemName(m.active);
+                r.sincePress = 0;
+                r.confirmed = r.confirmed || (itemName(item) == "Yes" && r.pressedOn != "SURE_SAVE_GAME_PAGE");
+            }
+            return true;
+        }
+
+        // the save pages are opened by a script (ACTIVATE_SAVE_MENU, 0x0260), at the frame kick
+        void askForSavePage()
+        {
+            if (g_errandState.load(std::memory_order_relaxed) != ErrandState::Running || g_run.what != Errand::Save || g_run.asked ||
+                g_run.frames < 4 || rd8(0x004CD2ACu)) // CTimer's user pause: still up
+                return;
+            static constexpr uint8_t kCode[] = {0x60, 0x02, 0x23, 0x00}; // ACTIVATE_SAVE_MENU, TERMINATE_THIS_SCRIPT
+            g_run.asked = rig::startCodeScript(g_rdram, kCode, sizeof(kCode), "savemnu") != 0;
+        }
+
         void step(uint16_t user, bool sticks, bool blocked)
         {
             const Menu m = readMenu();
@@ -740,6 +880,12 @@ namespace vcs::frontend
                 g.cursorKnown = false;
                 if (!m.open)
                     g_drawn.clear();
+            }
+            if (errandStep(m))
+            {
+                publish(m);
+                g.publishedOpen = m.open;
+                return;
             }
             if (!blocked && openTabStep(m))
                 return;
@@ -1219,7 +1365,12 @@ namespace vcs::frontend
 
         void updateHeldPause()
         {
-            const bool want = g_pauseWanted.load(std::memory_order_relaxed);
+            // an errand: the pause is the game's own menu's meanwhile, unheard
+            const bool errand = g_errandState.load(std::memory_order_relaxed) == ErrandState::Running;
+            static bool muted = false;
+            if (errand != muted)
+                vcs::muteSound(muted = errand);
+            const bool want = g_pauseWanted.load(std::memory_order_relaxed) && !errand;
             if (want == g_pauseHeld || !g_rdram)
                 return;
             if (want && !pausable())
@@ -1250,11 +1401,20 @@ namespace vcs::frontend
         return taken ? static_cast<uint16_t>(buttons & ~kStart) : buttons;
     }
 
+    void startErrand(Errand what, int slot)
+    {
+        g_errandAsked.store(static_cast<int>(what) * 8 + std::clamp(slot, 0, 7), std::memory_order_release);
+        g_errandState.store(ErrandState::Running, std::memory_order_release);
+    }
+    ErrandState errandState() { return g_errandState.load(std::memory_order_acquire); }
+    void endErrand() { g_errandState.store(ErrandState::None, std::memory_order_release); }
+
     void holdPause(bool on) { g_pauseWanted.store(on, std::memory_order_relaxed); }
 
     void onFrameKick()
     {
         updateHeldPause();
+        askForSavePage();
         g_inMenu = false;
         g_item = 0;
         hideWidescreenRow();

@@ -8,8 +8,9 @@ Hidden runs from the rig's card, side by side, one per renderer. Each checks wha
 press and that a setting changed in the menu is the setting changed ("setting KEY"); hidden runs never write vcs.ini.
 Pictures of every page go to OUT/<renderer>/ - two of the first page, seconds apart: contents the GPU loses after a frame
 show in the second one only. One more run ("pause", skipped with --boot) checks the menu in the pause menu's place: Escape,
-Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own pages through it; and one ("pages") the keys bound and
-cleared, a page reset, the trainer's rows and a script mod's settings. --boot: over the loading screens, without waiting for the card's game. Default OUT:
+Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own map through it; and one ("pages") the keys bound and
+cleared, a page reset, the trainer's rows and a script mod's settings; a third ("saves"), on a copy of the card, saves, replaces, deletes and
+loads a game, starts a new one and quits. --boot: over the loading screens, without waiting for the card's game. Default OUT:
 build/gmenu_check. Exit code 0 = pass.
 """
 import argparse
@@ -225,11 +226,8 @@ def run_pause(out, port, results):
         g.cmd("setting keys.start " + old)
         time.sleep(0.3)
 
-        for page, tab in (("Map", "MAP_PAGE"), ("Game", "LOAD_PAGE")):
+        for page, tab in (("Map", "MAP_PAGE"),):
             tap("escape")
-            if page == "Game":
-                g.cmd("press down")
-                time.sleep(0.3)
             g.cmd("press return")
             time.sleep(2.5)
             where = g.cmd("menustate")
@@ -436,6 +434,178 @@ def run_pages(out, port, results):
     results["pages"] = checks
 
 
+def run_saves(out, port, results):
+    checks = []
+    folder = os.path.join(out, "saves")
+    os.makedirs(folder, exist_ok=True)
+    data = os.path.join(folder, "data")
+    card = os.path.join(data, "mc0", "BASLUS-21590GTA40001")
+
+    def check(name, ok, detail=""):
+        checks.append((name, bool(ok), str(detail)))
+
+    g = None
+    try:
+        g = rig.Game.start(save=rig.default_save(), name="gmenu_saves", port=port, data_dir=data,
+                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "en",
+                                "PS2X_HIDDEN_WINDOW": "1280x720", "PS2X_CAPTURE_SIZE": "1280x720"})
+        g.wait_ingame()
+        home = g.player()[1]
+        files = lambda slot: [f for f in os.listdir(card) if f.startswith("%d " % slot)]  # noqa: E731
+
+        def press(key, wait=0.35):
+            g.cmd("press " + key)
+            time.sleep(wait)
+            return state(g)
+
+        def shot(name):
+            time.sleep(0.4)
+            g.cmd("screenshot " + os.path.abspath(os.path.join(folder, name + ".png")))
+
+        def row(n):
+            s = state(g)
+            for _ in range(12):
+                if s.get("row") == str(n):
+                    break
+                s = press("down", 0.15)
+            return s
+
+        def errand(timeout=40):  # until the page moves on from "Saving...", or the menu closes
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                s = state(g)
+                if not s["open"] or not s.get("label", "").endswith("..."):
+                    return s
+                time.sleep(0.2)
+            return state(g)
+
+        def near(a, b):
+            return abs(a[0] - b[0]) < 30 and abs(a[1] - b[1]) < 30 and abs(a[2] - b[2]) < 6
+
+        # saving, far from the safehouse, in a free slot
+        g.teleport(575.0, 175.0, -100.0)
+        time.sleep(4)
+        there = g.player()[1]
+        g.cmd("gmenu game")
+        time.sleep(0.6)
+        s = state(g)
+        check("the Game page", s.get("rows") == "4" and s.get("label") == "Save game", s)
+        shot("1_game")
+        s = press("return")
+        check("the eight slots", s.get("tab") == "SAVE GAME" and s.get("rows") == "8", s)
+        shot("2_slots")
+        row(1)
+        g.cmd("press return")
+        time.sleep(0.5)
+        shot("3_saving")
+        s = errand()
+        made = files(2)
+        check("saved in slot 2", s.get("label") == "OK" and len(made) == 1 and os.path.getsize(os.path.join(card, made[0])) == 98304, (s, made))
+        shot("4_saved")
+        check("the game's own menu is closed", "open=1" not in g.cmd("menustate"))
+        press("return")
+        press("escape")
+        press("escape", 6)
+        at = g.player()[1]
+        check("the player is where they saved, on the ground", not state(g)["open"] and near(at, there), (at, there))
+
+        # over it: asked first, Cancel first
+        first = os.stat(os.path.join(card, made[0])).st_mtime_ns if made else 0
+        g.cmd("gmenu game")
+        time.sleep(0.6)
+        press("return")
+        row(1)
+        s = press("return")
+        check("a used slot asks", s.get("label") == "Cancel" and s.get("rows") == "2", s)
+        shot("5_confirm")
+        s = press("return")
+        check("Cancel goes back to the slot", s.get("rows") == "8" and s.get("row") == "1" and
+              os.stat(os.path.join(card, made[0])).st_mtime_ns == first, s)
+        press("return")
+        press("down")
+        press("return")
+        s = errand()
+        check("replaced", s.get("label") == "OK" and len(files(2)) == 1 and
+              os.stat(os.path.join(card, files(2)[0])).st_mtime_ns != first, s)
+        press("return")
+
+        # deleted
+        row(2)
+        press("return")
+        row(1)
+        press("return")
+        press("down")
+        press("return")
+        s = errand()
+        check("deleted", s.get("label") == "OK" and not files(2) and len(files(1)) == 1, (s, files(1)))
+        press("return")
+
+        # loaded, from elsewhere
+        press("escape")
+        press("escape", 1)
+        g.teleport(575.0, 175.0, -100.0)
+        time.sleep(3)
+        g.cmd("gmenu game")
+        time.sleep(0.6)
+        row(1)
+        s = press("return")
+        check("the load list starts on a saved game", s.get("row") == "0", s)
+        press("return")
+        press("down")
+        press("return")
+        s = errand()
+        check("a load closes the menu", not s["open"], s)
+        g.wait_ingame(timeout=60, settle=2.0)
+        at = g.player()[1]
+        check("the game is loaded", near(at, home), (at, home))
+
+        # not in a vehicle
+        g.cmd("trainer spawn 171")
+        t0 = time.time()
+        while time.time() - t0 < 12 and not g.u32(g.u32(0x4E4910) + PED_VEHICLE):
+            time.sleep(0.5)
+        time.sleep(1)
+        g.cmd("gmenu game")
+        time.sleep(0.6)
+        s = press("return")
+        check("no saving in a vehicle", s.get("rows") == "4", s)
+
+        # a new game
+        row(3)
+        press("return")
+        press("down")
+        press("return")
+        s = errand()
+        check("a new game closes the menu", not s["open"], s)
+        time.sleep(12)
+        at = g.player()[1]
+        check("and starts", g.alive() and not near(at, home) or "cutscene" in g.cmd("gameinfo"), at)
+        shot("6_new_game")
+
+        g.cmd("gmenu quit")
+        time.sleep(0.8)
+        shot("7_quit")
+        s = state(g)
+        press("down")
+        try:
+            press("return")
+        except Exception:  # noqa: BLE001 - it quits
+            pass
+        t0 = time.time()
+        while time.time() - t0 < 15 and g.alive():
+            time.sleep(0.5)
+        check("Quit quits", s.get("rows") == "2" and not g.alive(), s)
+    except Exception as e:  # noqa: BLE001
+        check("run", False, repr(e))
+    finally:
+        if g and g.alive():
+            try:
+                g.quit()
+            except Exception:  # noqa: BLE001
+                pass
+    results["saves"] = checks
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "build", "gmenu_check"))
@@ -450,7 +620,7 @@ def main():
         threads.append(t)
         time.sleep(1)
     if not a.boot:
-        for k, part in enumerate((run_pause, run_pages)):
+        for k, part in enumerate((run_pause, run_pages, run_saves)):
             t = threading.Thread(target=part, args=(a.out, a.port + 9 + k, results))
             t.start()
             threads.append(t)

@@ -1874,6 +1874,13 @@ open routine then wants +0x3C = +0x54 = 0, or +0x54 and +0x60 both set. It plays
 the mode kept at +0x7C back. The pause flag `0x4CD2AC` alone does none of that: the clock stops, radio and ambience go on. The
 global menu therefore holds the native sound driver's own time (`vcs::holdSound`), after a 10 ms fade.
 
+**The card's pages, driven from outside (2026-12-23, `vcs::frontend::startErrand`; every page's items read from RAM).** Game_t ->
+LOAD_PAGE (`LoadGame_MI`, `NewGame_MI`, `DeleteGame_MI`) -> LOAD_ / DELETE_GAME_SLOT_PAGE (`SaveSlot1`..`8`, `Cancel`) ->
+YESNO_LOAD_ / YESNO_DELETE_GAME_PAGE or SURE_NEW_GAME_PAGE (`Yes`, `No`) -> DELETE_SUCCESS (`OK`); a script's
+ACTIVATE_SAVE_MENU -> SURE_SAVE_GAME_PAGE -> SAVE_GAME_SLOT_PAGE -> YESNO_SAVE_GAME_PAGE -> SAVE_RESULT (`OK`, for success and
+failure alike). Failures: DELETE_FAILED, SAVE_ / DELETE_ / LOAD_NOCARD (`OK`), FAIL_LOAD_GAME_PAGE (`Ok`); also
+YESNO_FORMAT_GAME_PAGE and SAVE_CHEAT_WARN (`OK`); the ..._PROCESS pages have no items to press.
+
 **The pause menu's pictures (2026-12-23).** They are one texture dictionary (`xet`, the format `tools/txd2xtx.py` reads), stored
 compressed inside the already compressed image: `PS2/GAME.DTZ` is a zlib stream (6,591,952 bytes inflated), and at 0x581330 of
 that image a second zlib stream inflates to the dictionary's 0x97BCC bytes. The game inflates it each time the menu opens
@@ -3166,7 +3173,14 @@ with the rig (`REGISTER_MISSION_PASSED` 0x01EB with a text-label argument: type 
 - Not found: a crash in the save itself. Neither the stream case nor the failed open crashed the game (both hidden and
   quit cleanly); the one crash log from a player (issue #34) is a lost D3D11 device on Intel graphics. A crash at any
   point in a save is still covered by the backups.
-- Check: `tools/saves.py` (recover, save as "Kill Phil: Part 2", load, delete, backup).
+- **The date in a save's header** (2026-12-23): 32-bit words from +0xF0: a flag, seconds, minutes, hour, day, month, year. The hour is
+  of 12: files written at 15:01, 20:37 and 21:17 hold 3, 8 and 9 with the flag at 1. That the flag is 0 before noon is
+  assumed; no save made in the morning was at hand.
+- **Saving away from a safehouse** (2026-12-23): `ACTIVATE_SAVE_MENU` works anywhere, and the save starts at the last safehouse. But within
+  half a second of the menu closing a script of the game's puts the player at that safehouse's door, asking for the ground's
+  height there - which is loaded only near the player: from across the map they land at z = 1 and fall through the world
+  (z = -177 six seconds later). The trainer's `keepPlace` brings them back to where they saved when that is over 60 m away.
+- Check: `tools/gmenu_check.py` (its "saves" run) and `tools/saves.py` (recover, save as "Kill Phil: Part 2", load, delete, backup).
 
 ## 11. Scripts: MAIN.SCM and the script VM
 

@@ -48,6 +48,28 @@ namespace vcs::frontend
     // back - the pages the global menu does not have yet.
     void openTab(const char *tab);
 
+    // Saving, loading, deleting and a new game for the global menu: this menu does them, out of sight behind that one, by its
+    // own pages and actions, so that the card is only ever written as the game writes it. Any thread. An errand starts with
+    // the global menu up, gives the pause up to this menu while it runs, and presses the pages' buttons by their items'
+    // names; what it does not know (a card to format, a page that never comes) it leaves without a Yes.
+    enum class Errand
+    {
+        Save,    // over whatever the slot holds; outside missions only (the caller sees to it)
+        Load,
+        Delete,
+        NewGame,
+    };
+    enum class ErrandState
+    {
+        None,
+        Running,
+        Done,   // Load, NewGame: the game is loading. Save, Delete: this menu is closed again
+        Failed, // open(): this menu is still up, for the player
+    };
+    void startErrand(Errand what, int slot = 0); // slot 0..7
+    ErrandState errandState();
+    void endErrand(); // its end was seen
+
     void onFrameKick(); // the frame's display list goes out: the menu's drawing is over (game thread)
 
     // Game thread, inside a 2D draw: the menu item being drawn (its draw entered at a higher stack pointer than `sp`, the

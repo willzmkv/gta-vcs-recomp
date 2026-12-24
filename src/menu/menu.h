@@ -36,11 +36,17 @@ namespace vcs::menu
     };
     bool init(const Assets &assets, std::string &error); // at the first opening
     void shutdown();
-    void setLists(ListSource *trainer, ListSource *modSettings); // the Trainer page and the Mods page's second tab
+    struct Lists // the pages the game gives
+    {
+        ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr;
+    };
+    void setLists(const Lists &lists);
+    bool portuguese(); // the menu's language
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...
     void close();
     bool isOpen();
+    bool busy();      // the game works for it (a save): it cannot close now
     bool capturing(); // a key is being bound: the next one pressed is for it
 
     // Lays the menu out for a window and handles its input; null while it is closed. The data stays valid until the

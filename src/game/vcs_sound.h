@@ -15,6 +15,7 @@ namespace vcs
     // output gets silence, and the radio, speech and effects go on from the same sample afterwards. Commands are still taken.
     // Nothing with VCS_NATIVE_SOUND=0. Any thread.
     void holdSound(bool held);
+    void muteSound(bool muted); // any thread: nothing is heard, but its time goes on
 
     // The second output (the police radio on a DualSense's speaker, game/vcs_dualsense.cpp): the effect voices `pick`
     // says yes to - by their sound, its bank and the voice (0-43: core 0's 24, then core 1's 20) - leave the mix and go

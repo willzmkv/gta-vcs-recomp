@@ -36,6 +36,21 @@ namespace menuscreen
     using core::rgb;
     using vcs::menu::ListRow;
 
+    bool portuguese()
+    {
+        static const bool pt = [] {
+            if (const char *e = std::getenv("VCS_MENU_LANG"); e && *e)
+                return e[0] == 'p' || e[0] == 'P';
+#ifdef _WIN32
+            return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
+#else
+            const char *lang = std::getenv("LANG");
+            return lang && lang[0] == 'p' && lang[1] == 't';
+#endif
+        }();
+        return pt;
+    }
+
     namespace
     {
         constexpr uint32_t kDusk = 0x3D0A52, kNight = 0x14021F, kGlow = 0xC23A8C, // the ground: top, bottom, top right
@@ -62,7 +77,13 @@ namespace menuscreen
         std::string g_refusal;              // why the last key was not bound
         int g_slot = 0;                     // the key shown second in its row
         bool g_revealRow = false;           // the list scrolls to its row at once
-        vcs::menu::ListSource *g_trainer = nullptr, *g_modSettings = nullptr;
+        vcs::menu::Lists g_lists;
+
+        vcs::menu::ListSource *source() // of the page shown; null: not a list of the game's
+        {
+            return g_page == kTrainer ? g_lists.trainer : g_page == kGame ? g_lists.game : g_page == kQuit ? g_lists.quit
+                   : g_page == kMods && g_tab ? g_lists.modSettings : nullptr;
+        }
         std::string g_request;              // takeRequest
         bool g_gamepad = false;
         const char *(*g_keyName)(int) = nullptr;
@@ -72,20 +93,6 @@ namespace menuscreen
         float uy(float v) { return g_oy + v * g_unit; }
         Rect box(float x, float y, float w, float h) { return {ux(x), uy(y), u(w), u(h)}; }
 
-        bool portuguese()
-        {
-            static const bool pt = [] {
-                if (const char *e = std::getenv("VCS_MENU_LANG"); e && *e)
-                    return e[0] == 'p' || e[0] == 'P';
-#ifdef _WIN32
-                return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
-#else
-                const char *lang = std::getenv("LANG");
-                return lang && lang[0] == 'p' && lang[1] == 't';
-#endif
-            }();
-            return pt;
-        }
         const char *tr(const char *pt, const char *en) { return portuguese() ? pt : en; }
 
         // capitals: ASCII and Latin-1's accents
@@ -139,10 +146,10 @@ namespace menuscreen
 
         void go(int page)
         {
-            if (page == kTrainer && g_trainer)
-                g_trainer->opened();
             g_page = page;
             g_tab = 0;
+            if (vcs::menu::ListSource *list = source())
+                list->opened();
             turnPage(0);
         }
 
@@ -717,7 +724,7 @@ namespace menuscreen
             const float right = kListX + kListW - 18, cy = uy(y + kRowH * 0.5f);
             const core::Color ink = rgb(selected ? kInk : kWhite);
             pushOpacity(row.enabled ? 1.0f : 0.45f);
-            text(kFontBody, 29, box(kListX + 18, y, row.kind == ListRow::Action ? kListW - 60 : kListW * 0.58f, kRowH), ink, row.label);
+            text(kFontBody, 29, box(kListX + 18, y, row.kind == ListRow::Action && row.value.empty() ? kListW - 60 : kListW * 0.58f, kRowH), ink, row.label);
             switch (row.kind)
             {
             case ListRow::On:
@@ -729,7 +736,7 @@ namespace menuscreen
                 break;
             case ListRow::Opens: chevron(right - 4, cy, true, ink); break;
             case ListRow::Key: keySlot(right, y, row.value, g_capture == "#" + std::to_string(index), selected, selected); break;
-            case ListRow::Action: break;
+            case ListRow::Action: text(kFontBody, 26, box(right - 360, y, 360, kRowH), selected ? rgb(kInk, 190) : rgb(kMuted), row.value, ui::Align::Right); break;
             }
             popOpacity();
         }
@@ -737,7 +744,13 @@ namespace menuscreen
         bool gameList(vcs::menu::ListSource &source, const Nav &pressed) // false: back to the game
         {
             const Entering entering;
+            const std::string before = source.title();
+            const int step = source.step();
             std::vector<ListRow> rows = source.rows();
+            if (source.finished())
+                return false;
+            if (source.title() != before || source.step() != step) // it went on by itself
+                turnPage(source.row());
             if (rows.empty())
             {
                 nothingHere();
@@ -761,11 +774,13 @@ namespace menuscreen
                 g_scroll = g_scrollTo = std::clamp(g_scrollTo, 0.0f, l.most());
             }
             moveIn(l, nav);
+            if (source.busy())
+                nav = {};
             const std::string page = source.title();
             int chosen = nav.accept ? g_row : -1, changed = nav.left || nav.right ? g_row : -1, way = nav.right ? 1 : -1;
             drawList(l, section, [&](int i, float y, bool selected) {
                 listRow(rows[size_t(i)], i, y, selected, page);
-                if (!clicked(box(kListX, y, kListW, kRowH)) || !g_capture.empty())
+                if (!clicked(box(kListX, y, kListW, kRowH)) || !g_capture.empty() || source.busy())
                     return;
                 const float right = kListX + kListW - 18, x = platform::input.mouseX;
                 if (rows[size_t(i)].kind == ListRow::Choice && x > ux(right - 48))
@@ -786,8 +801,9 @@ namespace menuscreen
                 capture("#" + std::to_string(chosen));
                 return true;
             }
+            const int at = source.step();
             const bool leave = source.select(chosen);
-            if (source.title() != page)
+            if (source.title() != page || source.step() != at)
                 turnPage(source.row());
             return !leave;
         }
@@ -866,11 +882,11 @@ namespace menuscreen
             const int hit = footer({{tr("SELECIONAR", "SELECT"), "ENTER", "A"}, {tr("CONTINUAR", "RESUME"), "ESC", "B"}});
             if (chosen || hit == 0)
             {
-                // the pages of phases 3 to 5: the game's own until then
+                // the map: the game's own until phase 5
                 const int page = items[g_hubRow].page;
-                if (page == kMap || page == kGame)
+                if (page == kMap)
                 {
-                    g_request = page == kMap ? "tab:Map_t" : "tab:Game_t";
+                    g_request = "tab:Map_t";
                     return false;
                 }
                 go(page);
@@ -889,23 +905,6 @@ namespace menuscreen
         {
             const Entering entering;
             text(kFontBody, 29, box(kListX, kListTop, 1100, kRowH), rgb(kDim), what);
-        }
-
-        void gamePanel(Rect window, const Nav &nav)
-        {
-            panel(window);
-            title(nullptr, tr("JOGO", "GAME"));
-            const Entering entering;
-            const char *items[] = {tr("Salvar jogo", "Save game"), tr("Carregar um jogo", "Load a game"), tr("Iniciar um novo jogo", "Start a new game")};
-            panelRows(3, g_row, kRowH, nav);
-            for (int i = 0; i < 3; ++i)
-            {
-                const float y = 216 + float(i) * kRowH;
-                text(kFontBody, 30, box(50, y, 440, kRowH), rgb(i == g_row ? kInk : kWhite, 150), items[i]);
-                if (i != g_row)
-                    separator(32, y + kRowH - 1, 478);
-            }
-            ui::paragraph(kFontBody, u(24), box(32, 940, 478, 90), rgb(kMuted), tr("Entram na fase 3 do menu.", "They come with the menu's phase 3."), 1.3f);
         }
 
         // the bar over Map, Brief and Stats
@@ -954,15 +953,16 @@ namespace menuscreen
         }
     }
 
-    void setLists(vcs::menu::ListSource *trainer, vcs::menu::ListSource *modSettings)
+    void setLists(const vcs::menu::Lists &lists) { g_lists = lists; }
+    bool busy()
     {
-        g_trainer = trainer;
-        g_modSettings = modSettings;
+        vcs::menu::ListSource *list = source();
+        return list && list->busy();
     }
     bool capturing() { return !g_capture.empty(); }
     std::string takeRequest() { return std::exchange(g_request, {}); }
 
-    float blur() { return g_page == kHub || g_page == kGame || g_page == kQuit ? 1.0f : 0.0f; }
+    float blur() { return g_page == kHub ? 1.0f : 0.0f; }
 
     bool draw(Rect window, const Nav &nav)
     {
@@ -1013,7 +1013,7 @@ namespace menuscreen
         {
             title(nullptr, "MODS");
             // the mods' own settings, when any has some, are its second tab
-            const bool own = g_modSettings && !g_modSettings->rows().empty();
+            const bool own = g_lists.modSettings && !g_lists.modSettings->rows().empty();
             g_tab = own ? std::clamp(g_tab, 0, 1) : 0;
             int to = own && !wasCapturing && (nav.previous || nav.next) ? 1 - g_tab : -1;
             if (own)
@@ -1026,18 +1026,22 @@ namespace menuscreen
                 keys = {};
             }
             if (g_tab)
-                gameList(*g_modSettings, keys);
+                gameList(*g_lists.modSettings, keys);
             else
                 settingsList("Mods", keys);
             break;
         }
         case kTrainer:
+        case kGame:
+        case kQuit:
         {
-            if (!g_trainer)
+            vcs::menu::ListSource *list = source();
+            if (!list)
                 break;
-            const std::string page = g_trainer->title();
-            page.empty() ? title(nullptr, "TRAINER") : title("TRAINER", page.c_str());
-            if (!gameList(*g_trainer, keys))
+            const char *name = g_page == kTrainer ? "TRAINER" : g_page == kGame ? tr("JOGO", "GAME") : tr("SAIR DO JOGO", "QUIT GAME");
+            const std::string page = list->title();
+            page.empty() ? title(nullptr, name) : title(name, page.c_str());
+            if (!gameList(*list, keys))
                 return false;
             break;
         }
@@ -1048,16 +1052,9 @@ namespace menuscreen
             soon(shown == kMap ? tr("O mapa entra na fase 5 do menu.", "The map comes with the menu's phase 5.")
                                : tr("Esta página entra na fase 4 do menu.", "This page comes with the menu's phase 4."));
             break;
-        case kGame: gamePanel(window, nav); break;
-        case kQuit:
-            panel(window);
-            title(nullptr, tr("SAIR DO JOGO", "QUIT GAME"));
-            ui::paragraph(kFontBody, u(28), box(32, 216, 478, 300), rgb(kDim),
-                          tr("Entra na fase 3 do menu. Por enquanto, feche a janela.", "It comes with the menu's phase 3. For now, close the window."), 1.32f);
-            break;
         default: break;
         }
-        if (g_page != shown)
+        if (g_page != shown || busy())
             return true;
         const std::string page = settingsPage();
         const std::vector<const settings::Spec *> rows = rowsOf(page);
@@ -1103,8 +1100,8 @@ namespace menuscreen
         const bool overKey = key && hovered(box(kListX, kListTop, kListW, kListH)); // there the right button clears
         if (nav.back || what == kBack || (platform::input.pressed[platform::kMouseRight] && !overKey))
         {
-            if (g_page == kTrainer && g_trainer && g_trainer->back())
-                turnPage(g_trainer->row());
+            if (vcs::menu::ListSource *list = source(); list && list->back())
+                turnPage(list->row());
             else
                 go(kHub);
         }
@@ -1117,7 +1114,7 @@ namespace menuscreen
         if (g_page == kHub)
             return out + " row=" + std::to_string(g_hubRow);
         const std::string page = settingsPage();
-        if (vcs::menu::ListSource *source = g_page == kTrainer ? g_trainer : g_page == kMods && g_tab ? g_modSettings : nullptr)
+        if (vcs::menu::ListSource *source = menuscreen::source())
         {
             const std::vector<ListRow> rows = source->rows();
             out += " tab=\"" + source->title() + "\" rows=" + std::to_string(rows.size()) + " row=" + std::to_string(g_row);

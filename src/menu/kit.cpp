@@ -115,7 +115,9 @@ namespace vcs::menu
     void close() { g_open = false; }
     bool isOpen() { return g_open; }
     bool capturing() { return g_open && menuscreen::capturing(); }
-    void setLists(ListSource *trainer, ListSource *modSettings) { menuscreen::setLists(trainer, modSettings); }
+    bool busy() { return g_open && menuscreen::busy(); }
+    void setLists(const Lists &lists) { menuscreen::setLists(lists); }
+    bool portuguese() { return menuscreen::portuguese(); }
     std::string takeRequest() { return menuscreen::takeRequest(); }
     std::string describe() { return g_open ? menuscreen::describe() : "closed"; }
 

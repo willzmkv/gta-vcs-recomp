@@ -82,6 +82,12 @@ namespace vcs::trainer
     int gameSpeed();
     int clockHour();                    // the game's clock (as of the last frame kick)
 
+    // A save made away from a safehouse (the global menu's): once it is done and the game runs, a script of the game's puts
+    // the player at the last safehouse's door - and through the ground, which is loaded only near the player. keepPlace()
+    // before the save brings them back to where they saved, if that is far from there; dropPlace() before a load.
+    void keepPlace();
+    void dropPlace();
+
     std::vector<Entry> vehicles();      // sorted by name (empty until the game's text is loaded)
     std::vector<Entry> weapons();
     std::vector<Entry> loadouts();

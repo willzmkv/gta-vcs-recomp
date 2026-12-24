@@ -1918,6 +1918,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   go: their own panels open only with `controls.new_pause_menu` off or over the game's own menu. Both menus share what they
   show: the settings registry, the binding rules (`settings/keybind.h`) and the trainer's rows (`ui/trainer_pages.h`), so
   they cannot drift apart. A trainer row whose effect is out in the world (a vehicle, a teleport, a mission) closes the menu.
+- **Saving, loading and deleting are still done by the game's own menu** (2026-12-23), opened out of sight behind the new one and driven
+  by its items' names (`vcs::frontend::startErrand`): the new menu only chooses, and reads the slots from the card's folder. No card
+  code of our own, so no new way to lose a save. A page it does not know is left without a Yes, and it never formats.
+  Saving works anywhere on foot outside missions, not only at a safehouse's bed; the saved game starts at the last safehouse, as ever.
 - **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
   `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in
