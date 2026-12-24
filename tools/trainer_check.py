@@ -426,7 +426,7 @@ class Check:
             # its vehicle first), and a second launch refused while it runs
             story = [e for e in self.t("list story").split(";") if ":" in e]
             jobs = dict((int(i), n) for i, n in (e.strip().split(":", 1) for e in self.t("list jobs").split(";") if ":" in e))
-            self.ok("mission lists", len(story) >= 45 and len(jobs) == 5 and "Soldier" in story[0],
+            self.ok("mission lists", len(story) >= 45 and len(jobs) == 5 and story[0].startswith("7:"),
                     "%d story, first %s; jobs %s" % (len(story), story[:1], sorted(jobs.values())))
             g.teleport(75.0, 175.0, -100.0)
             time.sleep(2.0)
