@@ -39,6 +39,7 @@ namespace menuscreen
         Point g_at, g_to;
         float g_zoom = kFirst, g_zoomTo = kFirst;
         bool g_held = false;    // a zoom keeps g_heldAt under g_heldPixel
+        float g_still = 1;      // 0: the view moves; 1: it rests, and the icons lie on whole pixels
         Point g_heldAt, g_heldPixel;
         bool g_placed = false;  // around the player already
         bool g_mouse = false;   // the mouse points; else the crosshair
@@ -73,8 +74,7 @@ namespace menuscreen
                 moveTo(kCity);
                 return;
             }
-            if (!g_held)
-                g_heldAt = toWorld(pixel);
+            g_heldAt = toWorld(pixel); // anew each time: the pointer may have moved since the notch before
             g_heldPixel = pixel;
             g_held = true;
         }
@@ -83,8 +83,10 @@ namespace menuscreen
         // the game's radar icons (docs/game-internals.md 6m), with their outlines; r: units
         void icon(Point p, float r, int sprite, uint32_t tint = kWhite)
         {
-            const float s = std::round(u(r * 2));
-            mapIcon({std::round(p.x - s * 0.5f), std::round(p.y - s * 0.5f), s, s}, sprite, rgb(tint));
+            // whole pixels are sharper, but while the view moves they would make each icon tremble against the city
+            auto settled = [](float v) { return v + (std::round(v) - v) * g_still; };
+            const float s = settled(u(r * 2));
+            mapIcon({settled(p.x - s * 0.5f), settled(p.y - s * 0.5f), s, s}, sprite, rgb(tint));
         }
         constexpr int kTargetIcon = 16, kArrowIcon = 21;
         constexpr uint32_t kTargetColor = 0xFF0000; // the game paints it so
@@ -429,16 +431,26 @@ namespace menuscreen
 
         // ---- the view ----
         ui::animate(g_legendIn, g_legend ? 1.0f : 0.0f, 14.0f);
-        ui::animate(g_zoom, g_zoomTo, 13.0f);
+        const Point from = g_at;
+        const float fromZoom = g_zoom;
+        // by its logarithm, until a corner of the window is a small part of a pixel from its place
+        const float left = std::log(g_zoomTo / g_zoom);
+        if (ui::state.motion <= 0 || std::fabs(left) < 0.0001f)
+            g_zoom = g_zoomTo;
+        else
+        {
+            g_zoom *= std::exp(left * (1 - std::exp(-13.0f * dt)));
+            ui::keepAnimating();
+        }
         if (g_held)
         {
             const Point under = toWorld(g_heldPixel);
             moveTo({g_at.x + g_heldAt.x - under.x, g_at.y + g_heldAt.y - under.y}, true);
-            g_held = std::fabs(g_zoom - g_zoomTo) > g_zoomTo * 0.002f; // (moveTo let go of it)
+            g_held = g_zoom != g_zoomTo; // (moveTo let go of it)
         }
         else
         {
-            const float close = 0.4f / g_zoom; // less than half a unit: there
+            const float close = 0.05f / g_zoom; // units: there
             for (auto [at, to] : {std::pair{&g_at.x, g_to.x}, std::pair{&g_at.y, g_to.y}})
                 if (std::fabs(to - *at) > close)
                 {
@@ -448,6 +460,11 @@ namespace menuscreen
                 else
                     *at = to;
         }
+
+        if (g_dragging || g_zoom != fromZoom || g_at.x != from.x || g_at.y != from.y)
+            g_still = 0;
+        else
+            ui::animate(g_still, 1.0f, 12.0f);
 
         // ---- the picture, the marks ----
         pushClip({window.x, uy(kBarH), window.w, window.bottom() - uy(kBarH)});
@@ -549,6 +566,7 @@ namespace menuscreen
                                 {tr("BACK"), "ESC", "B"}});
         if (hit == 0)
             chosen = true;
+        if (chosen && g_map)
         if (chosen && option)
             change(map, rows[size_t(g_row)], 1, *source);
         else if (chosen && remove)
@@ -590,7 +608,7 @@ namespace menuscreen
             for (const auto &e : {p.front(), p.back()})
                 route += "," + std::to_string(int(std::lround(e.x))) + "," + std::to_string(int(std::lround(e.y)));
         }
-        std::snprintf(s, sizeof(s), " ready=%d x=%.0f y=%.0f zoom=%.3f row=%d legend=%d marks=%zu places=%zu kind=%d empires=%zu shown=%d routes=%zu route=%s target=%s player=%.0f,%.0f zone=\"%s\"",
+        std::snprintf(s, sizeof(s), " ready=%d x=%.2f y=%.2f zoom=%.5f row=%d legend=%d marks=%zu places=%zu kind=%d empires=%zu shown=%d routes=%zu route=%s target=%s player=%.0f,%.0f zone=\"%s\"",
                       g_map ? 1 : 0, g_at.x, g_at.y, g_zoom, g_row, g_legend, g_map ? g_map->marks.size() : 0, g_map ? g_map->places.size() : 0,
                       g_map ? g_map->kind : -1, g_map ? g_map->empires.size() : 0, g_map && g_map->empiresShown,
                       g_map ? g_map->routes.size() : 0, route.c_str(),
