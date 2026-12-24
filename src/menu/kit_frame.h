@@ -26,11 +26,12 @@ namespace vcs::menu
         const uint8_t *glyphs = nullptr;
         int glyphSize = 0;
         uint32_t glyphGeneration = 0;
-        uint64_t glyphVersion = 0; // changes with every glyph added
+        uint64_t glyphVersion = 0; // one more with every frame that added glyphs
+        int glyphDirty[4] = {};    // the part the last version changed: x0, y0, x1, y1
         // images, RGBA8 with premultiplied alpha
         const uint8_t *images = nullptr;
         int imageWidth = 0, imageHeight = 0;
         uint32_t imageGeneration = 0;
-        float blur = 0; // the game behind the menu: 0 sharp .. 1 blurred
+        float blur = 0; // the game behind the menu: 0 sharp .. 1 blurred (between: coming in or going)
     };
 }

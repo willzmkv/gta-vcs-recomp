@@ -1383,7 +1383,7 @@ namespace vcs
             }
 
             std::mutex m_mutex;
-            static constexpr int kFadeFrames = 480; // 10 ms
+            static constexpr int kFadeFrames = 9600; // 200 ms, with the global menu's coming and going
             std::atomic<bool> m_held{false}, m_muted{false};
             int m_fade = kFadeFrames;      // the output's gain, 0..kFadeFrames (under m_mutex)
             uint64_t m_heldCycles = 0;     // EE cycles passed while held, not yet a sample

@@ -239,7 +239,7 @@ namespace ui
 
         const bool was = g_open;
         const vcs::menu::KitFrame *frame = nullptr;
-        if (vcs::menu::isOpen())
+        if (vcs::menu::visible()) // (fading out too)
         {
             int w = 0, h = 0;
             platform::windowSize(w, h);
@@ -247,9 +247,13 @@ namespace ui
             frame = vcs::menu::frame(w, h, now, readInput());
         }
         if (const std::string wanted = vcs::menu::takeRequest(); wanted.rfind("tab:", 0) == 0)
+        {
+            vcs::menu::hide();
+            frame = nullptr;
             for (const char *name : {"Map_t", "Brief_t", "Game_t", "Stats_t"})
                 if (wanted.compare(4, std::string::npos, name) == 0)
                     vcs::frontend::openTab(name);
+        }
         present::setMenuFrame(frame);
         g_open = vcs::menu::isOpen();
         vcs::frontend::holdPause(g_open);

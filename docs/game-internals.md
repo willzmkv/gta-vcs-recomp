@@ -1872,7 +1872,7 @@ taken when `0x6F4D14` is 0 or `0x487424` is not, manager +0x68 is 0, `0x487A60` 
 open routine then wants +0x3C = +0x54 = 0, or +0x54 and +0x60 both set. It plays sound 0xAA, puts the music manager in mode 0
 (`FUN_002FA908(0x520D60, 0)`) and quiets the sound engine: measured, the output is exactly 0 while the menu is up. Closing gives
 the mode kept at +0x7C back. The pause flag `0x4CD2AC` alone does none of that: the clock stops, radio and ambience go on. The
-global menu therefore holds the native sound driver's own time (`vcs::holdSound`), after a 10 ms fade.
+global menu therefore holds the native sound driver's own time (`vcs::holdSound`), after a 0.2 s fade.
 
 **The card's pages, driven from outside (2026-12-23, `vcs::frontend::startErrand`; every page's items read from RAM).** Game_t ->
 LOAD_PAGE (`LoadGame_MI`, `NewGame_MI`, `DeleteGame_MI`) -> LOAD_ / DELETE_GAME_SLOT_PAGE (`SaveSlot1`..`8`, `Cancel`) ->

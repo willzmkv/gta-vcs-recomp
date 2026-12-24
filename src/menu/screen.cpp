@@ -94,6 +94,9 @@ namespace menuscreen
         float uy(float v) { return g_oy + v * g_unit; }
         Rect box(float x, float y, float w, float h) { return {ux(x), uy(y), u(w), u(h)}; }
 
+        // what slides moves by whole pixels: a glyph is drawn anew for every quarter of one
+        float whole(float pixels) { return std::round(pixels); }
+
         const char *tr(const char *pt, const char *en) { return portuguese() ? pt : en; }
 
         // capitals: ASCII and Latin-1's accents
@@ -160,7 +163,7 @@ namespace menuscreen
             Entering()
             {
                 pushOpacity(g_enter);
-                pushOffset(u((1 - g_enter) * -26), 0);
+                pushOffset(whole(u((1 - g_enter) * -26)), 0);
             }
             ~Entering()
             {
@@ -864,10 +867,11 @@ namespace menuscreen
             char32_t icon; // 0: the map
         };
 
+        constexpr float kPanelRight = 544;
         void panel(Rect window)
         {
-            rect({window.x, window.y, ux(544) - window.x, window.h}, rgb(kPanel, 232));
-            rect({ux(544), window.y, std::max(1.0f, u(1.5f)), window.h}, rgb(kWhite, 20));
+            rect({window.x, window.y, ux(kPanelRight) - window.x, window.h}, rgb(kPanel, 232));
+            rect({ux(kPanelRight), window.y, std::max(1.0f, u(1.5f)), window.h}, rgb(kWhite, 20));
         }
 
         // rows in the hub's panel; true: the selected one was chosen
@@ -893,7 +897,7 @@ namespace menuscreen
             return chosen;
         }
 
-        bool hub(Rect window, const Nav &nav) // false: back to the game
+        bool hub(Rect window, const Nav &nav, float shown) // false: back to the game
         {
             const HubItem items[] = {{kMap, tr("Mapa", "Map"), 0},
                                      {kGame, tr("Jogo", "Game"), theme::icon::kSave},
@@ -901,6 +905,7 @@ namespace menuscreen
                                      {kMods, "Mods", theme::icon::kMod},
                                      {kTrainer, "Trainer", theme::icon::kCrossedTools},
                                      {kQuit, tr("Sair do jogo", "Quit game"), theme::icon::kClose}};
+            pushOffset(panelSlide(shown), 0);
             panel(window);
             if (const ImageEntry &logo = imageInfo(ImageId::GameLogo); logo.valid)
                 image(box(32, 34, 158 * logo.aspect, 158), ImageId::GameLogo);
@@ -909,12 +914,18 @@ namespace menuscreen
             {
                 const float y = 216 + float(i) * 93, cy = uy(y + kRowH * 0.5f);
                 const core::Color ink = rgb(i == g_hubRow ? kInk : kWhite);
+                const float in = ease((shown - 0.08f * float(i)) / 0.5f);
+                pushOpacity(in);
+                pushOffset(whole(u(-36) * (1 - in)), 0);
                 if (items[i].icon)
                     drawIcon(kFontIcons, u(32), ux(64), cy, ink, items[i].icon);
                 else
                     mapGlyph(ux(64), cy, u(31), ink);
                 text(kFontBody, 30, box(94, y, 400, kRowH), ink, items[i].name);
+                popOffset();
+                popOpacity();
             }
+            popOffset();
             const int hit = footer({{tr("SELECIONAR", "SELECT"), "ENTER", "A"}, {tr("CONTINUAR", "RESUME"), "ESC", "B"}});
             if (chosen || hit == 0)
             {
@@ -1007,9 +1018,20 @@ namespace menuscreen
     bool capturing() { return !g_capture.empty(); }
     std::string takeRequest() { return std::exchange(g_request, {}); }
 
-    float blur() { return g_page == kHub ? 1.0f : 0.0f; }
+    bool overGame() { return g_page == kHub; }
+    float ease(float t)
+    {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3 - 2 * t);
+    }
+    float panelSlide(float shown)
+    {
+        const float left = 1 - std::clamp(shown, 0.0f, 1.0f);
+        return whole(u(-120) * left * left * left); // (it arrives slowly)
+    }
+    float panelRight() { return ux(kPanelRight) + u(2); }
 
-    bool draw(Rect window, const Nav &nav)
+    bool draw(Rect window, const Nav &nav, float shown)
     {
         g_unit = std::min(window.w / 1920.0f, window.h / 1080.0f);
         g_ox = (window.w - 1920.0f * g_unit) * 0.5f;
@@ -1020,15 +1042,20 @@ namespace menuscreen
             g_dragging.clear();
         ui::animate(g_enter, 1.0f, 14.0f);
 
+        // the menu coming in: all of it fades; the hub's panel also slides, its rows one after the other
+        struct Shown
+        {
+            explicit Shown(float t) { pushOpacity(ease(t)); }
+            ~Shown() { popOpacity(); }
+            Shown(const Shown &) = delete;
+        } const fade(shown);
         if (g_page == kHub)
-            return hub(window, nav);
+            return hub(window, nav, shown);
 
         Nav keys = nav;
-        const int shown = g_page;
+        const int before = g_page;
         const bool wasCapturing = capturing();
-        const bool overGame = blur() > 0;
-        if (!overGame)
-            backdrop(window);
+        backdrop(window);
         switch (g_page)
         {
         case kSettings:
@@ -1095,16 +1122,16 @@ namespace menuscreen
         case kStats:
             if (!mapBar(window, nav))
                 return false;
-            if (g_page != shown)
+            if (g_page != before)
                 return true;
-            if (shown == kMap)
+            if (before == kMap)
                 soon(tr("O mapa entra na fase 5 do menu.", "The map comes with the menu's phase 5."));
             else if (vcs::menu::ListSource *list = source())
                 gameList(*list, keys);
             break;
         default: break;
         }
-        if (g_page != shown || busy())
+        if (g_page != before || busy())
             return true;
         const std::string page = settingsPage();
         const std::vector<const settings::Spec *> rows = rowsOf(page);

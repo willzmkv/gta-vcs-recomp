@@ -61,10 +61,22 @@ namespace render
         if (!m_glyphs || m_glyphSize != f.glyphSize || m_glyphGeneration != f.glyphGeneration || m_glyphVersion != f.glyphVersion)
         {
             // (the RHI has no one-channel format: coverage in all four)
-            const size_t texels = static_cast<size_t>(f.glyphSize) * f.glyphSize;
-            m_rgba.resize(texels * 4);
-            for (size_t i = 0; i < texels; ++i)
-                m_rgba[i * 4] = m_rgba[i * 4 + 1] = m_rgba[i * 4 + 2] = m_rgba[i * 4 + 3] = f.glyphs[i];
+            // Only what the new glyphs changed: text that slides needs new ones almost every frame (each quarter of a pixel is
+            // a glyph of its own), and the whole atlas took tens of milliseconds.
+            int x0 = 0, y0 = 0, x1 = f.glyphSize, y1 = f.glyphSize;
+            const bool part = m_glyphs && m_glyphSize == f.glyphSize && m_glyphGeneration == f.glyphGeneration && f.glyphVersion == m_glyphVersion + 1;
+            if (part)
+            {
+                x0 = f.glyphDirty[0];
+                y0 = f.glyphDirty[1];
+                x1 = f.glyphDirty[2];
+                y1 = f.glyphDirty[3];
+            }
+            m_rgba.resize(static_cast<size_t>(x1 - x0) * static_cast<size_t>(y1 - y0) * 4);
+            uint8_t *to = m_rgba.data();
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x, to += 4)
+                    to[0] = to[1] = to[2] = to[3] = f.glyphs[static_cast<size_t>(y) * f.glyphSize + x];
             const uint32_t size = static_cast<uint32_t>(f.glyphSize);
             if (!m_glyphs || m_glyphSize != f.glyphSize)
             {
@@ -74,7 +86,8 @@ namespace render
                 m_glyphs = device.createTexture(desc, m_rgba.data());
             }
             else
-                device.updateTexture(*m_glyphs, 0, 0, size, size, m_rgba.data());
+                device.updateTexture(*m_glyphs, static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0),
+                                     static_cast<uint32_t>(y1 - y0), m_rgba.data());
             m_glyphSize = f.glyphSize;
             m_glyphGeneration = f.glyphGeneration;
             m_glyphVersion = f.glyphVersion;

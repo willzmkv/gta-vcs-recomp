@@ -4,7 +4,7 @@ cbuffer Params : register(b0)
     float4 rect;  // NDC: left, top, right, bottom
     float2 uvMax; // the used part of the texture
     float exposure; // 1.0 = original; post-process exposure multiplier
-    float pad;
+    float seen; // 0..1: how much of what is under the picture still shows (the global menu's blur coming in)
 };
 
 struct VSOut
@@ -31,5 +31,6 @@ float4 ps_main(VSOut i) : SV_Target
     // Post-processing: exposure applied as a full-screen pass (opt-in via settings).
     // exposure is squared for even perceptual steps, matching the audio gain curve.
     color *= (exposure * exposure);
+    color.a *= 1.0 - seen;
     return color;
 }

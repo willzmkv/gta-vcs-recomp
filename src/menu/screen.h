@@ -18,8 +18,12 @@ namespace menuscreen
         const char *(*keyName)(int key) = nullptr;
     };
     void reset(const std::string &page);
-    bool draw(core::Rect window, const Nav &nav); // false: the menu wants to close
-    float blur(); // how much of the game shows blurred behind (KitFrame::blur)
+    // `shown`: 0..1, how far the menu has come in, in time. False: the menu wants to close
+    bool draw(core::Rect window, const Nav &nav, float shown);
+    bool overGame(); // the page shown lets the game show, blurred, behind it
+    float ease(float t); // 0..1, slow at both ends
+    float panelSlide(float shown); // pixels: how far left of its place the hub's panel is
+    float panelRight();            // its right edge, pixels
     void setLists(const vcs::menu::Lists &lists);
     bool portuguese();
     std::string listText();

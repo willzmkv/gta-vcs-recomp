@@ -45,12 +45,14 @@ namespace vcs::menu
     bool portuguese(); // the menu's language
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...
-    void close();
+    void close();   // it fades out over the game, which goes on at once
+    void hide();    // at once: something else takes the screen
     bool isOpen();
+    bool visible(); // open, or still fading out: frame() has something to draw
     bool busy();      // the game works for it (a save): it cannot close now
     bool capturing(); // a key is being bound: the next one pressed is for it
 
-    // Lays the menu out for a window and handles its input; null while it is closed. The data stays valid until the
+    // Lays the menu out for a window and handles its input; null while it is not visible. The data stays valid until the
     // next call.
     const KitFrame *frame(int width, int height, double now, const Input &input);
 

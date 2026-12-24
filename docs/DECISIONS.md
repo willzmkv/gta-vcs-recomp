@@ -1926,6 +1926,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   (`vcs_hook::callGuest`, rule 2's conditions: they look texts up and print numbers, no blocking call when the text object exists,
   which is checked; `CheckpointDefer` around each call; the context restored after it, or the frame kick left at once when the
   game is stopping). Values, language and which lines exist are therefore the original's; a port of 130 cases would have to be proven.
+- **The pause comes in and goes softly** (2026-12-24, the user's wish, after GTA VI's): in 0.34 s the blur fades in over the sharp picture
+  while the panel slides in and its rows follow one another; the sound fades in 0.2 s (it was cut in 10 ms). Closing takes
+  0.22 s, but the game and its controls are back at once: what fades is the last frame laid out, never a page laid out
+  again, whose lists would read a game that already runs or loads. The hub and a full page cross-fade in 0.2 s.
 - **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
   `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in

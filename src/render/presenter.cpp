@@ -100,7 +100,8 @@ namespace present
         // The bound pass's target is targetWidth x targetHeight; the src region is shown at display aspect `aspect`
         // inside the game's frame (fitRect)
         void drawPicture(const Picture &picture, int srcWidth, int srcHeight, float aspect, int targetWidth, int targetHeight,
-                         float frameAspect = 0.0f, const render::upscale::Prepared *up = nullptr, bool exposed = false)
+                         float frameAspect = 0.0f, const render::upscale::Prepared *up = nullptr, bool exposed = false,
+                         float opacity = 1.0f)
         {
             if (!picture.texture || srcWidth <= 0 || srcHeight <= 0 || targetWidth <= 0 || targetHeight <= 0 || aspect <= 0.0f)
                 return;
@@ -120,7 +121,7 @@ namespace present
             const Params params{{ndcX(x0), ndcY(y0), ndcX(x0 + w), ndcY(y0 + h)},
                                 {static_cast<float>(srcWidth) / td.width, static_cast<float>(srcHeight) / td.height},
                                 exposure,
-                                0.0f};
+                                1.0f - opacity};
             g_device->updateBuffer(*g_params, &params, sizeof(params));
             g_device->setPipeline(*g_pipeline);
             g_device->setConstants(0, *g_params);
@@ -300,8 +301,8 @@ namespace present
         return g_kit->prepare(*g_device, *g_menuFrame);
     }
 
-    // The game's picture small and blurred, for the menu's pages that let it show; true: draw g_blurTargets[0] over the
-    // whole target instead of the picture. Before the target's pass.
+    // The game's picture small and blurred, for the menu's pages that let it show; true: drawBlurred() over the picture, in
+    // the target's pass. Before that pass.
     static bool blurBehindMenu(const Picture &picture, int srcWidth, int srcHeight, float aspect, int width, int height, float frameAspect)
     {
         if (!g_menuFrame || g_menuFrame->blur <= 0.0f || !picture.texture || width <= 0 || height <= 0)
@@ -341,7 +342,7 @@ namespace present
         g_device->endPass();
         for (int i = 0; i < 4; ++i) // across, down, then both again wider
         {
-            const float reach = g_menuFrame->blur * (i < 2 ? 1.0f : 2.0f);
+            const float reach = (0.4f + 0.6f * std::min(g_menuFrame->blur, 1.0f)) * (i < 2 ? 1.0f : 2.0f);
             pass.color = g_blurTargets[(i + 1) & 1].get();
             g_device->beginPass(pass);
             const Params params{{-1.0f, 1.0f, 1.0f, -1.0f}, {1.0f, 1.0f}, (i & 1) ? 0.0f : reach / static_cast<float>(w),
@@ -357,12 +358,14 @@ namespace present
         return true;
     }
 
+    // Over the sharp picture, which shows through while the blur comes in or goes: the blurred one is a small copy, so
+    // changing one for the other would be seen however little it is blurred.
     static void drawBlurred(int width, int height)
     {
         const Picture blurred{g_blurTargets[0], width, height, true};
         const rhi::TextureDesc &td = g_blurTargets[0]->desc();
         drawPicture(blurred, static_cast<int>(td.width), static_cast<int>(td.height), static_cast<float>(width) / static_cast<float>(height),
-                    width, height, 0.0f, nullptr, true);
+                    width, height, 0.0f, nullptr, true, std::min(1.0f, g_menuFrame->blur * 1.5f));
     }
 
     void drawWindow(const Picture &picture, int srcWidth, int srcHeight, float aspect, int windowWidth, int windowHeight,
@@ -382,10 +385,9 @@ namespace present
         pass.clearColor = true;
         pass.name = "window";
         g_device->beginPass(pass);
+        drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
         if (blurred)
             drawBlurred(static_cast<int>(w), static_cast<int>(h));
-        else
-            drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect, &up);
         if (menu)
             g_kit->draw(*g_device, *g_menuFrame, static_cast<float>(w), static_cast<float>(h));
         uiRender(ImGui::GetDrawData());
@@ -470,10 +472,9 @@ namespace present
             pass.clearColor = true;
             pass.name = name;
             g_device->beginPass(pass);
+            drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
             if (blurred)
                 drawBlurred(width, height);
-            else
-                drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect, &up);
             if (menu)
                 g_kit->draw(*g_device, *g_menuFrame, static_cast<float>(width), static_cast<float>(height));
             if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
