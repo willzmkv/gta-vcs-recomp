@@ -6,6 +6,7 @@
 #include "menu/kit_frame.h"
 
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -38,7 +39,9 @@ namespace render
         std::unique_ptr<rhi::Texture> m_glyphs, m_images, m_map;
         size_t m_capacity = 0; // primitives
         uint32_t m_glyphGeneration = 0, m_imageGeneration = 0;
-        int m_glyphSize = 0, m_mapSize = -1;
+        int m_glyphSize = 0;
+        std::shared_ptr<const vcs::menu::MapPicture> m_mapPicture; // the one m_map holds, or will
+        std::future<std::unique_ptr<rhi::Texture>> m_mapMaking;
         uint64_t m_glyphVersion = 0;
         bool m_failed = false;
         std::vector<vcs::menu::KitInstance> m_expanded;

@@ -17,9 +17,7 @@ namespace mappicture
     {
         std::thread g_thread;
         std::atomic<bool> g_read{false}, g_exists{false};
-        std::vector<std::vector<uint8_t>> g_levels;
-        std::vector<const void *> g_pointers;
-        int g_size = 0;
+        std::shared_ptr<vcs::menu::MapPicture> g_picture; // the thread's until g_read
 
         void read(const std::filesystem::path &path)
         {
@@ -38,10 +36,12 @@ namespace mappicture
                     p[i + c] = static_cast<uint8_t>((p[i + c] * a + 127) / 255);
                 p[i + 3] = static_cast<uint8_t>(a);
             }
-            g_levels.push_back(std::move(p));
+            auto picture = std::make_shared<vcs::menu::MapPicture>();
+            std::vector<std::vector<uint8_t>> &levels = picture->levels;
+            levels.push_back(std::move(p));
             for (int size = w / 2; size >= 1; size /= 2)
             {
-                const std::vector<uint8_t> &from = g_levels.back();
+                const std::vector<uint8_t> &from = levels.back();
                 std::vector<uint8_t> to(static_cast<size_t>(size) * static_cast<size_t>(size) * 4);
                 const size_t row = static_cast<size_t>(size) * 8;
                 for (int y = 0; y < size; ++y)
@@ -52,11 +52,10 @@ namespace mappicture
                         for (int c = 0; c < 4; ++c)
                             out[c] = static_cast<uint8_t>((a[c] + a[c + 4] + a[c + row] + a[c + row + 4] + 2) / 4);
                 }
-                g_levels.push_back(std::move(to));
+                levels.push_back(std::move(to));
             }
-            for (const std::vector<uint8_t> &l : g_levels)
-                g_pointers.push_back(l.data());
-            g_size = w;
+            picture->size = w;
+            g_picture = std::move(picture);
             g_read.store(true, std::memory_order_release);
         }
     }
@@ -75,19 +74,14 @@ namespace mappicture
         if (g_thread.joinable())
             g_thread.join();
         g_read = g_exists = false;
-        g_levels.clear();
-        g_pointers.clear();
-        g_size = 0;
+        g_picture.reset();
     }
 
     bool exists() { return g_exists; }
-    int size() { return g_read.load(std::memory_order_acquire) ? g_size : 0; }
+    int size() { return g_read.load(std::memory_order_acquire) ? g_picture->size : 0; }
 
     void give(vcs::menu::KitFrame &frame)
     {
-        const int s = size();
-        frame.mapSize = s;
-        frame.mapLevels = s ? g_pointers.data() : nullptr;
-        frame.mapLevelCount = s ? static_cast<int>(g_pointers.size()) : 0;
+        frame.map = size() ? g_picture : nullptr;
     }
 }

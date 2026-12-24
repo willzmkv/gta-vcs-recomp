@@ -4,7 +4,7 @@
 #include "render/gs_shaders.h"
 #include "rhi/rhi.h"
 
-#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 
@@ -104,16 +104,33 @@ namespace render
             m_images = device.createTexture(desc, has ? static_cast<const void *>(f.images) : &none);
             m_imageGeneration = f.imageGeneration;
         }
-        if (m_mapSize != f.mapSize)
+        if (!m_map)
         {
             const uint32_t none = 0;
-            const void *one = &none;
             rhi::TextureDesc desc;
-            desc.width = desc.height = static_cast<uint32_t>(std::max(f.mapSize, 1));
+            desc.width = desc.height = 1;
             desc.name = "menu map";
-            m_map = device.createTextureLevels(desc, f.mapSize ? f.mapLevels : &one, f.mapSize ? static_cast<uint32_t>(f.mapLevelCount) : 1u);
-            m_mapSize = f.mapSize;
+            m_map = device.createTexture(desc, &none);
         }
+        if (m_mapPicture != f.map)
+        {
+            m_mapPicture = f.map;
+            // 85 MB: beside the frames where the device allows it, or the menu's way in would stop for it
+            auto make = [&device, picture = f.map]() -> std::unique_ptr<rhi::Texture> {
+                std::vector<const void *> levels;
+                for (const std::vector<uint8_t> &l : picture->levels)
+                    levels.push_back(l.data());
+                rhi::TextureDesc desc;
+                desc.width = desc.height = static_cast<uint32_t>(picture->size);
+                desc.name = "menu map";
+                return device.createTextureLevels(desc, levels.data(), static_cast<uint32_t>(levels.size()));
+            };
+            if (m_mapPicture)
+                m_mapMaking = std::async(device.freeThreadedCreation() ? std::launch::async : std::launch::deferred, make);
+        }
+        if (m_mapMaking.valid() && m_mapMaking.wait_for(std::chrono::seconds(0)) != std::future_status::timeout)
+            if (std::unique_ptr<rhi::Texture> made = m_mapMaking.get())
+                m_map = std::move(made);
 
         if (!m_vertices || !m_indices || m_capacity < f.count)
         {

@@ -25,7 +25,7 @@ namespace menuscreen
         // (fitted to the radar's tiles, which are exactly 4000 metres wide; tools/menu_map.py has the same)
         constexpr float kScale = 0.00027482f, kLeft = 0.61511f, kTop = 0.46507f;
         constexpr float kWorld = 2000;                               // the view's middle stays this near the world's
-        constexpr float kFar = 0.235f, kNear = 1.9f, kFirst = 0.62f;  // units a metre
+        constexpr float kFar = 0.235f, kNear = 1.25f, kFirst = 0.62f;  // units a metre
         constexpr float kBarH = 116, kMidX = 960, kMidY = 582;       // units: the bar over the page; the view's middle
         constexpr float kLegendX = 32, kLegendY = 146, kLegendW = 460, kLegendRow = 46, kLegendH = 836;
         constexpr float kPi = 3.14159265f;
@@ -508,7 +508,8 @@ namespace menuscreen
         popOpacity();
 
         // ---- the place's name, over a shade ----
-        gradient({window.x, uy(940), window.w, window.bottom() - uy(940)}, rgb(kBar, 0), rgb(kBar, 235));
+        gradient({window.x, uy(930), window.w, uy(1010) - uy(930)}, rgb(kBar, 0), rgb(kBar, 225));
+        rect({window.x, uy(1010), window.w, window.bottom() - uy(1010)}, rgb(kBar, 225));
         if (g_map && points)
         {
             const Point w = toWorld(pointer);

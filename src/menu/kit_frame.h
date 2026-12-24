@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
+#include <memory>
 
 namespace vcs::menu
 {
@@ -16,6 +18,12 @@ namespace vcs::menu
         float params[4];
     };
     static_assert(sizeof(KitInstance) == 96);
+
+    struct MapPicture
+    {
+        int size = 0;
+        std::vector<std::vector<uint8_t>> levels;
+    };
 
     struct KitFrame
     {
@@ -33,8 +41,7 @@ namespace vcs::menu
         int imageWidth = 0, imageHeight = 0;
         uint32_t imageGeneration = 0;
         // the map, square, the same format, each copy half the one before; none until it is read
-        const void *const *mapLevels = nullptr;
-        int mapSize = 0, mapLevelCount = 0;
+        std::shared_ptr<const MapPicture> map;
         float blur = 0; // the game behind the menu: 0 sharp .. 1 blurred (between: coming in or going)
     };
 }

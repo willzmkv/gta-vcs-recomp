@@ -226,6 +226,15 @@ namespace ui
             startWas = true; // the key being bound may become Start's
             request = false;
         }
+        // its fonts and pictures while the game still loads: read at the first pause, they held a frame for 58 ms
+        static bool s_read = false;
+        if (std::string error; !s_read)
+        {
+            s_read = true;
+            vcs::menu::init(assets(), error);
+            if (!error.empty())
+                std::fprintf(stderr, "[gmenu] %s\n", error.c_str());
+        }
         const bool startPressed = start && !startWas;
         startWas = start;
         if (vcs::frontend::newMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
