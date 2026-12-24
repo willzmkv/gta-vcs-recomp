@@ -130,6 +130,7 @@ Drop any mod into its own folder inside `modloader/` and toggle or reorder it **
 | **HD Hands** | Cutscene-quality articulated hands grafted onto **all 14 of Vic's outfits** |
 | **HD Hud** | Sharper HUD, radar and weapon icons remastered for high resolutions |
 | **PT-BR (VCS.rec)** | Brazilian Portuguese translation by **WanntedReneggade** ("Tradução Definitiva GTA VCS PS2", included with permission): the game's texts and start-up screens, ready to toggle on/off in **F2 → Mods** |
+| **Widescreen Loading Screens** | Loading screens and intro movies in 16:9 HD, going on to 21:9 and 32:9, by the **GTA Vice City Stories 20th Anniversary Edition team** (included with permission) |
 
 ### Supported PC & PS2 mod formats
 - **Texture Packs:** PCSX2-style DDS (BC7) or PNG replacement packs ([docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)).
@@ -241,6 +242,8 @@ This fork is developed and maintained in free time. If **GTA Vice City Stories.R
 
 - **Fork, Launcher, HD World, HD Hands & HD Hud:** [willzmkv](https://github.com/willzmkv)
 - **Base Native Port & Recompiler:** [gothamor/gta-vcs-recomp](https://github.com/gothamor/gta-vcs-recomp), built on [PS2Recomp](https://github.com/ran-j/PS2Recomp)
+- **PT-BR Translation:** WanntedReneggade ("Tradução Definitiva GTA VCS PS2")
+- **Widescreen Loading Screens & Intro Movies:** the GTA Vice City Stories 20th Anniversary Edition team
 - **Button Prompt Icons:** [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0)
 - **License:** [GPL-3.0](LICENSE) (inherited from PS2Recomp)
 

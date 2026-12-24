@@ -1981,3 +1981,6 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The logos and the intro come wide from the same version (1920x1080), repacked in the disc's format (`MOVIES/STINGS.PSS`, `INTRO.PSS`:
   MPEG-2 and the SShd PCM sound the player reads already) - no decoder added.
 - The switch is the mod's own; at 4:3 the game's pictures are shown. `VCS_WIDE_SPLASH=0` leaves the hooks out.
+- **The mod ships with every release** (the user, authorised), credited to the 20th Anniversary Edition's team in the README and in the
+  mod's folder. The public pack (`mods-pack`) was replaced on 2026-12-24: the old PT-BR text is gone, WanntedReneggade's is the only one;
+  HD Hands and HD Hud are the same files. The pack grows from 15 MB to 75 MB, and a release with it.
