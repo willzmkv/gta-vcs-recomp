@@ -94,7 +94,8 @@ each entry its sectors, and its model infos keep each name's key, so a file name
   game allocates the mod's size and the entry touches no neighbour; the game's values come back when the mod goes.
 - **Wide loading screens**: `SPLASH/LOADSC0.png` .. `LOADSC11.png` in the mod's folder, any size and shape (16:9 at 2880x1620, say). Shown
   in place of the disc's 4:3 picture of that name when the game's shape is wider than 4:3; a plain background goes on to wider screens
-  (`src/game/vcs_splash.cpp`).
+  (`src/game/vcs_splash.cpp`). `MOVIES/STINGS.PSS` and `INTRO.PSS` replace the logos and the intro the same way: the disc's format (an MPEG-2
+  program stream, SShd / SSbd PCM sound in private stream 1), any picture size (`src/game/vcs_movie.cpp`).
 - **How**: the mod loader hands the list to the stream layer (`vcs::setStreamFiles`); at the next read the stream
   thread resolves each name against the game's tables (the disc's file table for GTA3PS2.IMG's LSN, the model infos'
   keys, the streaming info's offset / size) and lays the mod's bytes over every disc read that covers the entry. An

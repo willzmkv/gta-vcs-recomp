@@ -3321,7 +3321,7 @@ namespace vcs
             auto blue = [&](int x) { const uint8_t *q = out.data() + (45 * w + x) * 4; return q[0] == 10 && q[1] == 20 && q[2] == 200 && q[3] == 255; };
             auto mark = [&] { return out[(45 * w + at + 40) * 4u] == 255; };
             const bool same = vcs::splash::widen(art(false), kW, kH, 16.0f / 9.0f, out, w, at) && w == kW && at == 0 && mark();
-            const bool wide = vcs::splash::widen(art(false), kW, kH, 64.0f / 27.0f, out, w, at) && w == 213 && at == 26 && blue(0) && blue(w - 1) && mark();
+            const bool wide = vcs::splash::widen(art(false), kW, kH, 64.0f / 27.0f, out, w, at) && w == 213 && at == 53 && blue(0) && blue(w - 1) && mark();
             const bool right = vcs::splash::widen(art(true), kW, kH, 32.0f / 9.0f, out, w, at) && w == 320 && at == 160 && blue(0) && mark();
             const bool cut = vcs::splash::widen(art(false), kW, kH, 1.6f, out, w, at) && w == 144 && at == -5 && blue(0) && mark();
             const bool narrow = !vcs::splash::widen(art(false), kW, kH, 4.0f / 3.0f, out, w, at);

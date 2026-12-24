@@ -1477,7 +1477,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_MUSIC_STOP_WAIT=1` | a playing music stream's stop waits for the next refill IRQ, as on the IOP (the level swap stood up to 448 ms for it; game-internals.md 9a) |
 | `PS2X_WAIT_LOG_MAX=<n>` | with `PS2X_WAIT_LOG`: log up to n waits (300) |
 | `PS2X_IDLE_STEP=0` | disable `EeScheduler::idleStep` (returns `false`, falling back to legacy `DelayThread` in `vcs_loading`) |
-| `VCS_WIDE_SPLASH=0` | a mod's wide loading pictures (`SPLASH/LOADSC<n>.png`) are not used: the game's 4:3 ones (`src/game/vcs_splash.cpp`) |
+| `VCS_WIDE_SPLASH=0` | a mod's wide loading pictures and movies (`SPLASH/LOADSC<n>.png`, `MOVIES/*.PSS`) are not used: the disc's 4:3 ones (`src/game/vcs_splash.cpp`, `vcs_movie.cpp`) |
 | `VCS_LOADSCREEN=0` | disable fast save-load splash skip (restore full 40+70 frame loops in `FUN_003BA478` and default boot charge shift) |
 | `VCS_IDLE=0\|1\|2` | `DelayThread(1000)` poll loops: `0` original kernel alarm, `1` (default) `EeScheduler::idleStep` real-time, `2` deadline-jump |
 | `VCS_LOAD_CHARGE_SHIFT=<n>` | EE guest charge shift during loading phases (default `3`; `-1` unchanged) |

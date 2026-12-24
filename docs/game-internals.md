@@ -1167,6 +1167,8 @@ message, 0: no progress bar; a2 = the picture's name, "loadsc7", 0: the last one
 nor stretched to a wide screen. With a mod's `SPLASH/LOADSC<n>.png` the window shows that one through the movies' path
 (`ps2ShowMovieFrame`) with the bar drawn on it, and the hooks leave out the game's splash and bar, so the frames beneath
 are black. It ends at the first frame kicked that is not a loading screen's.
+A message "MULTI GAME" (`0x4AC680`) has the function draw the bar without the picture - the PSP's multiplayer; of the calls
+whose arguments could be read in the ELF none passes it, and the hook leaves that screen to the game.
 
 **Scope mask** (2026-11-06, the user's request to check the sniper scope at 16:9): the 2D pass `FUN_0021F348` draws a
 black mask before `CHud::Draw` (0x21f768) when the HUD's +0x2C28 is set (SET_BINOCULARS_MODE) or the weapon is 0x12,

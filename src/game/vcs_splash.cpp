@@ -172,8 +172,8 @@ namespace vcs::splash
         const int room = outWidth - width;
         if (room <= 0) // cut: a third at the left, where the logo is
             artX = room / 3;
-        else // against the side it cannot go on past
-            artX = leftPlain == rightPlain ? room / 2 : leftPlain ? room : 0;
+        else // at the right where the left can go on, so that the logo and the bar stay in one place from picture to picture
+            artX = leftPlain ? room : rightPlain ? 0 : room / 2;
         for (int y = 0; y < height; ++y)
         {
             uint8_t *row = out.data() + static_cast<size_t>(y) * outWidth * 4u;
@@ -203,6 +203,13 @@ namespace vcs::splash
     {
         if (!g_origSprite || !g_origBar)
             return;
+        // this message has the game draw the bar without the picture (the PSP's multiplayer; no call seen to pass it)
+        const uint32_t message = GPR_U32(ctx, 4) & 0x1FFFFFFFu;
+        if (message && message < 0x02000000u - 32u && std::memcmp(rdram + message, "MULTI GAME", 11) == 0)
+        {
+            end();
+            return;
+        }
         if (const uint32_t name = GPR_U32(ctx, 6) & 0x1FFFFFFFu; name && name < 0x02000000u - 32u) // none: the picture shown last
         {
             const char *text = reinterpret_cast<const char *>(rdram + name);

@@ -18,6 +18,7 @@
 
 #include "game/vcs_lua.h"
 #include "game/vcs_sfxmod.h"
+#include "game/vcs_movie.h"
 #include "game/vcs_splash.h"
 #include "game/vcs_stream.h"
 #include "game/vcs_trainer.h"
@@ -328,15 +329,16 @@ namespace vcs::mods
             return out;
         }
 
-        // Wide loading pictures (vcs::splash): the .png in the mod's SPLASH folder, by the disc's names
-        std::vector<fs::path> splashesIn(const fs::path &folder)
+        // Wide loading pictures and movies (vcs::splash, vcs::setMovieFiles): the files of a kind in the mod's SPLASH / MOVIES
+        // folder, by the disc's names
+        std::vector<fs::path> wideFilesIn(const fs::path &folder, const char *sub, const char *ext)
         {
             std::vector<fs::path> out;
             std::error_code ec, ec2;
             for (const auto &entry : fs::directory_iterator(folder, ec))
-                if (entry.is_directory(ec2) && lower(utf8(entry.path().filename())) == "splash")
+                if (entry.is_directory(ec2) && lower(utf8(entry.path().filename())) == sub)
                     for (const auto &file : fs::directory_iterator(entry.path(), ec2))
-                        if (lower(file.path().extension().string()) == ".png")
+                        if (lower(file.path().extension().string()) == ext)
                             out.push_back(file.path());
             return out;
         }
@@ -424,9 +426,25 @@ namespace vcs::mods
             if (mods && !(filesOff && *filesOff == '0'))
                 for (const Mod &m : g_mods)
                     if (settings::value(m.key))
-                        for (const fs::path &file : splashesIn(m.path))
+                        for (const fs::path &file : wideFilesIn(m.path, "splash", ".png"))
                             splashes.push_back({utf8(file.stem()), utf8(file), m.priority});
             vcs::splash::setPictures(std::move(splashes));
+            std::map<std::string, std::pair<int, std::string>> best; // MOVIES/INTRO.PSS ...: by name, the highest priority's
+            if (mods && !(filesOff && *filesOff == '0'))
+                for (const Mod &m : g_mods)
+                    if (settings::value(m.key))
+                        for (const fs::path &file : wideFilesIn(m.path, "movies", ".pss"))
+                        {
+                            std::string name = utf8(file.filename());
+                            for (char &c : name)
+                                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                            if (const auto it = best.find(name); it == best.end() || m.priority >= it->second.first)
+                                best[name] = {m.priority, utf8(file)};
+                        }
+            std::map<std::string, std::string> movies;
+            for (const auto &[name, file] : best)
+                movies[name] = file.second;
+            vcs::setMovieFiles(std::move(movies));
             {
                 std::vector<std::pair<std::string, fs::path>> activeMods;
                 std::vector<vcs::textmod::ModSource> textSources;

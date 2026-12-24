@@ -1971,11 +1971,13 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   game data changed only so that the big font draws "ä" as "ã" - this port draws the tilde itself, and a replaced `GAME.DTZ` would undo every
   other mod's; the four texts that relied on it have a real "Ã" instead. Like every bundled mod it is not in the repository.
 
-## 2026-12-24 - Loading screens in widescreen: a mod's wide pictures
+## 2026-12-24 - Loading screens and movies in widescreen: a mod's wide ones
 - The user wants no 4:3 picture at start-up. Filling the sides from the disc's own art (blurred, mirrored, smeared, with a video-tape
   effect) was built, looked at and dropped by the user: it stretches people and things. Taken instead: pictures drawn for 16:9, from
   the user's copy of a PC version of the game, as the mod folder "Widescreen Loading Screens" (`SPLASH/LOADSC0..11.png`; art of the
-  game, so not in the repository). Their plain background goes on to any width, 21:9 and 32:9 included; a side with something on it
-  stays at the screen's edge.
-- Text on black (the legal screen, "Loading data") keeps its black sides with no effect (the user). The intro movies stay 4:3.
+  game, so not in the repository). Their plain background goes on to any width, 21:9 and 32:9 included, to the
+  left: the picture stands at the right, so the logo and the bar stay in one place when the picture changes.
+- Text on black (the legal screen, "Loading data") keeps its black sides with no effect (the user).
+- The logos and the intro come wide from the same version (1920x1080), repacked in the disc's format (`MOVIES/STINGS.PSS`, `INTRO.PSS`:
+  MPEG-2 and the SShd PCM sound the player reads already) - no decoder added.
 - The switch is the mod's own; at 4:3 the game's pictures are shown. `VCS_WIDE_SPLASH=0` leaves the hooks out.
