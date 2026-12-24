@@ -3,6 +3,7 @@
 // what the game's Brief and Stats pages show (game/vcs_records.h).
 #pragma once
 
+#include "menu/brief.h"
 #include "menu/list.h"
 
 namespace ui
@@ -12,6 +13,6 @@ namespace ui
     vcs::menu::ListSource &modSettingsList();
     vcs::menu::ListSource &gameList(); // save, load, delete, a new game
     vcs::menu::ListSource &quitList();
-    vcs::menu::ListSource &briefList(); // the game's last messages
+    vcs::menu::BriefSource &briefSource(); // the game's last messages
     vcs::menu::ListSource &statsList();
 }

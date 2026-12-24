@@ -4,10 +4,11 @@
 // pink and cyan, and that menu's own palms behind everything (out of the player's disc, tools/menu_art.py).
 //
 // Laid out in units of a 1920x1080 picture (u(), ux(), uy()), centred on other shapes. Settings shows the settings registry
-// (settings/settings.h), one tab per registry page. The trainer, the saves, Brief, Stats and the mods' own settings are lists
-// the game gives (list.h); the map is map_page.cpp.
+// (settings/settings.h), one tab per registry page. The trainer, the saves, Stats and the mods' own settings are lists the
+// game gives (list.h); the map is map_page.cpp, Brief brief_page.cpp.
 #include "menu/screen.h"
 
+#include "menu/brief_page.h"
 #include "menu/look.h"
 #include "menu/map_page.h"
 #include "settings/keybind.h"
@@ -54,7 +55,7 @@ namespace menuscreen
         vcs::menu::ListSource *source() // of the page shown; null: not a list of the game's
         {
             return g_page == kTrainer ? g_lists.trainer : g_page == kGame ? g_lists.game : g_page == kQuit ? g_lists.quit
-                   : g_page == kBrief ? g_lists.brief : g_page == kStats ? g_lists.stats
+                   : g_page == kStats ? g_lists.stats
                    : g_page == kMods && g_tab ? g_lists.modSettings : nullptr;
         }
         std::string g_request;              // takeRequest
@@ -90,6 +91,8 @@ namespace menuscreen
                 list->opened();
             if (page == kMap)
                 mapOpened(g_lists.map);
+            if (page == kBrief)
+                briefOpened(g_lists.brief);
             turnPage(0);
         }
 
@@ -1063,6 +1066,14 @@ namespace menuscreen
             break;
         }
         case kBrief:
+            if (!mapBar(window, nav))
+                return false;
+            if (g_page == kBrief && !briefPage(nav, g_lists.brief, g_enter))
+            {
+                go(kHub);
+                cue(Cue::Back);
+            }
+            return true;
         case kStats:
             if (!mapBar(window, nav))
                 return false;
@@ -1224,6 +1235,8 @@ namespace menuscreen
     {
         if (g_page == kMap)
             return mapList(g_lists.map);
+        if (g_page == kBrief)
+            return briefList(g_lists.brief);
         std::string out;
         if (vcs::menu::ListSource *list = source())
             for (const ListRow &row : list->rows())
@@ -1238,6 +1251,8 @@ namespace menuscreen
             return out + " row=" + std::to_string(g_hubRow);
         if (g_page == kMap)
             return out + mapDescribe();
+        if (g_page == kBrief)
+            return out + briefDescribe();
         const std::string page = settingsPage();
         if (vcs::menu::ListSource *source = menuscreen::source())
         {

@@ -37,6 +37,7 @@
 #include "game/vcs_lua.h"
 #include "game/vcs_photo.h"
 #include "game/vcs_record.h"
+#include "game/vcs_records.h"
 #include "game/vcs_sfxmod.h"
 #include "game/vcs_text_language.h"
 #include "game/vcs_toolkeys.h"
@@ -1282,6 +1283,7 @@ int main(int argc, char *argv[])
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)
         vcs::input::install(runtime);   // the player's bindings feed the pad (game/vcs_input.h)
+        vcs::records::install(runtime); // the kinds of the messages Brief lists (game/vcs_records.h)
         vcs::textlanguage::install(runtime); // Display > Language, changed while the game runs (game/vcs_text_language.h)
         vcs::toolkeys::install();       // unified tool-key dispatcher (F8 / F3 / F4 / F12, game/vcs_toolkeys.h)
         vcs::photo::install(runtime);   // camera photo PNG saver (game/vcs_photo.h)

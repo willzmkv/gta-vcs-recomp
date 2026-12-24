@@ -3,12 +3,18 @@
 
 #include "game/vcs_guest.h"
 #include "game/vcs_guest_call.h"
+#include "game/vcs_hook.h"
+#include "game/vcs_speakers.h"
+#include "ps2_runtime_macros.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace vcs::records
@@ -40,6 +46,49 @@ namespace vcs::records
         std::shared_ptr<const Snapshot> g_snapshot;
 
         using guestcall::textAt;
+
+        // ---- the messages' kinds: who adds them (game-internals.md 6m) ----
+        constexpr uint32_t kAddMessage = 0x003AF768u; // (text, six numbers, string): into the list
+        constexpr uint32_t kSubtitle = 0x003AF160u;   // (text, time, ...): shown now, and added
+        constexpr uint32_t kFromSpeech = 0x001C6F14u, kSpeechShown = 0x001C6EBCu; // return addresses: a mission's spoken line starts
+        constexpr uint32_t kFromHelp = 0x0031C1E8u;                              // the help box
+        PS2Runtime::RecompiledFunction g_origAdd = nullptr, g_origSubtitle = nullptr;
+        std::unordered_map<uint32_t, Message::Kind> g_kinds; // by the text's address; game thread
+
+        PS2_GUEST_CC void subtitle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_kinds[GPR_U32(ctx, 4)] = GPR_U32(ctx, 31) == kSpeechShown ? Message::Dialogue : Message::Other;
+            g_origSubtitle(ram, ctx, runtime);
+        }
+        // the key of a text of the game's, from the main table or the mission's: {entries, count}, 12 bytes each {text, key[8]}
+        std::string keyOf(const uint8_t *ram, uint32_t text)
+        {
+            for (const uint32_t table : {rd32(ram, kText) + 0x10u, rd32(ram, kText)})
+            {
+                const uint32_t entries = rd32(ram, table), count = rd32(ram, table + 4u);
+                if (count > 20000u || !vcs_guest::inRam(entries, count * 12u))
+                    continue;
+                for (uint32_t i = 0; i < count; ++i)
+                    if (const uint32_t e = entries + i * 12u; rd32(ram, e) == text)
+                    {
+                        char key[9] = {};
+                        std::memcpy(key, ram + (e & PS2_RAM_MASK) + 4u, 8);
+                        return key;
+                    }
+            }
+            return {};
+        }
+
+        PS2_GUEST_CC void addMessage(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t from = GPR_U32(ctx, 31);
+            if (from != kSubtitle + 0xBCu) // (0x3AF21C: subtitle() above has it)
+                g_kinds[GPR_U32(ctx, 4)] = from == kFromSpeech ? Message::Dialogue : from == kFromHelp ? Message::Help : Message::Other;
+            static const bool log = std::getenv("VCS_BRIEF_LOG") != nullptr; // every message as it comes: who adds it, its key
+            if (log)
+                std::fprintf(stderr, "[brief] from 0x%x: %s kind %d\n", from, keyOf(ram, GPR_U32(ctx, 4)).c_str(), int(g_kinds[GPR_U32(ctx, 4)]));
+            g_origAdd(ram, ctx, runtime);
+        }
 
         // FUN_0028A6B0, which gives the key as a string object of the game's
         uint32_t ratingKey(const uint8_t *ram, int32_t rating)
@@ -97,8 +146,18 @@ namespace vcs::records
                 uint32_t text = 0;
                 if (!call(kScrollLine, item, count - 1 - i, text)) // (its line 0 is the oldest)
                     return;
-                if (std::string s = trimmed(textAt(ram, text)); !s.empty())
-                    out.messages.push_back(std::move(s));
+                Message m;
+                if (m.text = trimmed(textAt(ram, text, '\x01', '\x02')); m.text.empty())
+                    continue;
+                const uint32_t source = rd32(ram, kMessages + i * 32);
+                if (const auto kind = g_kinds.find(source); kind != g_kinds.end())
+                    m.kind = kind->second;
+                if (const char *speaker = m.kind == Message::Help ? nullptr : speakers::of(keyOf(ram, source)))
+                {
+                    m.kind = Message::Dialogue;
+                    m.speaker = speaker;
+                }
+                out.messages.push_back(std::move(m));
             }
         }
     }
@@ -114,6 +173,12 @@ namespace vcs::records
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         return g_snapshot;
+    }
+
+    void install(PS2Runtime &runtime)
+    {
+        vcs_hook::replace(runtime, kAddMessage, &addMessage, g_origAdd, "records");
+        vcs_hook::replace(runtime, kSubtitle, &subtitle, g_origSubtitle, "records");
     }
 
     bool onFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

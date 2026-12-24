@@ -16,8 +16,8 @@ namespace vcs::guestcall
     constexpr uint32_t kFindText = 0x003FB1A8u; // (text object, key) -> UTF-16
     constexpr uint32_t kText = 0x0048A2A0u;     // the text object; the routines make one when there is none
 
-    // The game's UTF-16 to UTF-8: `~n~` is a new line, a control's token its name in brackets, the colours go.
-    inline std::string textAt(const uint8_t *ram, uint32_t at)
+    // The game's UTF-16 to UTF-8: `~n~` is a new line, a control's token its name between `from` and `to`, the colours go.
+    inline std::string textAt(const uint8_t *ram, uint32_t at, char from = '[', char to = ']')
     {
         std::string out;
         auto put = [&](uint32_t c) {
@@ -40,7 +40,7 @@ namespace vcs::guestcall
                 if (token == 'n')
                     out += '\n';
                 else if (const std::string name = prompts::controlName(static_cast<char16_t>(token)); !name.empty())
-                    out += "[" + name + "]";
+                    out += from + name + to;
                 n += 2;
                 at += 4;
             }

@@ -333,30 +333,37 @@ namespace ui
             std::shared_ptr<const vcs::records::Snapshot> m_shown;
         };
 
-        class Brief final : public Records
+        class Brief final : public vcs::menu::BriefSource
         {
         public:
-            std::vector<ListRow> rows() override
+            void opened() override
             {
-                std::vector<ListRow> out;
-                if (!waiting())
-                    for (std::string s : m_shown->messages)
+                m_read = false;
+                vcs::records::ask();
+            }
+            bool waiting() override
+            {
+                if (const auto shown = m_read ? nullptr : vcs::records::snapshot())
+                {
+                    using vcs::menu::BriefLine;
+                    using vcs::records::Message;
+                    m_read = true;
+                    m_lines.clear();
+                    for (size_t i = shown->messages.size(); i-- > 0;)
                     {
-                        std::replace(s.begin(), s.end(), '\n', ' ');
-                        out.push_back({"", s, ListRow::Info});
+                        const Message &m = shown->messages[i];
+                        m_lines.push_back({m.kind == Message::Dialogue ? BriefLine::Dialogue : m.kind == Message::Help ? BriefLine::Help : BriefLine::Objective,
+                                           m.speaker, m.text});
+                        std::replace(m_lines.back().text.begin(), m_lines.back().text.end(), '\n', ' ');
                     }
-                return out;
+                }
+                return !m_read;
             }
-            std::string nothing() override
-            {
-                return tr("No messages yet. What is said in the missions shows up here.");
-            }
-            std::vector<vcs::menu::ListFact> facts(int row) override
-            {
-                if (waiting() || row >= int(m_shown->messages.size()))
-                    return {};
-                return {{row ? tr("EARLIER MESSAGE") : tr("LAST MESSAGE"), m_shown->messages[size_t(row)]}};
-            }
+            const std::vector<vcs::menu::BriefLine> &lines() override { return m_lines; }
+
+        private:
+            bool m_read = false;
+            std::vector<vcs::menu::BriefLine> m_lines;
         };
 
         class Stats final : public Records
@@ -431,7 +438,7 @@ namespace ui
         static GameFiles list;
         return list;
     }
-    vcs::menu::ListSource &briefList()
+    vcs::menu::BriefSource &briefSource()
     {
         static Brief list;
         return list;

@@ -4,6 +4,7 @@
 // render/kit_renderer.h through the game's RHI. This header is all the game sees of it. Main thread only.
 #pragma once
 
+#include "menu/brief.h"
 #include "menu/kit_frame.h"
 #include "menu/list.h"
 #include "menu/map.h"
@@ -43,7 +44,8 @@ namespace vcs::menu
     void shutdown();
     struct Lists // the pages the game gives
     {
-        ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr, *brief = nullptr, *stats = nullptr;
+        ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr, *stats = nullptr;
+        BriefSource *brief = nullptr;
         MapSource *map = nullptr;
     };
     void setLists(const Lists &lists);

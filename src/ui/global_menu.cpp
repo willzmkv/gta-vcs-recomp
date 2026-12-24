@@ -270,7 +270,7 @@ namespace ui
             std::string error;
             if (vcs::menu::init(assets(), error))
             {
-                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList(), &briefList(), &statsList(), &vcs::map::source()});
+                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList(), &statsList(), &briefSource(), &vcs::map::source()});
                 vcs::menu::open(page);
             }
             else

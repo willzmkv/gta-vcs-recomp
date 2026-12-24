@@ -1984,3 +1984,14 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - **The mod ships with every release** (the user, authorised), credited to the 20th Anniversary Edition's team in the README and in the
   mod's folder. The public pack (`mods-pack`) was replaced on 2026-12-24: the old PT-BR text is gone, WanntedReneggade's is the only one;
   HD Hands and HD Hud are the same files. The pack grows from 15 MB to 75 MB, and a release with it.
+
+## 2026-12-24 - The player's round on the global menu: language, Brief, sounds, no health bar
+
+- **The health bar over a ped in free aim is gone** (the user: the original has none), with its setting `enhance.aim_healthbar`.
+- **Display > Language chooses the game's language**, at once, in the six languages (the user: how to turn the new translation on was
+  hard to find). It decides the Portuguese translation's mod, whose own switch is locked and says so. Automatic, the default,
+  is the disc's language; a disc with a Portuguese translation written over its English gets the new translation, and the old one is not
+  offered. The launcher's row is the same setting.
+- **Brief is laid out like LCS's** (the user): Everything, Dialogue, Help text, Mission objective; who speaks above the lines. The game
+  does not say who speaks, so the names come from a table by text key; a line without a known name shows none rather than a guess.
+- **The global menu plays the game's own menu sounds**, at the effects volume.

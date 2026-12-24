@@ -3,6 +3,7 @@
 # never meet at link time and the launcher's sources stay as they are.
 set(VCS_KIT "${CMAKE_SOURCE_DIR}/launcher")
 set(VCS_KIT_SOURCES
+    brief_page.cpp
     kit.cpp
     language.cpp
     look.cpp

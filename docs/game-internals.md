@@ -1900,6 +1900,12 @@ it lists (1 the statistics' names, 2 their values, 3 the previous briefs), +0xF4
   A heading has no value; the best stunt's name and value are two lines; what belongs to a heading starts with spaces.
 - The previous briefs: 20 of 8 words at `0x72CB70`, **the newest first** (`FUN_003af768` adds, `FUN_003af980` empties), a null text
   ends them: text, six numbers for its `~1~`s (-1: none), a string for its `~a~`. The list's line 0 is the oldest.
+- **What a brief is, and who says it (2026-12-24, `vcs_records.cpp`, `vcs_speakers.cpp`).** A brief keeps no kind and no speaker. The
+  caller of `FUN_003af768` tells: `$ra` 0x31C1E8 is the help box; the others are the message queue (0x3AF21C and 0x3AF5EC when a message
+  is put up, 0x3B03A0 a countdown's every frame, 0x3B0970), which holds speech and objectives alike. Speech comes into the queue
+  (`FUN_003af160`) from the mission audio's subtitle, `$ra` 0x1C6F14 and 0x1C6EBC; a cutscene's lines do not, so the text's key decides: the
+  key is found again by the text's address in the tables (main, then the mission's), and `src/game/speakers.inc` has the keys that are spoken
+  with their speaker (2194 keys, 272 without a name; made from the disc's texts and scripts, no text in it).
 - The criminal rating: `FUN_0028b0d0` the number, `FUN_0028a6b0` the text key for it (`RATNG1`..`57`, 8 bytes each at `0x4B0DC0`).
 - `FUN_003fb1a8(object, key)` finds a text (`0x48A2A0` the object; these routines make one when it is null - not to be left to them).
 
@@ -1912,6 +1918,13 @@ bar), `gta3_pause_map` (512x512, 4 bit), `radio_1` - `radio_9`, `topstrip`, `fe_
 arrows. A stream at 0x57BE4C holds a smaller dictionary without them. Found by reading the open menu's texture in RAM and
 searching the disc for its texels; the bytes from the disc and from RAM are identical. `tools/menu_art.py --dump DIR` writes them
 all as PNG.
+
+**Changing the language in play (2026-12-24, `src/game/vcs_text_language.cpp`).** `0x4CD17C` says which file the text is read from (0
+ENGLISH, 1 FRENCH, 2 GERMAN, 3 ITALIAN, 4 SPANISH). `FUN_003fa960(text)` reads MAIN, `FUN_003fadb0(text, name)` a mission's table.
+`FUN_002af4e8(menu, language)` is the pause menu's own change: it reads both again, also in a mission; of the menu object it only needs the byte
++0x4C (the language shown). The disc also has `AMERICAN.GXT`, never read by the game: English with 25 texts fewer than `ENGLISH.GXT`. When
+`ENGLISH.GXT` holds a translation (a patched disc), it is where English comes from; those 25 stay in the disc's language.
+**A text's address is kept** by whoever asked for it (the message on screen, Brief): text put in place by a mod must stay where it is.
 
 ### 6n. Button prompts: control tokens, the font's button glyphs, the menu's button pictures (2026-11-07)
 
@@ -3672,7 +3685,7 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   `FUN_003FA310` (`CKeyArray::Search(table, key, &found)`) and, if not found and `this->bHasMissionText (+0x21)` &
   `this->bMissionTextLoaded (+0x22)` are non-zero, searches `this->missionKeyTable ($a0 + 0x10)`, returning the guest
   pointer to a NUL-terminated UTF-16LE string in `$v0`; `FUN_003FB340` is `CText::CText()`. Hooked by `src/mods/vcs_textmod.cpp`
-  (Rule 2 before-only override using rotating guest scratch ring `0x00066000..0x00067FFF`). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
+  (Rule 2 before-only override, its texts in guest scratch `0x00070000..0x00073FFF`). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
   (`*(0x486518)`); a vehicle model info's game name (its text key, e.g. `SENTINL`) is at +0x158. Zones: 56-byte
   records {name[8], min xyz, max xyz, ...} around `0x1a6e3e0`; the main districts' names are text keys (`A_PORT`
   Escobar International, `ARMYB`, `BEACH1..3`, `DOCKS`, `DTOWN`, `GOLFC`, `HAITI`, `HAVANA`, `PORNI`, `STARI`, `JUNKY`).
