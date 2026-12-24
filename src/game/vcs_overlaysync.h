@@ -1,4 +1,4 @@
-// [vcs][sa] Camera view projection and tear-free overlay snapshot sync for host overlays (e.g. vcs_aimbar).
+// [vcs][sa] Camera view projection and tear-free overlay snapshot sync for host overlays (free aim, Lua).
 //
 // VCS SLUS-21590 verified addresses (docs/game-internals.md 12b, vcs_aim.cpp, game_info.cpp):
 //   TheCamera  = 0x006F44D0 (+0x50 active CCam index, +0x70 Cams[3] stride 0x270)

@@ -46,7 +46,7 @@ namespace vcs::lua
         constexpr size_t kMaxLogLines = 128u;
         constexpr size_t kMaxWriteBytes = 2u * 1024u * 1024u;
 
-        // Verified VCS SLUS-21590 addresses (game_info.cpp, vcs_trainer.cpp, vcs_aimbar.cpp).
+        // Verified VCS SLUS-21590 addresses (game_info.cpp, vcs_trainer.cpp).
         constexpr uint32_t kPlayerPed = 0x004E4910u;
         constexpr uint32_t kPedPos = 0x30u;
         constexpr uint32_t kPedVehicle = 0x480u;

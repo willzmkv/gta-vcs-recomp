@@ -23,7 +23,6 @@
 #include "disc/iso_image.h"
 #include "disc/vcs_disc_id.h"
 #include "game/vcs_aim.h"
-#include "game/vcs_aimbar.h"
 #include "game/vcs_bugshot.h"
 #include "game/vcs_diag.h"
 #include "game/vcs_display.h"
@@ -1032,7 +1031,6 @@ namespace
         vcs::gps::registerSettings();     // Enhancements > Radar: GPS route (game/vcs_gps.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
         vcs::aim::registerSettings();     // Enhancements > Combat: the free-aim reticle (game/vcs_aim.h)
-        vcs::aimbar::registerSettings();  // Enhancements > Combat: free-aim health bar (game/vcs_aimbar.h)
 
         s = {};
         s.key = "graphics.perf_overlay";
@@ -1243,7 +1241,6 @@ int main(int argc, char *argv[])
                                         ui::drawTrainerMenu();
                                         ui::drawGlobalMenu();
                                         const bool menuUp = ui::settingsMenuOpen() || ui::trainerMenuBlocksInput() || ui::globalMenuOpen();
-                                        vcs::aimbar::frame(menuUp);
                                         ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput() ||
                                                                         ui::globalMenuBlocksInput());
                                         vcs::input::onHostFrame(menuUp);
@@ -1282,7 +1279,6 @@ int main(int argc, char *argv[])
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)
         vcs::input::install(runtime);   // the player's bindings feed the pad (game/vcs_input.h)
-        vcs::aimbar::install(runtime);  // free-aim target health bar overlay (game/vcs_aimbar.h)
         vcs::toolkeys::install();       // unified tool-key dispatcher (F8 / F3 / F4 / F12, game/vcs_toolkeys.h)
         vcs::photo::install(runtime);   // camera photo PNG saver (game/vcs_photo.h)
         vcs::record::install(data);     // native MP4 recorder (game/vcs_record.h)
