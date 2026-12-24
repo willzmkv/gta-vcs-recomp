@@ -129,7 +129,7 @@ Drop any mod into its own folder inside `modloader/` and toggle or reorder it **
 |---|---|
 | **HD Hands** | Cutscene-quality articulated hands grafted onto **all 14 of Vic's outfits** |
 | **HD Hud** | Sharper HUD, radar and weapon icons remastered for high resolutions |
-| **PT-BR (VCS.rec)** | Brazilian Portuguese translation by **WanntedReneggade** ("Tradução Definitiva GTA VCS PS2", included with permission): the game's texts and start-up screens, ready to toggle on/off in **F2 → Mods** |
+| **PT-BR (VCS.rec)** | Brazilian Portuguese translation by **WanntedReneggade** ("Tradução Definitiva GTA VCS PS2", included with permission): the game's texts and start-up screens. Choose it in the game under **Display → Language**, or in the launcher under **Options → Audio & Game → Game Language** |
 | **Widescreen Loading Screens** | Loading screens and intro movies in 16:9 HD, going on to 21:9 and 32:9, by the **GTA Vice City Stories 20th Anniversary Edition team** (included with permission) |
 
 ### Supported PC & PS2 mod formats

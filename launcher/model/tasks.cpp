@@ -372,7 +372,7 @@ namespace launcher
         loadSettings();
         gameConfig.loadIni(build / "vcs.ini");
         gameConfig.scanMods(root, build);
-        if (settings.languageChosen && !gameConfig.hasModKeyInIni(kPtBrModKey))
+        if (settings.languageChosen && !gameConfig.gameLanguage && !gameConfig.hasModKeyInIni(kPtBrModKey))
             gameConfig.setModEnabledByKey(kPtBrModKey, isPt());
 
         // the disc vcs.exe would use
@@ -589,7 +589,7 @@ namespace launcher
             loadSettings();
         gameConfig.loadIni(build / "vcs.ini");
         gameConfig.scanMods(root, build);
-        if (settings.languageChosen && !gameConfig.hasModKeyInIni(kPtBrModKey))
+        if (settings.languageChosen && !gameConfig.gameLanguage && !gameConfig.hasModKeyInIni(kPtBrModKey))
             gameConfig.setModEnabledByKey(kPtBrModKey, isPt()); // launcher.ini came along
             say(t.result["old_built"].boolean()
                     ? "Build folder changed. The game is built again there; the old folder can be deleted afterwards: " +

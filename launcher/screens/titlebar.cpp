@@ -148,19 +148,19 @@ namespace screens
         {
             app.settings.language = "pt";
             app.settings.languageChosen = true;
-            app.setGameLanguagePt(true);
+            const bool game = app.setGameLanguagePt(true);
             sound::play(sound::Sfx::Nav);
             app.saveSettings();
-            toast("Idioma: Português do Brasil (Launcher e Jogo).");
+            toast(game ? "Idioma: Português do Brasil (Launcher e Jogo)." : "Idioma: Português do Brasil (Launcher).");
         }
         if (drawLangPill("#lang-en", "ENGLISH", enBtn, !isPt) && isPt)
         {
             app.settings.language = "en";
             app.settings.languageChosen = true;
-            app.setGameLanguagePt(false);
+            const bool game = app.setGameLanguagePt(false);
             sound::play(sound::Sfx::Nav);
             app.saveSettings();
-            toast("Language: English (Launcher and Game).");
+            toast(game ? "Language: English (Launcher and Game)." : "Language: English (Launcher).");
         }
     }
 
