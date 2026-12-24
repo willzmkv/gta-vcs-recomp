@@ -628,6 +628,7 @@ namespace vcs::prompts
         constexpr uint32_t kTildeIdx = 0x0006B000u;       // scratch Im2D indices
         constexpr uint16_t kTildeV = 251;
         constexpr size_t kMaxPendingTildes = 32;
+        constexpr float kTildePart = 0.15f; // of the Ñ's height, from its top: the tilde
 
         struct TildeSlot
         {
@@ -944,14 +945,24 @@ namespace vcs::prompts
                             }
                             const float w = static_cast<float>(x1 - x0);
                             const float h = static_cast<float>(y1 - y0);
-                            const int16_t tx0 = static_cast<int16_t>(std::lround(x0 + w * 0.14f));
-                            const int16_t tx1 = static_cast<int16_t>(std::lround(x1 - w * 0.14f));
-                            const int16_t ty0 = static_cast<int16_t>(std::lround(y0 - h * 0.14f));
-                            const int16_t ty1 = static_cast<int16_t>(std::lround(y0 + h * 0.06f));
+                            int16_t tx0 = static_cast<int16_t>(std::lround(x0 + w * 0.14f));
+                            int16_t tx1 = static_cast<int16_t>(std::lround(x1 - w * 0.14f));
+                            int16_t ty0 = static_cast<int16_t>(std::lround(y0 - h * 0.14f));
+                            int16_t ty1 = static_cast<int16_t>(std::lround(y0 + h * 0.06f));
+                            if (!ts.tildeStandalone)
+                            {
+                                // Every letter's cell keeps room for an accent above it: the tilde goes where its own Ñ has
+                                // it, in the letter's scale (it floated above the cell before)
+                                const float cx = (x0 + x1) * 0.5f, half = w / ts.baseW * ts.tildeW * 0.40f;
+                                tx0 = static_cast<int16_t>(std::lround(cx - half));
+                                tx1 = static_cast<int16_t>(std::lround(cx + half));
+                                ty0 = y0;
+                                ty1 = static_cast<int16_t>(std::lround(y0 + h / ts.baseH * ts.tildeH * kTildePart));
+                            }
                             const float tU0 = (static_cast<float>(ts.tildeU) + ts.tildeW * 0.10f) * invW;
                             const float tU1 = (static_cast<float>(ts.tildeU) + ts.tildeW * 0.90f) * invW;
                             const float tV0 = static_cast<float>(ts.tildeV) * invH;
-                            const float tV1 = (static_cast<float>(ts.tildeV) + ts.tildeH * (ts.tildeStandalone ? 1.0f : 0.15f)) * invH;
+                            const float tV1 = (static_cast<float>(ts.tildeV) + ts.tildeH * (ts.tildeStandalone ? 1.0f : kTildePart)) * invH;
                             const uint16_t tu0 = static_cast<uint16_t>(std::clamp(static_cast<int>(std::lround(tU0 * 32768.0f)), 0, 32767));
                             const uint16_t tu1 = static_cast<uint16_t>(std::clamp(static_cast<int>(std::lround(tU1 * 32768.0f)), 0, 32767));
                             const uint16_t tv0 = static_cast<uint16_t>(std::clamp(static_cast<int>(std::lround(tV0 * 32768.0f)), 0, 32767));
