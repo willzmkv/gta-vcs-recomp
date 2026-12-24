@@ -262,6 +262,9 @@ namespace menuscreen
         std::string valueText(const settings::Spec &s)
         {
             const int v = shownValue(s);
+            if (locked(s) && s.lockedText)
+                if (const std::string t = s.lockedText(); !t.empty())
+                    return t;
             if (s.type == settings::Type::Choice)
             {
                 const int i = choiceIndex(s, v);

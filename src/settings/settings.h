@@ -68,6 +68,7 @@ namespace settings
         std::function<bool()> locked;
         int lockedValue = 0;
         std::string lockedNote;
+        std::function<std::string()> lockedText; // optional: shown instead of lockedValue's (empty: lockedValue's)
 
         // Key: 0 (unbound) is a valid value. A control binding; the menu clears one with a right click.
         bool optional = false;

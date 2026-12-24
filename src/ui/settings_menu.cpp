@@ -383,7 +383,9 @@ namespace ui
 
             ImFont *semi = fontSemibold();
             const float fontSize = 14.0f * scale;
-            const std::string &label = s.choices[static_cast<size_t>(idx)].label;
+            std::string label = s.lockedText && s.locked && s.locked() ? s.lockedText() : std::string();
+            if (label.empty())
+                label = s.choices[static_cast<size_t>(idx)].label;
             const ImVec2 ts = semi->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, label.c_str());
             dl->PushClipRect(ImVec2(origin.x + chevW, origin.y), ImVec2(origin.x + chevW + valW, origin.y + frameH), true);
             dl->AddText(semi, fontSize, ImVec2(origin.x + chevW + (valW - ts.x) * 0.5f, cy - ts.y * 0.5f),

@@ -200,6 +200,11 @@ void gsHwSetDisplayAtFrameSize(bool on);
 void gsHwSetTemporalUpscaler(int version);
 int gsHwTemporalUpscaler();
 void gsHwSetTemporalSharpness(float sharpness);
+// AMD's quality mode: how many times larger the output is than the picture, each way (1 to 3). While 3.1 / 4.1 is chosen
+// the native frame is the output over this, whatever the internal resolution and the render percent.
+void gsHwSetTemporalRatio(float ratio);
+float gsHwTemporalRatio();
+void gsHwFrameSize(uint32_t &width, uint32_t &height); // what gsHwSetFrameSize was last given
 // Whether the card (its driver, AMD's DLLs) has version 3 / 4: known once the renderer runs; -1 before.
 int gsHwTemporalAvailable(int version);
 std::string gsHwTemporalReport(); // one line: what it does now

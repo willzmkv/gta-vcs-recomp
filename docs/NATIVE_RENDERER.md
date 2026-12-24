@@ -838,9 +838,17 @@ pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temp
 - What has no vectors of its own: particles, shadows and other draws without depth (they get those of what is behind them),
   distant decorative peds and cars (the camera's), models cut by the picture's edge while the VU1 draws them.
 
+- **Quality modes** (`display.upscale_quality`): AMD's five, by their names and ratios, 1.0, 1.5, 1.7, 2.0 and 3.0 each way; the
+  native frame is the window's picture over the ratio (rounded down as AMD's library does), from any Internal resolution.
+  Until 2026-12-24 (the player's report) there were none: choosing FSR alone left Render resolution at 100 %, which is
+  Native AA, the slowest of all - 59.5 fps without it, 35.5 with 4.1 (3840x2160). `Ultra Quality` is not one of AMD's modes.
+- **The model of 4.1** is the library's choice, by the card: INT8 on RX 6000 / 7000, FP8 on RX 9000 (a lighter INT8 on some
+  Ryzen graphics); AMD's API has no call to choose it and reports one 4.1 version per card. FP8 needs 8-bit floats in
+  shaders (`VK_EXT_shader_float8`), which the RX 7700 XT's driver 26.12.1 does not offer.
+
 `python tools/fsr_check.py` (needs numpy) drives a car and warps the frame before by the vectors: the pictures must agree best
 with the vectors as they are, against none, 0.5, 0.8, 1.2 and 1.5 times as long. 2026-12-24: 20 of 20 pairs with FSR 3.1 on
-Vulkan, 19 of 20 with 4.1 on D3D12.
+Vulkan, 19 of 20 with 4.1 on D3D12; 38 of 39 with 4.1 in Performance mode on Vulkan.
 
 At the police station with a full street, 4K window, cap 100 fps, RX 7700 XT / Ryzen 7 5800X (`PS2X_FRAME_STATS=0`; with it on
 the test's own read-back puts the CPU and the GPU in series):
@@ -856,6 +864,21 @@ the test's own read-back puts the CPU and the GPU in series):
 
 On the GPU FSR 3.1 takes 2.6 ms and 4.1 9.2 ms a frame there; making the vectors 0.2 ms on the GPU and 1.5 to 4 ms on the
 render thread, more with a fuller street.
+
+By quality mode (the same place, Vulkan, no MSAA, the game's highest cap of 100 fps; GPU milliseconds of the whole frame / of FSR):
+
+| 3840x2160 | Drawn at | FSR 3.1 | FSR 4.1 |
+|---|---|---|---|
+| Off | 3840x2160 | 72 fps, 13.9 | |
+| Native AA | 3840x2160 | 49 fps, 17.8 / 3.6 | 43 fps, 22.9 / 8.8 |
+| Quality | 2560x1440 | 98 fps, 7.1 / 2.1 | 71 fps, 13.9 / 8.8 |
+| Balanced | 2258x1270 | 100 fps, 6.6 / 1.9 | 76 fps, 13.2 / 8.8 |
+| Performance | 1920x1080 | 100 fps, 6.5 / 1.9 | 81 fps, 12.3 / 8.9 |
+| Ultra Performance | 1280x720 | 100 fps, 5.0 / 1.8 | 90 fps, - / 8.8 |
+
+4.1's cost follows the output's size, not the mode: 8.8 ms at 3840x2160, 6.5 at 3840x1620, 4.4 at 2560x1440 (Performance; 4.3
+without sharpening). AMD publishes 2.05 ms for an RX 7800 XT at 2560x1440: here it takes about twice that, on a slightly smaller
+card. The debug-view flag, on by mistake until 2026-12-24, was not the cause; why is not known.
 
 On the drive (`bench_avenue.py`, 4K, 67 %, one round, Vulkan): FSR 1 8.74 ms a frame (114 fps), FSR 3.1 9.18 ms (109 fps); p99
 13.9 and 14.9 ms. With the upscaler off, the reference scenes are the same as before the change (Vulkan). Seen clean with 3.1 and

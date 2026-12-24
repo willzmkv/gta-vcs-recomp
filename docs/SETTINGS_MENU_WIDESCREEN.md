@@ -407,8 +407,9 @@ sync, the menu driven by a real mouse.
 | Graphics | Native renderer | On / Off (`PS2X_HLE`) | restart |
 | Graphics | Upscaler | Off (default, bilinear) / FSR 1 / FSR 3.1 / FSR 4.1 (`display.upscaler` 0, 1, 3, 4, `VCS_UPSCALE`). 3.1 and 4.1: Windows with Vulkan or D3D12, 4.1 only on the cards AMD's library offers it for; where one is missing FSR 1 is used and a notice says so. They replace MSAA while on (NATIVE_RENDERER.md, "FSR 3.1 and 4.1") | live |
 | Enhancements | Radar > GPS route | Off (default) / On (`enhance.gps_route`): the way along the roads to the marked place or the mission's mark, on the radar and the map | live |
+| Graphics | Upscaler quality | AMD's modes for FSR 3.1 / 4.1 (`display.upscale_quality`, `VCS_UPSCALE_QUALITY` 0-4): Native AA 1.0x, Quality 1.5x (default), Balanced 1.7x, Performance 2.0x, Ultra Performance 3.0x; decides the drawn size whatever Internal resolution and Render resolution say (both greyed, the latter shows the size) | live |
 | Graphics | Upscaler sharpness | 0–100 (default 80, `display.upscale_sharpness`, `VCS_UPSCALE_SHARP`; locked when Upscaler = Off) | live |
-| Graphics | Render resolution | 100% (Native) / 85% / 77% / 67% / 59% / 50% (`display.render_pct`, `VCS_RENDER_PCT`; locked unless Internal resolution = Match window) | live |
+| Graphics | Render resolution | 100% (Native) / 85% / 77% / 67% / 59% / 50% (`display.render_pct`, `VCS_RENDER_PCT`; locked unless Internal resolution = Match window, and with FSR 3.1 / 4.1) | live |
 | Graphics | Performance overlay | On / Off (F3) | live |
 | Controls | Menu key | key capture | live |
 

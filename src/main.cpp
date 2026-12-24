@@ -353,7 +353,8 @@ namespace
                              {"display.aniso", 4},  {"display.timing", 1}, {"display.fps", 60}, {"display.vsync", 0},
                              {"graphics.rain_droplets", 1}, {"graphics.stochastic", 1}};
     const char *const kPresetKeys[] = {"display.aspect", "display.hud", "display.cutscene_bars", "display.scale",
-                                       "display.upscaler", "display.upscale_sharpness", "display.render_pct",
+                                       "display.upscaler", "display.upscale_quality", "display.upscale_sharpness",
+                                       "display.render_pct",
                                        "display.msaa", "display.aniso",  "display.timing", "display.fps", "display.vsync",
                                        "graphics.rain_droplets", "graphics.stochastic"};
 
@@ -681,6 +682,9 @@ namespace
         s.help = "Renders the game at a multiple of 640x448 (in widescreen as many times wider as the view: 1x at 16:9 "
                  "is 853x448), or at the window's own resolution (sharpest; the effects keep the original's look). "
                  "Costs GPU time.";
+        s.locked = [] { return gsHwTemporalUpscaler() != 0; };
+        s.lockedValue = 0;
+        s.lockedNote = "Greyed because Upscaler quality decides it with FSR 3.1 and FSR 4.1.";
         s.type = Type::Choice;
         s.choices = {{"1x (original)", 1}, {"2x", 2}, {"3x", 3}, {"4x", 4}, {"6x", 6}, {"8x", 8}, {"Match window", 0}};
         s.defaultValue = 1;
@@ -698,16 +702,41 @@ namespace
         s.page = "Graphics";
         s.section = "Image quality";
         s.label = "Upscaler";
-        s.help = "Enlarges a picture rendered below the window's size (Render resolution) with AMD FSR instead of bilinear "
-                 "filtering. FSR 1 sharpens each picture by itself. FSR 3.1 and FSR 4.1 also use the pictures before it: "
-                 "sharper, smooth edges, no shimmer - also at 100 %, as anti-aliasing (MSAA is off with them). They need "
-                 "Vulkan or Direct3D 12 on Windows; FSR 4.1 a Radeon RX 6000 or newer, and more GPU time.";
+        s.help = "Draws the game smaller and enlarges it to the window with AMD FSR: more frames per second when the "
+                 "graphics card is the limit. FSR 3.1 and FSR 4.1 rebuild the detail from the frames before (Upscaler "
+                 "quality says how much smaller they draw) and replace MSAA; FSR 4.1 looks best and costs more. FSR 1 "
+                 "only sharpens, and uses Render resolution. 3.1 and 4.1 need Vulkan or Direct3D 12 on Windows; 4.1 a "
+                 "Radeon RX 6000 or newer (AMD's library picks the model for the card: INT8 up to RX 7000, FP8 on RX 9000).";
         s.type = Type::Choice;
         s.choices = {{"Off (original bilinear)", 0}, {"FSR 1", 1}, {"FSR 3.1", 3}, {"FSR 4.1", 4}};
         s.defaultValue = 0;
         s.env = "VCS_UPSCALE";
         s.onChange = [](int v) {
             applyUpscaler(v);
+        };
+        settings::add(s);
+
+        // AMD's quality modes, their names and ratios (FfxApiUpscaleQualityMode; "Ultra Quality" is not one of them)
+        s = {};
+        s.key = "display.upscale_quality";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler quality";
+        s.help = "How much smaller than the window FSR 3.1 and FSR 4.1 draw the game (Render resolution shows the size). "
+                 "Quality is the closest to the full picture; Performance and Ultra Performance give the most frames, "
+                 "with less fine detail. Native AA draws at full size and only smooths it: slower than no upscaler.";
+        s.type = Type::Choice;
+        s.choices = {{"Native AA (1.0x)", 0}, {"Quality (1.5x)", 1}, {"Balanced (1.7x)", 2}, {"Performance (2.0x)", 3},
+                     {"Ultra Performance (3.0x)", 4}};
+        s.defaultValue = 1;
+        s.env = "VCS_UPSCALE_QUALITY";
+        s.locked = [] { return gsHwTemporalUpscaler() == 0; };
+        s.lockedValue = 1;
+        s.lockedText = [] { return std::string("-"); };
+        s.lockedNote = "Greyed: only for FSR 3.1 and FSR 4.1.";
+        s.onChange = [](int v) {
+            static constexpr float kRatio[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+            gsHwSetTemporalRatio(kRatio[std::clamp(v, 0, 4)]);
         };
         settings::add(s);
 
@@ -743,9 +772,16 @@ namespace
                      {"59 % (balanced)", 59}, {"50 % (performance)", 50}};
         s.defaultValue = 100;
         s.env = "VCS_RENDER_PCT";
-        s.locked = [] { return settings::value("display.scale") != 0; };
+        s.locked = [] { return gsHwTemporalUpscaler() != 0 || settings::value("display.scale") != 0; };
         s.lockedValue = 100;
-        s.lockedNote = "Greyed because Internal resolution is not \"Match window\": fixed integer scales draw at a multiple of 640x448.";
+        s.lockedText = [] {
+            uint32_t w = 0, h = 0;
+            if (gsHwTemporalUpscaler())
+                gsHwFrameSize(w, h);
+            return w && h ? std::to_string(w) + " x " + std::to_string(h) : std::string();
+        };
+        s.lockedNote = "Greyed because something else decides it: Upscaler quality with FSR 3.1 and FSR 4.1, or an Internal "
+                       "resolution that is not \"Match window\" (a multiple of 640x448).";
         s.onChange = [syncRenderPercent](int) { syncRenderPercent(); };
         settings::add(s);
 
@@ -1340,6 +1376,13 @@ int main(int argc, char *argv[])
                 render::upscale::setSharpness(sharp / 100.0f);
                 gsHwSetTemporalSharpness(sharp / 100.0f);
             }
+            else if (args.rfind("quality ", 0) == 0) // 0 Native AA .. 4 Ultra Performance
+            {
+                const int q = std::clamp(std::atoi(args.c_str() + 8), 0, 4);
+                if (settings::overridden("display.upscale_quality"))
+                    return reply("error VCS_UPSCALE_QUALITY decides it");
+                settings::set("display.upscale_quality", q);
+            }
             else if (args.rfind("pct ", 0) == 0)
             {
                 if (settings::value("display.scale") != 0)
@@ -1350,9 +1393,10 @@ int main(int argc, char *argv[])
             }
             else
             {
-                return reply("error usage: upscale [status|off|fsr1|fsr3|fsr4|sharp <0..100>|pct <100|85|77|67|59|50>]");
+                return reply("error usage: upscale [status|off|fsr1|fsr3|fsr4|quality <0..4>|sharp <0..100>|pct <100|85|77|67|59|50>]");
             }
-            std::string extra = " render_pct=" + std::to_string(gsHwRenderPercent());
+            std::string extra = gsHwTemporalUpscaler() ? " quality=" + std::to_string(settings::value("display.upscale_quality"))
+                                                       : " render_pct=" + std::to_string(gsHwRenderPercent());
             if (gsHwTemporalUpscaler())
                 extra += " | " + gsHwTemporalReport();
             reply(render::upscale::report(extra));

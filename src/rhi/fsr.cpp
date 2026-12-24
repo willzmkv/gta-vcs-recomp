@@ -131,7 +131,7 @@ namespace rhi::fsr
         c.header.pNext = &version.header;
         // the GS's colours are what a TV shows (gamma), its depth is larger nearer
         c.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
-                  FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION | (debugOn() ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0);
+                  (d.debugView ? FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION : 0) | (debugOn() ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0);
         c.maxRenderSize = {d.renderWidth, d.renderHeight};
         c.maxUpscaleSize = {ow, oh};
         c.fpMessage = debugOn() ? message : nullptr;

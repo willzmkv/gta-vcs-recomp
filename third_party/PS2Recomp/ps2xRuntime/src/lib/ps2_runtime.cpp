@@ -526,7 +526,13 @@ static bool UploadGpuFrame(present::Picture &owned, present::Picture &shown, PS2
             letterbox(present::displayAspect(hw->presenter().showing3d()), outW, outH);
             // the native frame keeps the 3D frames' size when a menu shows at 4:3 (no resizing back and forth)
             letterbox(present::displayAspect(true), frameW, frameH);
-            if (const int pct = gsHwRenderPercent(); pct < 100 && frameW && frameH) // [gta-recomp][sa] render resolution
+            if (gsHwTemporalUpscaler() && frameW && frameH) // [gta-recomp] FSR 3.1 / 4.1: the quality mode's size, as AMD's library rounds it
+            {
+                const float ratio = gsHwTemporalRatio();
+                frameW = std::max<uint32_t>(64u, static_cast<uint32_t>(frameW / ratio));
+                frameH = std::max<uint32_t>(64u, static_cast<uint32_t>(frameH / ratio));
+            }
+            else if (const int pct = gsHwRenderPercent(); pct < 100 && frameW && frameH) // [gta-recomp][sa] render resolution
             {
                 frameW = std::max<uint32_t>(64u, static_cast<uint32_t>(std::lround(frameW * pct / 100.0)));
                 frameH = std::max<uint32_t>(64u, static_cast<uint32_t>(std::lround(frameH * pct / 100.0)));

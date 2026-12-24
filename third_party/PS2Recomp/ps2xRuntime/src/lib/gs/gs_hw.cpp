@@ -59,6 +59,7 @@ namespace
     std::atomic<bool> g_displayAtFrame{false};          // [gta-recomp][sa] gsHwSetDisplayAtFrameSize
     std::atomic<int> g_temporal{0};                     // [gta-recomp] gsHwSetTemporalUpscaler
     std::atomic<float> g_temporalSharpness{0.8f};
+    std::atomic<float> g_temporalRatio{1.5f};           // [gta-recomp] gsHwSetTemporalRatio
     std::atomic<int> g_temporalHave[2] = {-1, -1};      // gsHwTemporalAvailable(3), (4)
     std::mutex g_temporalReportMutex;
     std::string g_temporalReport = "no frame yet";
@@ -178,6 +179,13 @@ void gsHwSetDisplayAtFrameSize(bool on) { g_displayAtFrame.store(on, std::memory
 bool gsHwDisplayAtFrameSize() { return g_displayAtFrame.load(std::memory_order_relaxed); }
 void gsHwSetTemporalUpscaler(int version) { g_temporal.store(version == 3 || version == 4 ? version : 0, std::memory_order_relaxed); }
 int gsHwTemporalUpscaler() { return g_temporal.load(std::memory_order_relaxed); }
+void gsHwSetTemporalRatio(float ratio) { g_temporalRatio.store(std::clamp(ratio, 1.0f, 3.0f), std::memory_order_relaxed); }
+float gsHwTemporalRatio() { return g_temporalRatio.load(std::memory_order_relaxed); }
+void gsHwFrameSize(uint32_t &width, uint32_t &height)
+{
+    width = g_frameW.load(std::memory_order_relaxed);
+    height = g_frameH.load(std::memory_order_relaxed);
+}
 void gsHwSetTemporalSharpness(float sharpness) { g_temporalSharpness.store(std::clamp(sharpness, 0.0f, 1.0f), std::memory_order_relaxed); }
 int gsHwTemporalAvailable(int version)
 {
@@ -9688,7 +9696,9 @@ namespace
                                  helperCount, std::thread::hardware_concurrency());
                 }
             }
-            if (m_nativeFrame) // [gta-recomp] the picture's targets follow the window (gsHwSetFrameSize)
+            // [gta-recomp] the picture's targets follow the window (gsHwSetFrameSize); FSR 3.1 / 4.1's quality modes are
+            // fractions of it too, so they do whatever the internal resolution is
+            if (m_nativeFrame || gsHwTemporalUpscaler())
             {
                 // PS2X_HW_FRAME=WxH (testing): a full-screen window's frame size whatever the window
                 static const std::pair<uint32_t, uint32_t> forced = [] {

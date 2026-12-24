@@ -1956,3 +1956,6 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   that is not available stays listed, falls back to FSR 1 and says so.
 - A failed download is a warning: the game builds and runs without them.
 - The upscaler stays Off by default ("authentic by default").
+- **FSR 3.1 and 4.1 have AMD's quality modes, Quality by default** (the user, 2026-12-24): the upscaler decides the drawn size;
+  FSR 1 keeps Render resolution. No INT8 / FP8 choice for 4.1, which the user asked for: AMD's library picks by the card and
+  has no call for it, and a switch that changes nothing would mislead.

@@ -3,7 +3,7 @@ the city; the picture of a frame ago, moved by the vectors the renderer gives FS
 a frame ago, particles and shadows differ whatever the vectors are, so the difference itself says little: it must be
 smallest with the vectors as they are, and larger with none of them, half, 0.8, 1.2 or 1.5 times as long.
 
-    python tools/fsr_check.py [OUT] [--rhi vulkan|d3d12] [--port N] [--pct 100] [--seconds 25]
+    python tools/fsr_check.py [OUT] [--rhi vulkan|d3d12] [--port N] [--quality 0..4] [--seconds 25]
 
 Needs numpy (a check for the developer's PC, not a part of the build)."""
 import argparse
@@ -22,9 +22,9 @@ import toolchain as tc  # noqa: E402
 SCALES = (0.0, 0.5, 0.8, 1.0, 1.2, 1.5)  # the vectors are right when the pictures agree best at 1
 
 
-def drive(out, rhi, port, pct, seconds, version, extra):
+def drive(out, rhi, port, quality, seconds, version, extra):
     env = {"VCS_RHI": rhi, "VCS_FPS": "60", "PS2X_HIDDEN_WINDOW": "1920x1080", "VCS_POPULATION_FPS": "0", "VCS_PERF_OVERLAY": "0",
-           "PS2X_HW_SCALE": "0", "VCS_RENDER_PCT": str(pct), "PS2X_HW_MSAA": "1", "PS2X_FSR_LOG": "1", "PS2X_FSR_DUMP": out,
+           "PS2X_HW_SCALE": "0", "VCS_UPSCALE_QUALITY": str(quality), "PS2X_HW_MSAA": "1", "PS2X_FSR_LOG": "1", "PS2X_FSR_DUMP": out,
            "PS2X_FSR_NO_JITTER": "1", "VCS_UPSCALE": str(version)}
     env.update(extra)
     g = rig.Game.start(save=rig.default_save(), name="fsr_check_" + rhi, port=port, env=env)
@@ -87,7 +87,7 @@ def main():
     ap.add_argument("out", nargs="?", default=os.path.join(tc.ROOT, "build", "fsr_check"))
     ap.add_argument("--rhi", default="vulkan")
     ap.add_argument("--port", type=int, default=7760)
-    ap.add_argument("--pct", type=int, default=67)
+    ap.add_argument("--quality", type=int, default=1, help="0 Native AA, 1 Quality, 2 Balanced, 3 Performance, 4 Ultra Performance")
     ap.add_argument("--seconds", type=float, default=25.0)
     ap.add_argument("--fsr", type=int, default=3, choices=(3, 4))
     ap.add_argument("--env", action="append", default=[])
@@ -96,7 +96,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     for f in glob.glob(os.path.join(out, "*.raw")):
         os.remove(f)
-    status = drive(out, a.rhi, a.port, a.pct, a.seconds, a.fsr, dict(e.split("=", 1) for e in a.env))
+    status = drive(out, a.rhi, a.port, a.quality, a.seconds, a.fsr, dict(e.split("=", 1) for e in a.env))
     rows = measure(out)
     print("%-22s %8s   difference with the vectors times %s" % ("pair", "moved", "  ".join("%5.2f" % k for k in SCALES)))
     for name, speed, errors in rows:
