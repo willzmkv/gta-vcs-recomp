@@ -879,22 +879,40 @@ By quality mode (the same place, Vulkan, no MSAA, the game's highest cap of 100 
 (That table was not guarded against other programs on the card. Off has no fixed value there, 60 to 72 fps with the street's
 traffic: the 59.5 -> 35.5 above is another run than this 72 -> 43, about 40 % less in both.)
 
-The project owner's screen, 3840x1620, their MSAA 2x with Off, samples repeated while another program's test ran:
+**A depth buffer of the full-size picture stayed alive** until 2026-12-24 (the player's suspicion that the internal resolution was
+not really lower): the picture was drawn small, but the depth buffer from before the switch, 3840 wide and with the player's MSAA
+2x, was kept, and `depthFill` clears every buffer at the game's Z address, so it was filled each frame. With MSAA 2x a frame at
+3840x1620 with 4.1 Quality took 13.85 ms of GPU, 10.82 since the switch drops them (10.82 with MSAA 1x too). `upscale status` counts such
+buffers; `fsr_check.py` now switches FSR on in the game, with MSAA 2x, and wants none.
+
+The project owner's screen, 3840x1620, MSAA 2x with Off, Vulkan, GPU milliseconds of the whole frame / of FSR, after that fix:
 
 | 3840x1620 | Drawn at | FSR 3.1 | FSR 4.1 |
 |---|---|---|---|
-| Off | 3840x1620 | 87-100 fps, 9.2-11.4 | |
-| Native AA | 3840x1620 | 65 fps, 15.3 / 2.7 | 51 fps, 19.5 / 6.7 |
-| Quality | 2560x1080 | 96 fps, 8.7 / 1.4 | 72 fps, 13.9 / 6.4 |
-| Balanced | 2258x952 | 100 fps, 8.1 / 1.3 | 75 fps, 13.3 / 6.4 |
-| Performance | 1920x810 | 98 fps, 6.9 / 1.1 | 79 fps, 12.4 / 6.5 |
-| Ultra Performance | 1280x540 | 97 fps, 6.6 / 1.3 | 80 fps, 11.3 / 6.9 |
+| Off | 3840x1620 | 9.2-9.8 | |
+| Native AA | 3840x1620 | | 16.0 / 6.6 |
+| Quality | 2560x1080 | 7.7 / 1.8 | 11.2 / 6.7 |
+| Balanced | 2258x952 | | 10.6 / 6.8 |
+| Performance | 1920x810 | 5.8 / 1.6 | 10.0 / 6.7 |
+| Ultra Performance | 1280x540 | | 9.3 / 7.0 |
 
-So 4.1 is slower than Off there in every mode, and 3.1 gives the card room but no more fps: Off is already near the cap.
+The game's picture is cheap: Quality saves about 5 ms of it, and 4.1 costs 6.7 at this output size whatever the mode. In frames per
+second this place cannot tell the modes apart: once the street has filled the game thread is the limit, 83-86 fps with Off and
+76-78 with either FSR (the vectors, 4 to 5 ms on the render thread, slow the game thread by up to 1 ms).
 
-4.1's cost follows the output's size, not the mode: 8.8 ms at 3840x2160, 6.5 at 3840x1620, 4.4 at 2560x1440 (Performance; 4.3
-without sharpening). AMD publishes 2.05 ms for an RX 7800 XT at 2560x1440: here it takes about twice that, on a slightly smaller
-card. The debug-view flag, on by mistake until 2026-12-24, was not the cause; why is not known.
+**4.1 is slower on Vulkan than on D3D12**, in AMD's library or driver: FSR alone, without the game (`VCS_SELFTEST=1
+VCS_SELFTEST_FSR_BENCH=1`, sharpening off, the card at 2.45 GHz):
+
+| | FSR 3.1 Vulkan / D3D12 | FSR 4.1 Vulkan / D3D12 |
+|---|---|---|
+| 1280x720 -> 2560x1440 | 0.8 / 1.1 ms | 4.3 / 2.8 ms |
+| 1920x1080 -> 3840x2160 | 1.5 / 1.8 | 9.1 / 5.9 |
+| 2560x1080 -> 3840x1620 | 1.4 / 1.6 | 7.0 / 4.7 |
+
+D3D12's fits AMD's table (2.05 ms on an RX 7800 XT at 2560x1440). On Vulkan the library hands the driver its INT8 shaders with
+packed dot products (looked at on this card). Forcing 32 or 64 wide waves, leaving out cooperative matrices and adding
+`VK_KHR_compute_shader_derivatives` (which those shaders declare: now enabled) changed nothing. The debug-view flag, on by mistake
+until 2026-12-24, was not it either.
 
 On the drive (`bench_avenue.py`, 4K, 67 %, one round, Vulkan): FSR 1 8.74 ms a frame (114 fps), FSR 3.1 9.18 ms (109 fps); p99
 13.9 and 14.9 ms. With the upscaler off, the reference scenes are the same as before the change (Vulkan). Seen clean with 3.1 and

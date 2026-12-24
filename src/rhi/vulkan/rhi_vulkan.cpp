@@ -2488,6 +2488,17 @@ namespace rhi
                 f2.features.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
                 f2.pNext = &f11;
                 f11.pNext = &f13;
+                // FSR 4.1's INT8 shaders declare linear derivative groups (AMD's sample enables them for it)
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+                if (deviceHas(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME))
+                {
+                    VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    q.pNext = &derivatives;
+                    vkGetPhysicalDeviceFeatures2(m_core->physical, &q); // (enabled as far as the card has them)
+                    extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+                    derivatives.pNext = f13.pNext;
+                    f13.pNext = &derivatives;
+                }
                 if (matrixExt && haveMatrix.cooperativeMatrix)
                 {
                     enableMatrix.cooperativeMatrix = VK_TRUE;

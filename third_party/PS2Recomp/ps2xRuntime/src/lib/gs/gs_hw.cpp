@@ -2372,6 +2372,12 @@ namespace
             if (version != m_temporalVersion)
             {
                 m_temporalVersion = version;
+                // the depth buffers of the other way of drawing (its size, its samples) go: the game's clears would go on
+                // filling them every frame, a multisampled one at the window's size beside FSR's small one
+                endPass();
+                for (const auto &[key, d] : m_depth)
+                    dropRt(key & 0x3FFFFFFFu);
+                m_depth.clear();
                 invalidateTargetCache();
                 m_tPending = m_tShown = -1;
                 m_tPrev = {};
@@ -2750,11 +2756,14 @@ namespace
             if (now - m_tReported > std::chrono::seconds(1))
             {
                 m_tReported = now;
-                char b[448];
+                uint32_t left = 0; // depth buffers of the picture without FSR, which the game's clears would go on filling
+                for (const auto &[key, z] : m_depth)
+                    left += z.tex && (z.tex->desc().samples > 1u || ((key & 0x80000000u) && z.scale != m_frameScale)) ? 1u : 0u;
+                char b[512];
                 std::snprintf(b, sizeof(b),
-                              "FSR %d %ux%u -> %ux%u, camera %u/%u meshes agree (moved %.1f), objects %zu (%u moving), depth %.5f + %.5f / m, fov %.1f, "
+                              "FSR %d %ux%u -> %ux%u, %u full-size depth buffers left, camera %u/%u meshes agree (moved %.1f), objects %zu (%u moving), depth %.5f + %.5f / m, fov %.1f, "
                               "%llu resets in %llu frames, motion %.2f ms (gather %.2f, camera %.2f, triangles %.2f, match %.2f, rest %.2f)",
-                              m_temporalVersion, t.w, t.h, t.outW, t.outH, cam.agreeing, cam.candidates, cam.moved, m_tPrev.movers.size(), m_tVectors.moving,
+                              m_temporalVersion, t.w, t.h, t.outW, t.outH, left, cam.agreeing, cam.candidates, cam.moved, m_tPrev.movers.size(), m_tVectors.moving,
                               m_tView.a, m_tView.b, m_tFovY * 57.29578, (unsigned long long)m_tResets, (unsigned long long)m_tCount, m_tVectors.cpuMs, m_tVectors.gatherMs, m_tVectors.cameraMs, m_tVectors.plainMs, m_tVectors.matchMs,
                               m_tVectors.drawMs - m_tVectors.matchMs);
                 temporalReport(b);

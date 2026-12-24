@@ -541,6 +541,7 @@ namespace vcs
         int checkHiZPipeline(rhi::Device &dev, rhi::Backend bk);
         int checkGpuCullPipeline(rhi::Device &dev, rhi::Backend bk);
         int checkTemporalUpscale(rhi::Device &dev, rhi::Backend bk);
+        void benchTemporalUpscale(rhi::Device &dev, rhi::Backend bk);
 
         // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
@@ -762,7 +763,63 @@ namespace vcs
                              rhi::backendName(bk), px[mid], px[mid + 1], px[mid + 2]);
                 fails += ok ? 0 : 1;
             }
+            if (std::getenv("VCS_SELFTEST_FSR_BENCH"))
+                benchTemporalUpscale(dev, bk);
             return fails;
+        }
+
+        // VCS_SELFTEST_FSR_BENCH=1: what FSR alone costs on this card, without the game - by the clock on the wall, the card
+        // busy with nothing else (AMD's table: https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/)
+        void benchTemporalUpscale(rhi::Device &dev, rhi::Backend bk)
+        {
+            struct Case
+            {
+                uint32_t w, h, ow, oh;
+            };
+            for (const Case &k : {Case{1280, 720, 2560, 1440}, Case{1920, 1080, 3840, 2160}, Case{2560, 1080, 3840, 1620}, Case{3840, 1620, 3840, 1620}})
+                for (const auto version : {rhi::TemporalUpscaler::Fsr3, rhi::TemporalUpscaler::Fsr4})
+                {
+                    if (!dev.temporalUpscalerAvailable(version))
+                        continue;
+                    auto color = dev.createTexture({k.w, k.h, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "bench color"});
+                    auto depth = dev.createTexture({k.w, k.h, rhi::Format::R32F, rhi::UsageRenderTarget | rhi::UsageSampled, "bench depth"});
+                    auto motion = dev.createTexture({k.w, k.h, rhi::Format::RG16F, rhi::UsageRenderTarget | rhi::UsageSampled, "bench motion"});
+                    auto out = dev.createTexture({k.ow, k.oh, rhi::Format::RGBA8, rhi::UsageStorage | rhi::UsageSampled, "bench out"});
+                    if (!color || !depth || !motion || !out)
+                        return;
+                    for (rhi::Texture *t : {color.get(), depth.get(), motion.get()})
+                    {
+                        rhi::PassDesc p{};
+                        p.color = t;
+                        p.clearColor = true;
+                        p.clearRgba[0] = t == motion.get() ? 0.0f : 0.5f;
+                        dev.beginPass(p);
+                        dev.endPass();
+                    }
+                    rhi::TemporalUpscaleDesc d;
+                    d.version = version;
+                    d.color = color.get(), d.depth = depth.get(), d.motion = motion.get(), d.output = out.get();
+                    d.renderWidth = k.w, d.renderHeight = k.h;
+                    d.sharpness = 0.0f;
+                    uint8_t px[4];
+                    bool ok = true;
+                    auto run = [&](int frames) { // two frames in the queue at a time, each waited for
+                        const auto start = std::chrono::steady_clock::now();
+                        for (int i = 0; ok && i < frames; ++i)
+                        {
+                            d.reset = false;
+                            d.jitterX = i & 1 ? 0.25f : -0.25f;
+                            ok = dev.temporalUpscale(d);
+                            if (i & 1)
+                                ok = ok && dev.readTexture(*out, 0, 0, 1, 1, px, 4u);
+                        }
+                        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / frames;
+                    };
+                    run(100); // the shaders, the clocks
+                    const double ms = run(400);
+                    std::fprintf(stderr, "[fsr-bench] %s FSR %s %ux%u -> %ux%u: %.2f ms%s\n", rhi::backendName(bk),
+                                 version == rhi::TemporalUpscaler::Fsr4 ? "4.1" : "3.1", k.w, k.h, k.ow, k.oh, ms, ok ? "" : " (failed)");
+                }
         }
 
         // Milestone 2 RHI checks: updateBufferRegion (preserving surrounding bytes + >4MiB staging), copyBuffer

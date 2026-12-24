@@ -24,8 +24,8 @@ SCALES = (0.0, 0.5, 0.8, 1.0, 1.2, 1.5)  # the vectors are right when the pictur
 
 def drive(out, rhi, port, quality, seconds, version, extra):
     env = {"VCS_RHI": rhi, "VCS_FPS": "60", "PS2X_HIDDEN_WINDOW": "1920x1080", "VCS_POPULATION_FPS": "0", "VCS_PERF_OVERLAY": "0",
-           "PS2X_HW_SCALE": "0", "VCS_UPSCALE_QUALITY": str(quality), "PS2X_HW_MSAA": "1", "PS2X_FSR_LOG": "1", "PS2X_FSR_DUMP": out,
-           "PS2X_FSR_NO_JITTER": "1", "VCS_UPSCALE": str(version)}
+           "PS2X_HW_SCALE": "0", "VCS_UPSCALE_QUALITY": str(quality), "PS2X_HW_MSAA": "2", "PS2X_FSR_LOG": "1", "PS2X_FSR_DUMP": out,
+           "PS2X_FSR_NO_JITTER": "1"}
     env.update(extra)
     g = rig.Game.start(save=rig.default_save(), name="fsr_check_" + rhi, port=port, env=env)
     try:
@@ -37,6 +37,8 @@ def drive(out, rhi, port, quality, seconds, version, extra):
         route = bench_avenue.ROUTE
         x, y, z = cruise.load_route(route)[0][:3]
         g.teleport(x, y, z)
+        time.sleep(2)
+        g.cmd("upscale fsr%d" % version)  # switched on in the game, after frames at the full size with MSAA
         time.sleep(3)
         s, car = rig.Scm, rig.Scm.LOCAL0
         g.scm(s.op(s.REQUEST_MODEL, s.i(211)) + s.op(s.LOAD_ALL_MODELS_NOW) + s.op(s.CREATE_CAR, s.i(211), s.f(x), s.f(y), s.f(z + 1.0), car)
@@ -103,7 +105,9 @@ def main():
         print("%-22s %5.1f px %38s %s" % (name, speed, "", "  ".join("%5.2f" % e for e in errors)))
     fast = [r for r in rows if r[1] > 1.0]
     right = [r for r in fast if min(range(len(SCALES)), key=lambda k: r[2][k]) == SCALES.index(1.0)]
-    ok = "FSR" in status and len(fast) >= 5 and len(right) >= 0.9 * len(fast)
+    clean = " 0 full-size depth buffers left" in status
+    print("no depth buffer of the full-size picture left" if clean else "a depth buffer of the full-size picture is still there")
+    ok = clean and "FSR" in status and len(fast) >= 5 and len(right) >= 0.9 * len(fast)
     print("%d of %d moving pairs match best with the vectors as they are" % (len(right), len(fast)))
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1
