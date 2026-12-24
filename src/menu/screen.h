@@ -11,7 +11,9 @@ namespace menuscreen
     struct Nav
     {
         bool up = false, down = false, left = false, right = false, accept = false, back = false, previous = false,
-             next = false, clear = false, reset = false; // pressed or repeated this frame
+             next = false, clear = false, reset = false, panel = false; // pressed or repeated this frame
+        float panX = 0, panY = 0, zoom = 0; // held: menu.h
+        bool stick = false;
         int pressedKey = 0;   // capturing(): menu.h
         bool anyHeld = false;
         bool gamepad = false;

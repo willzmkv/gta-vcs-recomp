@@ -3,6 +3,7 @@
 #include "menu/menu.h"
 
 #include "core/math.h"
+#include "menu/map_picture.h"
 #include "menu/screen.h"
 #include "model/sound.h"
 #include "platform/platform.h"
@@ -127,12 +128,12 @@ namespace vcs::menu
                 return true;
             }
         };
-        Repeat g_up, g_down, g_left, g_right, g_accept, g_back, g_prev, g_next, g_clear, g_reset;
+        Repeat g_up, g_down, g_left, g_right, g_accept, g_back, g_prev, g_next, g_clear, g_reset, g_panel;
 
         // what is held now is not a press in the menu
         void ignoreHeld()
         {
-            for (Repeat *r : {&g_up, &g_down, &g_left, &g_right, &g_accept, &g_back, &g_prev, &g_next, &g_clear, &g_reset})
+            for (Repeat *r : {&g_up, &g_down, &g_left, &g_right, &g_accept, &g_back, &g_prev, &g_next, &g_clear, &g_reset, &g_panel})
                 *r = {1e30, true};
         }
     }
@@ -148,8 +149,9 @@ namespace vcs::menu
         if (!render::fontsInit(error, {utf8(assets.fonts / "inter" / "Inter-Regular.ttf"), utf8(assets.fonts / "inter" / "Inter-SemiBold.ttf"),
                                        utf8(assets.fonts / "oswald" / "Oswald-SemiBold.ttf")}))
             return false;
-        if (!render::imagesInit(assets.launcher, assets.palms))
+        if (!render::imagesInit(assets.launcher, assets.palms, assets.mapIcons))
             error = "no pictures in " + utf8(assets.launcher); // the menu works without them
+        mappicture::start(assets.map);
         g_ready = true;
         return true;
     }
@@ -158,6 +160,7 @@ namespace vcs::menu
     {
         if (g_ready)
             render::fontsShutdown();
+        mappicture::stop();
         g_ready = g_open = false;
         g_frame = {};
     }
@@ -235,6 +238,11 @@ namespace vcs::menu
         nav.next = g_next.step(in.next, now, false);
         nav.clear = g_clear.step(in.clear, now, false);
         nav.reset = g_reset.step(in.reset, now, false);
+        nav.panel = g_panel.step(in.panel, now, false);
+        nav.panX = in.panX;
+        nav.panY = in.panY;
+        nav.zoom = in.zoom;
+        nav.stick = in.stick;
         nav.pressedKey = in.pressedKey;
         nav.anyHeld = in.anyHeld;
         nav.gamepad = in.gamepad;
@@ -300,6 +308,7 @@ namespace vcs::menu
         g_frame.imageWidth = render::imageAtlas.width;
         g_frame.imageHeight = render::imageAtlas.height;
         g_frame.imageGeneration = render::imageAtlas.generation;
+        mappicture::give(g_frame);
         return &g_frame;
     }
 }

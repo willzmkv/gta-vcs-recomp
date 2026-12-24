@@ -44,7 +44,7 @@ __pycache__/
 !/modloader/README.md
 # a game frame for the game menu's mockups (launcher --screen gamemenu): game imagery, never committed
 launcher/assets/menu_backdrop.png
-# the global menu's palms, out of the player's disc (tools/menu_art.py; beside vcs.exe)
+# the global menu's palms, map and icons, out of the player's disc and mods (tools/menu_art.py, menu_map.py; beside vcs.exe)
 menu_art/
 
 # Local planning and agent workflow notes (kept locally, not published)

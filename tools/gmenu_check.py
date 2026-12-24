@@ -2,15 +2,16 @@
 """The global menu's check (src/menu, src/ui/global_menu.cpp): opened over the running game on each renderer, walked with
 the keyboard and the mouse, settings changed through it.
 
-    python tools/gmenu_check.py [OUT] [--backends d3d12,vulkan,d3d11] [--port 47700] [--boot]
+    python tools/gmenu_check.py [OUT] [--backends d3d12,vulkan,d3d11] [--port 47700] [--boot] [--only map]
 
 Hidden runs from the rig's card, side by side, one per renderer. Each checks what "gmenu state" answers after every
 press and that a setting changed in the menu is the setting changed ("setting KEY"); hidden runs never write vcs.ini.
 Pictures of every page go to OUT/<renderer>/ - two of the first page, seconds apart: contents the GPU loses after a frame
 show in the second one only. One more run ("pause", skipped with --boot) checks the menu in the pause menu's place: Escape,
-Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own map through it; and one ("pages") the keys bound and
+Start and a key bound to Start, silence while it is open, a cutscene left alone; and one ("pages") the keys bound and
 cleared, a page reset, the trainer's rows and a script mod's settings; a third ("saves"), on a copy of the card, saves, replaces, deletes and
-loads a game, starts a new one and quits; a fourth ("records") reads Brief and Stats against the game's memory and its own pages.
+loads a game, starts a new one and quits; a fourth ("records") reads Brief and Stats against the game's memory and its own pages; a fifth ("map") the map, its
+destination and its legend.
 --boot: over the loading screens, without waiting for the card's game. Default OUT:
 build/gmenu_check. Exit code 0 = pass.
 """
@@ -228,17 +229,12 @@ def run_pause(out, port, results):
         g.cmd("setting keys.start " + old)
         time.sleep(0.3)
 
-        for page, tab in (("Map", "MAP_PAGE"),):
-            tap("escape")
-            g.cmd("press return")
-            time.sleep(2.5)
-            where = g.cmd("menustate")
-            check("%s opens the game's own page" % page, own() and tab in where and "tabbar=0" in where and not state(g)["open"], where[:90])
-            g.cmd("screenshot " + os.path.abspath(os.path.join(folder, "2_%s.png" % page.lower())))
-            for _ in range(4):  # the page, then the tab bar: the menu closes
-                if own():
-                    tap("escape", 1.2)
-            check("and Escape leaves it", not own() and not state(g)["open"])
+        tap("escape")
+        g.cmd("press return")
+        time.sleep(2)
+        check("Map is its first page, the game's own menu shut", state(g).get("page") == "map" and not own(), state(g))
+        g.cmd("gmenu close")
+        time.sleep(1)
 
         g.mission(50)  # Shakedown: its opening cutscene
         t0, shown = time.time(), 0
@@ -619,7 +615,8 @@ def run_records(out, port, results):
     g = None
     try:
         g = rig.Game.start(save=rig.default_save(), name="gmenu_records", port=port,
-                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "en", "VCS_PROMPTS": "4",
+                           env={"VCS_NEW_PAUSE_MENU": "0",  # Escape: the game's own
+                                "VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "en", "VCS_PROMPTS": "4",
                                 "PS2X_HIDDEN_WINDOW": "1280x720", "PS2X_CAPTURE_SIZE": "1280x720"})
         g.wait_ingame()
 
@@ -720,12 +717,8 @@ def run_records(out, port, results):
         check("the game goes on", g.u32(0x4CD104) > clock)
 
         # the game's own page: as many lines (the best stunt's name and value are one of ours), and it still works
-        g.cmd("gmenu")
-        time.sleep(0.8)
-        g.cmd("press return")  # the hub's Map
-        time.sleep(1.5)
-        g.cmd("press f")  # to the tabs
-        time.sleep(1)
+        g.cmd("press escape")
+        time.sleep(2)
         for _ in range(3):
             g.cmd("press right")
             time.sleep(1)
@@ -751,21 +744,152 @@ def run_records(out, port, results):
     results["records"] = checks
 
 
+def run_map(out, port, results):
+    """The map: what it shows against the game's memory, the destination set and removed, dragged, zoomed; the collectables
+    and the empires (put into the game's lists here: a new game has none)."""
+    checks = []
+    folder = os.path.join(out, "map")
+    os.makedirs(folder, exist_ok=True)
+
+    def check(name, ok, detail=""):
+        checks.append((name, bool(ok), str(detail)))
+
+    g = None
+    try:
+        g = rig.Game.start(save=rig.default_save(), name="gmenu_map", port=port,
+                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "en", "VCS_PROMPTS": "4",
+                                "PS2X_HIDDEN_WINDOW": "1920x1080", "PS2X_CAPTURE_SIZE": "1920x1080"})
+        g.wait_ingame()
+        radar, options = g.u32(0x48F548), g.u32(0x48F3D0)
+
+        def shot(name):
+            g.cmd("screenshot " + os.path.abspath(os.path.join(folder, name + ".png")))
+
+        def do(line, wait=0.8):
+            g.cmd(line)
+            time.sleep(wait)
+            s = state(g)
+            for k in ("x", "y", "zoom"):
+                s[k] = float(s.get(k, "nan"))
+            return s
+
+        def marks():  # the game's own list: in use, not hidden, on the map; no properties; contacts only off missions
+            out = []
+            for i in range(75):
+                m = g.peek(radar + 0x280 + i * 0x30, 0x30)
+                kind, flags, sprite = struct.unpack_from("<I", m, 4)[0], struct.unpack_from("<I", m, 0x20)[0], m[0x29]
+                if flags & 5 == 4 and flags >> 5 & 7 in (2, 3) and 4 <= kind <= 5 and sprite != 7:
+                    out.append((sprite, *(round(v) for v in struct.unpack_from("<2f", m, 0x10))))
+            return sorted(out)
+
+        def shown():
+            text = g.cmd("gmenu rows").removeprefix("ok").strip(" \n")
+            rows = [r.split("\t")[1].split() for r in text.split(" | ")] if text else []
+            return sorted((int(r[0]), round(float(r[1])), round(float(r[2]))) for r in rows)
+
+        def target():  # as the game keeps it, None without one
+            return tuple(g.peekf(options + 0x44, 2)) if g.u32(options + 0x1C) else None
+
+        s = do("gmenu map", 2)
+        check("it opens with the game's data", s.get("page") == "map" and s.get("ready") == "1", s)
+        door = g.peekf(radar + 0x1AF0, 2)
+        at = [float(v) for v in s["player"].split(",")]
+        check("in an interior, the player at its door", math.dist(door, at) < 15 and math.dist((s["x"], s["y"]), at) < 2, (door, s))
+        check("the game's marks, all of them", shown() == marks() and len(marks()) >= 3, (shown(), marks()))
+        shot("1_map")
+
+        s = do("press return")
+        check("Enter sets the destination in the middle", target() and math.dist(target(), (s["x"], s["y"])) < 1.5 and
+              any(m[0] == 16 for m in marks()), (target(), s, marks()))
+        do("press return")
+        check("and takes it away", target() is None and not any(m[0] == 16 for m in marks()), (target(), marks()))
+
+        s = do("gmenu mouse 1300 400", 0.3)
+        s = do("press mouseleft")
+        want = (s["x"] + (1300 - 960) / s["zoom"], s["y"] - (400 - 582) / s["zoom"])
+        check("a click sets it where it points", target() and math.dist(target(), want) < 2, (target(), want))
+        shot("2_destination")
+        before, was = do("gmenu mouse 900 700", 0.3), target()
+        g.cmd("key mouseleft down")
+        time.sleep(0.2)
+        for x in (930, 970, 1000):
+            do("gmenu mouse %d %d" % (x, 700 - (x - 900) // 2), 0.1)
+        s = do("key mouseleft up", 0.4)
+        moved = ((before["x"] - s["x"]) * s["zoom"], (before["y"] - s["y"]) * s["zoom"])
+        check("a drag moves the map, not the destination", math.dist(moved, (100, 50)) < 3 and target() == was, (moved, target(), was))
+
+        def under(s, x, y):
+            return s["x"] + (x - 960) / s["zoom"], s["y"] - (y - 582) / s["zoom"]
+        before = do("gmenu mouse 1200 500", 0.3)
+        s = do("press wheelup")
+        check("the wheel zooms where it points", s["zoom"] > before["zoom"] * 1.2 and math.dist(under(s, 1200, 500), under(before, 1200, 500)) < 3,
+              (before, s))
+        s = do("press pagedown 1800", 1.5)
+        check("the farthest shows the whole city", s["zoom"] < 0.24 and math.dist((s["x"], s["y"]), (-430, -122)) < 3, s)
+        shot("3_far")
+        s = do("press r")
+        check("R goes to the player", math.dist((s["x"], s["y"]), at) < 5, s)
+
+        places = [(-900.0, -400.0), (-300.0, 200.0), (300.0, 900.0)]
+        raw = b"".join(struct.pack("<2f", *p) for p in places) + struct.pack("<2f", 3.4028234663852886e38, 3.4028234663852886e38)
+        g.cmd("poke 0x%x %s" % (radar + 0x1090, raw.hex()))
+        do("press down")
+        s = do("press right")
+        check("Right shows the first collectables", s.get("kind") == "0" and s.get("places") == "3" and g.peek(options + 0x6C, 1)[0] == 0, s)
+        do("press pagedown 1800", 1.5)
+        shot("4_collectables")
+        do("press right"), do("press right")
+        s = do("press right")
+        check("and round to none", s.get("kind") == "-1" and g.peek(options + 0x6C, 1)[0] == 255, s)
+
+        empires = g.u32(0x48F050)
+        count, first = g.u32(empires + 12), g.u32(empires + 16)
+        g.cmd("poke 0x488060 01000000")
+        do("gmenu close"), do("gmenu map", 1.5)
+        do("press down")
+        s = do("press down")
+        if s.get("shown") == "0":
+            s = do("press right")
+        check("the empires, as many as the game's", s.get("shown") == "1" and int(s.get("empires", "0")) == count and count > 0, (s, count))
+        do("press pagedown 1800", 1.5)
+        shot("5_empires")
+        if count:  # its card, under the pointer
+            x, y = g.peekf(first + 0x30, 2)
+            s = state(g)
+            do("gmenu mouse %d %d" % (960 + (x - float(s["x"])) * float(s["zoom"]), 582 - (y - float(s["y"])) * float(s["zoom"])))
+            shot("6_empire")
+        s = do("press tab")
+        check("Tab hides the legend", s.get("legend") == "0", s)
+        s = do("press escape")
+        check("Escape goes back", s.get("page") != "map", s)
+        do("gmenu close")
+        check("the destination stays", target() is not None and any(m[0] == 16 for m in marks()) and g.alive(), (target(), marks()))
+    except Exception as e:  # noqa: BLE001
+        check("run", False, repr(e))
+    finally:
+        if g and g.alive():
+            g.quit()
+    results["map"] = checks
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "build", "gmenu_check"))
     p.add_argument("--backends", default="d3d12,vulkan,d3d11" if os.name == "nt" else "vulkan")
     p.add_argument("--port", type=int, default=47700)
     p.add_argument("--boot", action="store_true")
+    p.add_argument("--only", default="", help="only these of pause,pages,saves,records,map")
     a = p.parse_args()
     results, threads = {}, []
-    for i, b in enumerate(a.backends.split(",")):
+    for i, b in enumerate(a.backends.split(",") if not a.only else ()):
         t = threading.Thread(target=run, args=(b, a.out, a.port + i, a.boot, results))
         t.start()
         threads.append(t)
         time.sleep(1)
     if not a.boot:
-        for k, part in enumerate((run_pause, run_pages, run_saves, run_records)):
+        for k, part in enumerate((run_pause, run_pages, run_saves, run_records, run_map)):
+            if a.only and part.__name__[4:] not in a.only.split(","):
+                continue
             t = threading.Thread(target=part, args=(a.out, a.port + 9 + k, results))
             t.start()
             threads.append(t)

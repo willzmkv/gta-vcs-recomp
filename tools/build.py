@@ -276,15 +276,15 @@ def remember_iso(given):
 
 
 def menu_backdrop(iso):
-    """The global menu's palms, out of the player's disc into menu_art/ next to vcs.exe (tools/menu_art.py; made once).
-    The menu does without them, so a failure is only told."""
+    """The global menu's palms and map, out of the player's disc into menu_art/ next to vcs.exe (tools/menu_art.py,
+    tools/menu_map.py; made once). The menu does without them, so a failure is only told."""
     if not iso:
         return
-    try:
-        import menu_art
-        menu_art.make(iso, os.path.join(os.path.dirname(tc.VCS_EXE), "menu_art"))
-    except Exception as e:  # noqa: BLE001
-        print("[build] the menu's backdrop could not be made (the menu works without it): %s" % e)
+    for name, what in (("menu_art", "backdrop"), ("menu_map", "map")):
+        try:
+            __import__(name).make(iso, os.path.join(os.path.dirname(tc.VCS_EXE), "menu_art"))
+        except Exception as e:  # noqa: BLE001
+            print("[build] the menu's %s could not be made (the menu works without it): %s" % (what, e))
 
 
 def game_link_stage():

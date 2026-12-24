@@ -2,6 +2,7 @@
 #include "ui/global_menu.h"
 
 #include "game/vcs_frontend.h"
+#include "game/vcs_map.h"
 #include "menu/menu.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
@@ -14,6 +15,7 @@
 
 #include <imgui.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -48,7 +50,8 @@ namespace ui
             if (!std::filesystem::is_directory(root / "launcher" / "assets", ec))
                 root = std::filesystem::path(VCS_SOURCE_ROOT);
 #endif
-            return {root / "launcher" / "assets", root / "assets" / "fonts", g_exeFolder / "menu_art" / "palms.png"};
+            return {root / "launcher" / "assets", root / "assets" / "fonts", g_exeFolder / "menu_art" / "palms.png",
+                    g_exeFolder / "menu_art" / "map.png", g_exeFolder / "menu_art" / "icons.png"};
         }
 
         // The player's devices count, except in test runs (ps2control::physicalInputOn is no use here: the menu itself has
@@ -93,6 +96,17 @@ namespace ui
             in.back = keyDown(KEY_ESCAPE) || gamepadButton(GAMEPAD_EAST); // (the right button: the page decides)
             in.clear = keyDown(KEY_DELETE) || keyDown(KEY_BACKSPACE) || gamepadButton(GAMEPAD_WEST);
             in.reset = keyDown(KEY_R) || gamepadButton(GAMEPAD_NORTH);
+            in.panel = keyDown(KEY_TAB) || gamepadButton(GAMEPAD_WEST);
+            // the map: W A S D or either stick moves it, + and - or the triggers zoom
+            in.stick = std::hypot(x, y) > 0.2f;
+            const float rx = gamepadAxis(AXIS_RIGHT_X), ry = gamepadAxis(AXIS_RIGHT_Y);
+            const bool right = std::hypot(rx, ry) > 0.2f;
+            in.panX = std::clamp((in.stick ? x : 0) + (right ? rx : 0) + (keyDown(KEY_D) ? 1.0f : 0.0f) - (keyDown(KEY_A) ? 1.0f : 0.0f), -1.0f, 1.0f);
+            in.panY = std::clamp((in.stick ? y : 0) + (right ? ry : 0) + (keyDown(KEY_S) ? 1.0f : 0.0f) - (keyDown(KEY_W) ? 1.0f : 0.0f), -1.0f, 1.0f);
+            const float triggers = gamepadAxis(AXIS_RIGHT_TRIGGER) - gamepadAxis(AXIS_LEFT_TRIGGER);
+            const bool closer = keyDown(KEY_EQUAL) || keyDown(KEY_KP_ADD) || keyDown(KEY_PAGE_UP);
+            const bool farther = keyDown(KEY_MINUS) || keyDown(KEY_KP_SUBTRACT) || keyDown(KEY_PAGE_DOWN);
+            in.zoom = std::clamp((std::fabs(triggers) > 0.1f ? triggers : 0) + (closer ? 1.0f : 0.0f) - (farther ? 1.0f : 0.0f), -1.0f, 1.0f);
             if (vcs::menu::capturing())
             {
                 for (int k = 1; k < KEY_COUNT; ++k)
@@ -107,11 +121,12 @@ namespace ui
             in.previous = keyDown(KEY_Q) || gamepadButton(GAMEPAD_LEFT_SHOULDER);
             in.next = keyDown(KEY_E) || gamepadButton(GAMEPAD_RIGHT_SHOULDER);
             static bool gamepad = false;
-            if (std::fabs(x) > 0.6f || std::fabs(y) > 0.6f || gamepadButton(GAMEPAD_DPAD_UP) || gamepadButton(GAMEPAD_DPAD_DOWN) ||
+            if (in.stick || right || std::fabs(triggers) > 0.1f || gamepadButton(GAMEPAD_WEST) || gamepadButton(GAMEPAD_NORTH) || gamepadButton(GAMEPAD_DPAD_UP) || gamepadButton(GAMEPAD_DPAD_DOWN) ||
                 gamepadButton(GAMEPAD_DPAD_LEFT) || gamepadButton(GAMEPAD_DPAD_RIGHT) || gamepadButton(GAMEPAD_SOUTH) ||
                 gamepadButton(GAMEPAD_EAST) || gamepadButton(GAMEPAD_LEFT_SHOULDER) || gamepadButton(GAMEPAD_RIGHT_SHOULDER))
                 gamepad = true;
-            else if (in.up || in.down || in.left || in.right || in.accept || in.back || in.previous || in.next || in.mouseDown[0])
+            else if (in.up || in.down || in.left || in.right || in.accept || in.back || in.previous || in.next || in.reset || in.panel ||
+                     in.panX != 0 || in.panY != 0 || in.zoom != 0 || in.mouseDown[0])
                 gamepad = false;
             in.gamepad = gamepad;
             in.keyName = platform::keyName;
@@ -132,7 +147,7 @@ namespace ui
         bool anyHeld(const vcs::menu::Input &in)
         {
             return startHeld() || in.mouseDown[0] || in.mouseDown[1] || in.up || in.down || in.left || in.right || in.accept || in.back ||
-                   in.previous || in.next || in.clear || in.reset;
+                   in.previous || in.next || in.clear || in.reset || in.panel;
         }
     }
 
@@ -228,7 +243,7 @@ namespace ui
             std::string error;
             if (vcs::menu::init(assets(), error))
             {
-                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList(), &briefList(), &statsList()});
+                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList(), &briefList(), &statsList(), &vcs::map::source()});
                 vcs::menu::open(page);
             }
             else

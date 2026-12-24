@@ -4,18 +4,15 @@
 // pink and cyan, and that menu's own palms behind everything (out of the player's disc, tools/menu_art.py).
 //
 // Laid out in units of a 1920x1080 picture (u(), ux(), uy()), centred on other shapes. Settings shows the settings registry
-// (settings/settings.h), one tab per registry page. The pages of later phases of the plan (issues #50-#52) say so. The
-// trainer and the mods' own settings are lists the game gives (list.h).
+// (settings/settings.h), one tab per registry page. The trainer, the saves, Brief, Stats and the mods' own settings are lists
+// the game gives (list.h); the map is map_page.cpp.
 #include "menu/screen.h"
 
-#include "platform/platform.h"
-#include "render/draw.h"
-#include "render/font.h"
+#include "menu/look.h"
+#include "menu/map_page.h"
 #include "settings/keybind.h"
 #include "settings/settings.h"
 #include "ui/theme.h"
-#include "ui/ui.h"
-#include "ui/widgets.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,45 +22,17 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 namespace menuscreen
 {
-    using namespace render;
-    using core::Rect;
-    using core::rgb;
     using vcs::menu::ListRow;
-
-    bool portuguese()
-    {
-        static const bool pt = [] {
-            if (const char *e = std::getenv("VCS_MENU_LANG"); e && *e)
-                return e[0] == 'p' || e[0] == 'P';
-#ifdef _WIN32
-            return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_PORTUGUESE;
-#else
-            const char *lang = std::getenv("LANG");
-            return lang && lang[0] == 'p' && lang[1] == 't';
-#endif
-        }();
-        return pt;
-    }
 
     namespace
     {
-        constexpr uint32_t kDusk = 0x3D0A52, kNight = 0x14021F, kGlow = 0xC23A8C, // the ground: top, bottom, top right
-                           kPalms = 0x16031F, kPanel = 0x13041C, kBar = 0x10031A, kWhite = 0xFFFFFF, kInk = 0x1D0A28,
-                           kPink = 0xFF5FA8, kPinkHi = 0xFF8CC2, kCyan = 0x2BD0D6, kDim = 0xE9D9EE, kMuted = 0xB99CC4,
-                           kPillOff = 0x47265A;
-
         constexpr float kPalmsReach = 4; // tools/menu_art.py, REACH
 
         enum Page { kHub, kGame, kMap, kBrief, kStats, kSettings, kMods, kTrainer, kQuit, kPageCount };
         constexpr const char *kPageIds[kPageCount] = {"hub", "game", "map", "brief", "stats", "settings", "mods", "trainer", "quit"};
 
-        float g_unit = 1, g_ox = 0, g_oy = 0; // pixels per unit; the layout's left and top edges
         int g_page = kHub;
         int g_hubRow = 0, g_tab = 0, g_row = 0;
         float g_scroll = 0, g_scrollTo = 0; // units
@@ -86,46 +55,7 @@ namespace menuscreen
                    : g_page == kMods && g_tab ? g_lists.modSettings : nullptr;
         }
         std::string g_request;              // takeRequest
-        bool g_gamepad = false;
         const char *(*g_keyName)(int) = nullptr;
-
-        float u(float v) { return v * g_unit; }
-        float ux(float v) { return g_ox + v * g_unit; }
-        float uy(float v) { return g_oy + v * g_unit; }
-        Rect box(float x, float y, float w, float h) { return {ux(x), uy(y), u(w), u(h)}; }
-
-        // what slides moves by whole pixels: a glyph is drawn anew for every quarter of one
-        float whole(float pixels) { return std::round(pixels); }
-
-        const char *tr(const char *pt, const char *en) { return portuguese() ? pt : en; }
-
-        // capitals: ASCII and Latin-1's accents
-        std::string upper(std::string s)
-        {
-            for (size_t i = 0; i < s.size(); ++i)
-            {
-                const unsigned char c = static_cast<unsigned char>(s[i]);
-                if (c >= 'a' && c <= 'z')
-                    s[i] = char(c - 32);
-                else if (c == 0xC3 && i + 1 < s.size())
-                {
-                    const unsigned char d = static_cast<unsigned char>(s[++i]);
-                    if (d >= 0xA0 && d <= 0xBE && d != 0xB7)
-                        s[i] = char(d - 0x20);
-                }
-            }
-            return s;
-        }
-
-        void text(Font font, float size, Rect r, core::Color color, std::string_view s, ui::Align a = ui::Align::Left)
-        {
-            ui::label(font, u(size), r, color, s, a);
-        }
-        float width(Font font, float size, std::string_view s) { return measure(font, u(size), s) / g_unit; } // units
-
-        bool hovered(Rect r) { return ui::mouseOver(r); }
-        bool clicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseLeft]; }
-        bool rightClicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseRight]; }
 
         void confirm(const std::string &what)
         {
@@ -154,6 +84,8 @@ namespace menuscreen
             g_tab = 0;
             if (vcs::menu::ListSource *list = source())
                 list->opened();
+            if (page == kMap)
+                mapOpened(g_lists.map);
             turnPage(0);
         }
 
@@ -174,23 +106,18 @@ namespace menuscreen
         };
 
         // ---- the shared look ------------------------------------------------------------------------------------------
-        void backdrop(Rect window)
+        void backdrop(Rect window, bool leaves)
         {
             gradient(window, rgb(kDusk), rgb(kNight));
             // the glow, its middle past the top right corner
             const float s = window.h;
             shadow({window.right() - s * 0.42f, window.y - s * 0.28f, s * 0.9f, s * 0.8f}, rgb(kGlow, 205), s * 0.30f, s * 0.4f);
-            if (const ImageEntry &palms = imageInfo(ImageId::MenuBackdrop); palms.valid)
+            if (const ImageEntry &palms = imageInfo(ImageId::MenuBackdrop); leaves && palms.valid)
             {
                 // as wide as the window, or as tall: always covering it, held to the right edge and the bottom
                 const float w = std::max(window.w, window.h * 16.0f / 9.0f), h = w * 9.0f / 16.0f;
                 imageShape({window.right() - w, window.bottom() - h, w, h}, ImageId::MenuBackdrop, kPalmsReach * 2, rgb(kPalms, 165));
             }
-        }
-
-        void selection(Rect r, float alpha = 1)
-        {
-            gradient(r, rgb(kWhite, uint8_t(246 * alpha)), rgb(kWhite, uint8_t(112 * alpha)), {}, Gradient::Horizontal);
         }
 
         void separator(float x, float y, float w) { rect({ux(x), uy(y), u(w), std::max(1.0f, u(1.5f))}, rgb(kWhite, 30)); }
@@ -202,41 +129,6 @@ namespace menuscreen
                 g_bar = y;
             ui::animate(g_bar, y, 26.0f);
             return g_bar;
-        }
-
-        // a key or button as the footer shows it; returns its width in units
-        float keycap(float right, float cy, const char *key, const char *button)
-        {
-            const char *name = g_gamepad ? button : key;
-            const float w = g_gamepad && std::char_traits<char>::length(name) == 1 ? 30.0f : std::max(30.0f, width(kFontDisplay, 17, name) + 14);
-            const Rect r = box(right - w, cy - 15, w, 30);
-            rect(r, rgb(kWhite, 240), Corners(u(g_gamepad ? 15.0f : 5.0f)));
-            text(kFontDisplay, 17, r, rgb(kInk), name, ui::Align::Centre);
-            return w;
-        }
-
-        struct Prompt
-        {
-            const char *label, *key, *button;
-        };
-        // bottom right, the last one at the edge; the index of the one clicked, or -1
-        int footer(const std::vector<Prompt> &prompts)
-        {
-            float x = 1862;
-            int hit = -1;
-            for (size_t i = prompts.size(); i-- > 0;)
-            {
-                const Prompt &p = prompts[i];
-                const float end = x;
-                x -= keycap(x, 1036, p.key, p.button) + 14;
-                const float w = width(kFontDisplay, 25, p.label);
-                const Rect all = box(x - w, 1012, end - x + w, 48);
-                text(kFontDisplay, 25, box(x - w, 1012, w + 4, 48), rgb(hovered(all) ? kPinkHi : kWhite), p.label);
-                if (clicked(all))
-                    hit = int(i);
-                x -= w + 34;
-            }
-            return hit;
         }
 
         void title(const char *crumb, const char *name)
@@ -929,9 +821,8 @@ namespace menuscreen
             const int hit = footer({{tr("SELECIONAR", "SELECT"), "ENTER", "A"}, {tr("CONTINUAR", "RESUME"), "ESC", "B"}});
             if (chosen || hit == 0)
             {
-                // the map: the game's own until phase 5
                 const int page = items[g_hubRow].page;
-                if (page == kMap)
+                if (page == kMap && !mapReady()) // no picture: the game's own map
                 {
                     g_request = "tab:Map_t";
                     return false;
@@ -946,12 +837,6 @@ namespace menuscreen
         {
             const std::vector<std::string> names = settingsTabs();
             return g_page == kMods && g_tab == 0 ? "Mods" : g_page == kSettings && g_tab < int(names.size()) ? names[size_t(g_tab)] : "";
-        }
-
-        void soon(const char *what)
-        {
-            const Entering entering;
-            text(kFontBody, 29, box(kListX, kListTop, 1100, kRowH), rgb(kDim), what);
         }
 
         // the bar over Map, Brief and Stats
@@ -979,7 +864,7 @@ namespace menuscreen
             keycap(x + 22, 60, "E", "RB");
             if (nav.previous || nav.next)
                 to = kMap + (g_page - kMap + (nav.next ? 1 : 2)) % 3;
-            if (to == kMap) // until phase 5
+            if (to == kMap && !mapReady())
             {
                 g_request = "tab:Map_t";
                 return false;
@@ -1055,7 +940,16 @@ namespace menuscreen
         Nav keys = nav;
         const int before = g_page;
         const bool wasCapturing = capturing();
-        backdrop(window);
+        backdrop(window, g_page != kMap); // (the map's water is clear: the leaves would lie in it)
+        if (g_page == kMap)
+        {
+            const bool stay = mapPage(window, nav, g_lists.map, g_enter);
+            if (!mapBar(window, nav))
+                return false;
+            if (g_page == kMap && !stay)
+                go(kHub);
+            return true;
+        }
         switch (g_page)
         {
         case kSettings:
@@ -1117,16 +1011,13 @@ namespace menuscreen
                 return false;
             break;
         }
-        case kMap:
         case kBrief:
         case kStats:
             if (!mapBar(window, nav))
                 return false;
             if (g_page != before)
                 return true;
-            if (before == kMap)
-                soon(tr("O mapa entra na fase 5 do menu.", "The map comes with the menu's phase 5."));
-            else if (vcs::menu::ListSource *list = source())
+            if (vcs::menu::ListSource *list = source())
                 gameList(*list, keys);
             break;
         default: break;
@@ -1187,6 +1078,8 @@ namespace menuscreen
 
     std::string listText()
     {
+        if (g_page == kMap)
+            return mapList(g_lists.map);
         std::string out;
         if (vcs::menu::ListSource *list = source())
             for (const ListRow &row : list->rows())
@@ -1199,6 +1092,8 @@ namespace menuscreen
         std::string out = std::string("page=") + kPageIds[g_page];
         if (g_page == kHub)
             return out + " row=" + std::to_string(g_hubRow);
+        if (g_page == kMap)
+            return out + mapDescribe();
         const std::string page = settingsPage();
         if (vcs::menu::ListSource *source = menuscreen::source())
         {

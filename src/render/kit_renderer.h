@@ -35,10 +35,10 @@ namespace render
         std::unique_ptr<rhi::Pipeline> m_pipeline;
         std::unique_ptr<rhi::Sampler> m_sampler;
         std::unique_ptr<rhi::Buffer> m_constants, m_vertices, m_indices;
-        std::unique_ptr<rhi::Texture> m_glyphs, m_images;
+        std::unique_ptr<rhi::Texture> m_glyphs, m_images, m_map;
         size_t m_capacity = 0; // primitives
         uint32_t m_glyphGeneration = 0, m_imageGeneration = 0;
-        int m_glyphSize = 0;
+        int m_glyphSize = 0, m_mapSize = -1;
         uint64_t m_glyphVersion = 0;
         bool m_failed = false;
         std::vector<vcs::menu::KitInstance> m_expanded;

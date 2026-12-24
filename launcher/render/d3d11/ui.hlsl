@@ -24,6 +24,9 @@ cbuffer Frame : register(b0)
 
 Texture2D<float> glyph_atlas : register(t0);
 Texture2D<float4> image_atlas : register(t1);
+#ifdef VCS_GAME
+Texture2D<float4> map_picture : register(t2); // the menu's map, with its smaller copies
+#endif
 SamplerState atlas_sampler : register(s0);
 
 static const uint KIND_RECT = 0;
@@ -282,6 +285,8 @@ float4 shade(VSOut i)
 #ifdef VCS_GAME
         if (i.params.z > 0.0) // a distance field: its outline at alpha 0.5, z pixels from alpha 0 to 1
             tex = saturate((tex.a - 0.5) * i.params.z + 0.5);
+        else if (i.params.w > 0.0) // the map: the copy to read, from 1
+            tex = map_picture.SampleLevel(atlas_sampler, i.uv, i.params.w - 1.0);
 #endif
         float4 fill_pm = float4(tex.rgb * i.color0.rgb, tex.a) * i.color0.a;
         float4 border_pm = float4(i.border_color.rgb * i.border_color.a, i.border_color.a);

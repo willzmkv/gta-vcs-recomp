@@ -4,6 +4,7 @@
 #include "render/gs_shaders.h"
 #include "rhi/rhi.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 
@@ -103,6 +104,16 @@ namespace render
             m_images = device.createTexture(desc, has ? static_cast<const void *>(f.images) : &none);
             m_imageGeneration = f.imageGeneration;
         }
+        if (m_mapSize != f.mapSize)
+        {
+            const uint32_t none = 0;
+            const void *one = &none;
+            rhi::TextureDesc desc;
+            desc.width = desc.height = static_cast<uint32_t>(std::max(f.mapSize, 1));
+            desc.name = "menu map";
+            m_map = device.createTextureLevels(desc, f.mapSize ? f.mapLevels : &one, f.mapSize ? static_cast<uint32_t>(f.mapLevelCount) : 1u);
+            m_mapSize = f.mapSize;
+        }
 
         if (!m_vertices || !m_indices || m_capacity < f.count)
         {
@@ -119,7 +130,7 @@ namespace render
             // (static: a dynamic buffer's contents last one frame on D3D12 and Vulkan)
             m_indices = device.createBuffer({indices.size() * sizeof(uint32_t), rhi::BufferUsage::Index, false, "menu indices"}, indices.data());
         }
-        if (!m_glyphs || !m_images || !m_vertices || !m_indices)
+        if (!m_glyphs || !m_images || !m_map || !m_vertices || !m_indices)
             return false;
         m_expanded.resize(f.count * 4);
         for (size_t i = 0; i < f.count; ++i)
@@ -140,8 +151,10 @@ namespace render
         device.setConstants(0, *m_constants);
         device.setTexture(0, m_glyphs.get(), m_sampler.get());
         device.setTexture(1, m_images.get(), m_sampler.get());
+        device.setTexture(2, m_map.get(), m_sampler.get());
         device.drawIndexed(static_cast<uint32_t>(f.count * 6));
         device.setTexture(0, nullptr, nullptr);
         device.setTexture(1, nullptr, nullptr);
+        device.setTexture(2, nullptr, nullptr);
     }
 }

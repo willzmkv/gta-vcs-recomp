@@ -2075,6 +2075,35 @@ Found by inspecting `GTA3PS2.IMG` (`823` TXDs, `2,748` textures), inflated `MAIN
 - **RenderWare PS2 world draw state (`VcsWorld`, `s.mode == 3`):** On `GSNativeDraw::VcsWorld`, RenderWare PS2 keeps `ABE = 1` with `(A=0 Cs, B=1 Cd, D=1 Cd)` standard source-alpha/FIX blending (where `alpha = 128` produces an opaque surface) and `ATE = 1, ATST = 5 (GEQUAL), AREF = 8` active globally across terrain draws (`PS2X_HW_STOCHASTIC_LOG=1`). Therefore `executeDraw` checks `s.mode == 3u && s.tme && s.linear && (!s.abe || (s.ba == 0u && s.bb == 1u && s.bd == 1u)) && !s.texIsRt && !plainTexture && tex && s.wms == 0u && s.wmt == 0u && s.tw >= 32u && s.th >= 32u && (!s.ate || s.atst <= 1u || s.atst == 5u || s.atst == 6u) && texStochastic` before selecting `c.linearIipFgeAte[0] = 5` (`SAMPLE_MODE 7`).
 - **Deliot & Heitz shader (`gs_draw.hlsl` `sampleStochastic`):** Uses an equilateral simplex triangle grid (`3.464101615 = 2 * sqrt(3)` cells per texture repeat), 2D vertex hash (`sin(dot(...)) * 43758.5453`), quadratic barycentric weight sharpening (`w = w * w; w /= (w.x + w.y + w.z);`), and pre-offset screen derivatives (`ddx`/`ddy` fed into `tex.SampleGrad`) with either `m_anisoSampler[1][1]` (mipmapped) or `m_linearRepeat` (`m_anisotropy == 0`). Guarded by `graphics.stochastic` (`Default 0` Off / `Original (PS2)`) and `VCS_STOCHASTIC=0` / `PS2X_HW_STOCHASTIC=0`.
 
+### 6p2. The pause menu's map (2026-12-24, `src/game/vcs_map.cpp`, `tools/menu_map.py`)
+
+Read from the decompiled `FUN_00113418` (paints the marks), `FUN_00112498` (their names), `FUN_00118360` (empires),
+`FUN_00114C98` / `FUN_00114758` (world to map), then compared in the running game with the original page: the same marks in free
+roam, in an interior, on a mission and with a destination.
+
+- **Objects:** radar `*(0x48F548)` (r), the page's options `*(0x48F3D0)` (o), empires `*(0x48F050)` (e), HUD `*(0x48F374)`
+  (+0x242C: shown), zones `*(0x488C60)`.
+- **Marks:** 75 of 0x30 bytes at r+0x280: +0 colour (below 8 an index, else RGBA), +4 type (1 vehicle, 2 ped, 3 object, 4 place,
+  5 contact: not shown on a mission, `FUN_00255DA8`), +8 entity handle, +0x10 position, +0x20 flags (bit 0 hidden, 1 bright, 2 in
+  use, 3 short range, 4 not moved to an interior's door, 5-7 where shown: 2 or 3 on the map), +0x29 sprite, +0x2A use counter.
+  A mark's handle is its index | the counter << 16. Places with sprite 7 are never drawn. Byte `0x4CD121` or `0x6F4D14` == 1
+  hides all of them.
+- **Sprites:** 2 the centre, 3 north, 4 and 5 gun, 6 save, 7 property, 8 spray, 9 phone, 10 bomb, 11 clothes, 12 power-up, 13-20
+  multiplayer, 16 also the destination (painted red), 21-28 the player's arrow (up, then clockwise), 29 empire, 30 damaged, 31 being built,
+  32-34 attack waves, 35 F, 36 G, 37 L, 38 Lw, 39 Mw, 40 P, 41 R, 42 D, 43 stripes, 44 M, 45 U, 46 plane, 47 flag, 48 unique jump,
+  49 rampage, 50 balloon. Names: text `LG_nn` (the sprite; one less from 35 to 47). The pictures: `radar_*` and others in GAME.DTZ, 16x16.
+- **Interiors:** r+0x1AF0 the door outside (zero: not in one), r+0x1B00 the interior's origin (zero: the player's position). What
+  is shown is position + door - origin.
+- **Destination:** o+0x1C set, o+0x24 the mark's handle, o+0x44 x, y. `FUN_00115030`(r, position) adds the mark, -1 when all 75 are
+  used; `FUN_001153B0`(r, handle) removes it.
+- **Collectables:** o+0x6C the kind shown (-1 none, 0-2), o+0x54 per kind {text key, sprite}; r+0x1090 + kind * 800: up to 100 (x, y) as
+  floats, FLT_MAX ends them. A script command (`0x185350`) fills them; empty until then.
+- **Empires:** o+0x6D shown, only when `*(0x488060)` is not 0; count e+0xC, `*(e+0x10)` of 0x50 bytes: +0 owner, +4 business, +8 size, +0xC health
+  (of size + 1), +0x10 state (3 attacked, 5 being built), +0x1C damaged, +0x30 position; owner's colour e+0x120, gang e+0x144.
+- **Where the picture lies:** the 64 radar tiles are exactly the world from -2000 to 2000. The pause map's picture (`gta3_pause_map`) is not:
+  `u = x * 0.00027482 + 0.61511`, `v = 0.46507 - y * 0.00027482` (0..1), fitted on the roads of the two; fitted again on each quarter of the
+  city alone it does not move.
+
 ## 7. Textures: `.XTX`
 
 **Host replacement identity (2026-10-31).** PCSX2 packs match the GS texture as it is sampled, rather than the RAM

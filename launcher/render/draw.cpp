@@ -3,17 +3,34 @@
 #include "core/png.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace render
 {
     DrawList draw;
     ImageAtlas imageAtlas;
 
-    bool imagesInit(const std::filesystem::path &assetsDir, const std::filesystem::path &menuBackdrop)
+    namespace
     {
+        bool g_mapIcons = false;
+        constexpr int kMapIconLevels = 3; // 128, 64, 32 pixels
+
+        void mapIconAt(int number, int level, int &x, int &y) // in the game's atlas
+        {
+            static constexpr int kLeft[kMapIconLevels] = {1, 1, 540}, kTop[kMapIconLevels] = {906, 1822, 1822};
+            const int pitch = (kMapIconSize >> level) + 2;
+            x = kLeft[level] + number % kMapIconColumns * pitch;
+            y = kTop[level] + number / kMapIconColumns * pitch;
+        }
+    }
+
+    bool imagesInit(const std::filesystem::path &assetsDir, const std::filesystem::path &menuBackdrop, const std::filesystem::path &mapIcons)
+    {
+        const bool game = !mapIcons.empty();
         constexpr int kAtlasW = 2048;
-        constexpr int kAtlasH = 4096;
+        const int kAtlasH = game ? 2560 : 4096;
         imageAtlas.width = kAtlasW;
         imageAtlas.height = kAtlasH;
         imageAtlas.pixels.assign(static_cast<size_t>(kAtlasW) * static_cast<size_t>(kAtlasH) * 4, 0);
@@ -24,7 +41,10 @@ namespace render
             const char *filename;
             int dstX, dstY, dstW, dstH;
         };
-        const Slot slots[] = {
+        const std::vector<Slot> slots = game ? std::vector<Slot>{
+            {ImageId::MenuBackdrop, "menu_backdrop.png", 2, 2, 1600, 900},
+            {ImageId::GameLogo, "logo.png", 1100, 906, 730, 712},
+        } : std::vector<Slot>{
             {ImageId::Background, "fundo.png", 2, 2, 1920, 1326},
             {ImageId::GameLogo, "logo.png", 2, 1332, 730, 712},
             {ImageId::BrandLogo, "minha_logo.png", 738, 1332, 640, 280},
@@ -39,6 +59,7 @@ namespace render
             {ImageId::MenuBackdrop, "menu_backdrop.png", 2, 3030, 1600, 900},
         };
 
+        std::vector<uint8_t> icons;
         bool anyLoaded = false;
         for (const Slot &s : slots)
         {
@@ -87,6 +108,40 @@ namespace render
             e.aspect = srcH > 0 ? static_cast<float>(srcW) / static_cast<float>(srcH) : 1.0f;
             e.valid = true;
             anyLoaded = true;
+        }
+        g_mapIcons = false;
+        if (int w = 0, h = 0; game && core::readPng(mapIcons, w, h, icons) && w == kMapIconColumns * kMapIconSize && h == kMapIconRows * kMapIconSize)
+        {
+            // three sizes, each made from the one before it: premultiplied, a clear pixel around every icon
+            for (size_t i = 0; i < icons.size(); i += 4)
+                for (int c = 0; c < 3; ++c)
+                    icons[i + c] = static_cast<uint8_t>((icons[i + c] * icons[i + 3] + 127) / 255);
+            for (int level = 0; level < kMapIconLevels; ++level)
+            {
+                const int size = kMapIconSize >> level, pitch = w >> level;
+                if (level)
+                {
+                    std::vector<uint8_t> half(static_cast<size_t>(pitch) * static_cast<size_t>(h >> level) * 4);
+                    for (int y = 0; y < h >> level; ++y)
+                        for (int x = 0; x < pitch; ++x)
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                const uint8_t *p = &icons[(static_cast<size_t>(y) * 2 * pitch * 2 + x * 2) * 4 + c];
+                                half[(static_cast<size_t>(y) * pitch + x) * 4 + c] = static_cast<uint8_t>((p[0] + p[4] + p[pitch * 8] + p[pitch * 8 + 4] + 2) / 4);
+                            }
+                    icons.swap(half);
+                }
+                for (int n = 0; n < kMapIconColumns * kMapIconRows; ++n)
+                {
+                    int ax, ay;
+                    mapIconAt(n, level, ax, ay);
+                    for (int y = 0; y < size; ++y)
+                        std::memcpy(&imageAtlas.pixels[(static_cast<size_t>(ay + y) * kAtlasW + ax) * 4],
+                                    &icons[(static_cast<size_t>(n / kMapIconColumns * size + y) * pitch + n % kMapIconColumns * size) * 4],
+                                    static_cast<size_t>(size) * 4);
+                }
+            }
+            g_mapIcons = true;
         }
         ++imageAtlas.generation;
         return anyLoaded;
@@ -356,6 +411,37 @@ namespace render
             std::memcpy(i->uv, e.uv, sizeof(i->uv));
             i->color0 = faded(tint);
             i->params[2] = range * r.w / static_cast<float>(e.width);
+        }
+    }
+
+    void mapIcon(Rect r, int number, Color tint)
+    {
+        if (!g_mapIcons || number < 0 || number >= kMapIconColumns * kMapIconRows)
+            return;
+        int level = 0;
+        while (level + 1 < kMapIconLevels && static_cast<float>(kMapIconSize >> (level + 1)) >= r.w)
+            ++level;
+        if (Instance *i = add(kImage, r, 1))
+        {
+            int x, y;
+            mapIconAt(number, level, x, y);
+            const float size = static_cast<float>(kMapIconSize >> level), w = static_cast<float>(imageAtlas.width),
+                        h = static_cast<float>(imageAtlas.height);
+            const float uv[4] = {x / w, y / h, (x + size) / w, (y + size) / h};
+            std::memcpy(i->uv, uv, sizeof(uv));
+            i->color0 = faded(tint);
+        }
+    }
+
+    void mapPicture(Rect r, int pictureWidth)
+    {
+        if (r.w <= 0 || r.h <= 0)
+            return;
+        if (Instance *i = add(kImage, r, 1))
+        {
+            i->uv[2] = i->uv[3] = 1;
+            i->color0 = faded(0xFFFFFFFFu);
+            i->params[3] = 1 + std::max(0.0f, std::log2(static_cast<float>(pictureWidth) / r.w)); // the copy to read, from 1
         }
     }
 

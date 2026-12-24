@@ -6,6 +6,7 @@
 
 #include "menu/kit_frame.h"
 #include "menu/list.h"
+#include "menu/map.h"
 
 #include <filesystem>
 #include <string>
@@ -20,7 +21,10 @@ namespace vcs::menu
         float wheel = 0;              // notches, positive away from the user
         // held; the kit finds the presses and repeats them
         bool up = false, down = false, left = false, right = false, accept = false, back = false, previous = false,
-             next = false, clear = false, reset = false;
+             next = false, clear = false, reset = false, panel = false;
+        // the map: held, -1..1 (right, down; in); `stick`: up .. right above are the left stick's, which moves the map there
+        float panX = 0, panY = 0, zoom = 0;
+        bool stick = false;
         // while capturing(): the platform::Key pressed this frame (0: none), and whether anything at all is held
         int pressedKey = 0;
         bool anyHeld = false;
@@ -33,15 +37,17 @@ namespace vcs::menu
         std::filesystem::path launcher; // launcher/assets: the logo
         std::filesystem::path fonts;    // assets/fonts: Oswald and Inter
         std::filesystem::path palms;    // the player's disc's pause menu picture (tools/menu_art.py); may not exist
+        std::filesystem::path map, mapIcons; // the city and its icons (tools/menu_map.py); without them Map is the game's own
     };
     bool init(const Assets &assets, std::string &error); // at the first opening
     void shutdown();
     struct Lists // the pages the game gives
     {
         ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr, *brief = nullptr, *stats = nullptr;
+        MapSource *map = nullptr;
     };
     void setLists(const Lists &lists);
-    std::string listText(); // tests: the list shown, "label<tab>value" rows between " | "
+    std::string listText(); // tests: the list shown, "label<tab>value" rows between " | " (the map: its marks)
     bool portuguese(); // the menu's language
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...

@@ -1935,3 +1935,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in
   `menu_art/` beside `vcs.exe`: they are the game's art, so they are never committed or put in a release. Without them the
   menu has its plain gradient.
+- **The map is the player's texture pack's, or the disc's, as it is** (2026-12-24, the user's decision: a version redrawn from the radar's
+  tiles in the menu's own colours, with icons of our own, was refused outright). The build copies the pause map and the radar's icons
+  of the community's HD HUD pack out of the player's mods into `menu_art/` (`tools/menu_map.py`); what a pack does not have
+  comes from the disc: the radar's tiles, the 16x16 icons enlarged. Only the clear water shows the menu's ground. None of it is committed or released.
+- **The destination is set with the game's own routines** (2026-12-24), called at the frame kick like the ones behind Brief and Stats
+  (`vcs_guest_call.h`): the mark, its handle and the options are what the original page would have written, so the radar, the saves and
+  the original page agree. The original map is reached from the new menu only when there is no picture (a build without a disc).

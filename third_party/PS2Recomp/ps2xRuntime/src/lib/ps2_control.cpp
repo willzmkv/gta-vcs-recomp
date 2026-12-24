@@ -102,6 +102,7 @@ namespace ps2control
                 {"mousemiddle", platform::KEY_MOUSE_MIDDLE}, {"mouse4", platform::KEY_MOUSE_X1}, {"mouse5", platform::KEY_MOUSE_X2},
                 {"wheelup", platform::KEY_WHEEL_UP}, {"wheeldown", platform::KEY_WHEEL_DOWN},
                 {"rshift", platform::KEY_RIGHT_SHIFT}, {"rctrl", platform::KEY_RIGHT_CONTROL}, {"kpenter", platform::KEY_KP_ENTER},
+                {"pageup", platform::KEY_PAGE_UP}, {"pagedown", platform::KEY_PAGE_DOWN}, // [gta-recomp] the menu's map
             };
             for (const Named &n : named)
                 if (name == n.name)

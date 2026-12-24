@@ -32,6 +32,9 @@ namespace vcs::menu
         const uint8_t *images = nullptr;
         int imageWidth = 0, imageHeight = 0;
         uint32_t imageGeneration = 0;
+        // the map, square, the same format, each copy half the one before; none until it is read
+        const void *const *mapLevels = nullptr;
+        int mapSize = 0, mapLevelCount = 0;
         float blur = 0; // the game behind the menu: 0 sharp .. 1 blurred (between: coming in or going)
     };
 }
