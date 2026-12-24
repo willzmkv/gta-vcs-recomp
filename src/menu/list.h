@@ -17,11 +17,20 @@ namespace vcs::menu
             Choice, // `value` between arrows
             Opens,  // another page
             Key,    // `value`: the key's name; bind() gives it another
+            Info,   // to read: a long label ends before `value`
+            Heading,
         };
         std::string section, label;
         Kind kind = Action;
         std::string value, help;
         bool enabled = true;
+    };
+
+    struct ListFact // beside the list, in place of the row's help
+    {
+        std::string title, text;
+        bool big = false;
+        float part = -1; // 0..1: a bar under it
     };
 
     class ListSource
@@ -39,6 +48,9 @@ namespace vcs::menu
         virtual bool back() { return false; } // to the page before; false: this was the first
         // Something of the game's runs meanwhile (a save): the page waits, nothing is pressed and the menu stays.
         virtual bool busy() { return false; }
+        virtual bool waiting() { return false; } // no rows yet
+        virtual std::string nothing() { return ""; } // what a page without rows says
+        virtual std::vector<ListFact> facts(int /*row*/) { return {}; }
         virtual bool finished() { return false; } // the menu closes: the game goes on (a load)
     };
 }

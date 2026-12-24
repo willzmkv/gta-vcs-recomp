@@ -3,6 +3,7 @@
 
 #include "game/vcs_frontend.h"
 #include "game/vcs_modsettings.h"
+#include "game/vcs_records.h"
 #include "game/vcs_saves.h"
 #include "game/vcs_trainer.h"
 #include "menu/menu.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -310,6 +312,77 @@ namespace ui
             std::array<vcs::saves::Slot, 8> m_slots;
         };
 
+        class Records : public vcs::menu::ListSource // read by the game when the page opens; it stands still meanwhile
+        {
+        public:
+            void opened() override
+            {
+                m_shown.reset();
+                vcs::records::ask(vcs::menu::portuguese());
+            }
+            std::string title() override { return ""; }
+            bool waiting() override
+            {
+                if (!m_shown)
+                    m_shown = vcs::records::snapshot();
+                return !m_shown;
+            }
+            bool select(int) override { return false; }
+            void change(int, int) override {}
+
+        protected:
+            std::shared_ptr<const vcs::records::Snapshot> m_shown;
+        };
+
+        class Brief final : public Records
+        {
+        public:
+            std::vector<ListRow> rows() override
+            {
+                std::vector<ListRow> out;
+                if (!waiting())
+                    for (std::string s : m_shown->messages)
+                    {
+                        std::replace(s.begin(), s.end(), '\n', ' ');
+                        out.push_back({"", s, ListRow::Info});
+                    }
+                return out;
+            }
+            std::string nothing() override
+            {
+                return text("Nenhuma mensagem ainda. O que os personagens dizem nas missões aparece aqui.",
+                            "No messages yet. What is said in the missions shows up here.");
+            }
+            std::vector<vcs::menu::ListFact> facts(int row) override
+            {
+                if (waiting() || row >= int(m_shown->messages.size()))
+                    return {};
+                return {{row ? text("MENSAGEM ANTERIOR", "EARLIER MESSAGE") : text("ÚLTIMA MENSAGEM", "LAST MESSAGE"), m_shown->messages[size_t(row)]}};
+            }
+        };
+
+        class Stats final : public Records
+        {
+        public:
+            std::vector<ListRow> rows() override
+            {
+                std::vector<ListRow> out;
+                if (!waiting())
+                    for (const vcs::records::Stat &s : m_shown->stats)
+                        out.push_back({"", (s.under ? "     " : "") + s.name, s.value.empty() ? ListRow::Heading : ListRow::Info, s.value});
+                return out;
+            }
+            std::vector<vcs::menu::ListFact> facts(int) override
+            {
+                if (waiting())
+                    return {};
+                char percent[16];
+                std::snprintf(percent, sizeof percent, "%.1f%%", m_shown->complete);
+                return {{text("JOGO COMPLETO", "GAME COMPLETED"), percent, true, m_shown->complete / 100},
+                        {text("CLASSIFICAÇÃO CRIMINAL", "CRIMINAL RATING"), m_shown->rating, true}};
+            }
+        };
+
         class Quit final : public vcs::menu::ListSource
         {
         public:
@@ -343,6 +416,16 @@ namespace ui
     vcs::menu::ListSource &gameList()
     {
         static GameFiles list;
+        return list;
+    }
+    vcs::menu::ListSource &briefList()
+    {
+        static Brief list;
+        return list;
+    }
+    vcs::menu::ListSource &statsList()
+    {
+        static Stats list;
         return list;
     }
     vcs::menu::ListSource &quitList()

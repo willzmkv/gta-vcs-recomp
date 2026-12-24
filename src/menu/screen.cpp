@@ -82,6 +82,7 @@ namespace menuscreen
         vcs::menu::ListSource *source() // of the page shown; null: not a list of the game's
         {
             return g_page == kTrainer ? g_lists.trainer : g_page == kGame ? g_lists.game : g_page == kQuit ? g_lists.quit
+                   : g_page == kBrief ? g_lists.brief : g_page == kStats ? g_lists.stats
                    : g_page == kMods && g_tab ? g_lists.modSettings : nullptr;
         }
         std::string g_request;              // takeRequest
@@ -294,6 +295,27 @@ namespace menuscreen
             const float h = ui::paragraph(kFontBody, u(28), box(1180, 280, 690, 520), rgb(kDim), help, 1.32f);
             if (!g_refusal.empty())
                 ui::paragraph(kFontBody, u(28), {ux(1180), uy(280) + h + u(24), u(690), u(200)}, rgb(kPinkHi), g_refusal, 1.32f);
+        }
+
+        void factsColumn(const std::vector<vcs::menu::ListFact> &facts)
+        {
+            float y = 194;
+            for (const vcs::menu::ListFact &f : facts)
+            {
+                text(kFontDisplay, 34, box(1180, y, 690, 52), rgb(kWhite), f.title);
+                gradient(box(1180, y + 62, 690, 3), rgb(kPink), rgb(kPink, 0), {}, Gradient::Horizontal);
+                y += 86;
+                y += f.big ? ui::paragraph(kFontDisplay, u(64), box(1180, y, 690, 240), rgb(kPinkHi), f.text, 1.15f) / g_unit + 10
+                           : ui::paragraph(kFontBody, u(30), box(1180, y, 690, 520), rgb(kWhite), f.text, 1.4f) / g_unit;
+                if (f.part >= 0)
+                {
+                    rect(box(1180, y + 8, 690, 8), rgb(kWhite, 40), Corners(u(4)));
+                    if (f.part > 0)
+                        rect(box(1180, y + 8, std::max(8.0f, 690 * std::min(f.part, 1.0f)), 8), rgb(kPink), Corners(u(4)));
+                    y += 24;
+                }
+                y += 56;
+            }
         }
 
         // ---- the settings -------------------------------------------------------------------------------------------
@@ -724,7 +746,11 @@ namespace menuscreen
             const float right = kListX + kListW - 18, cy = uy(y + kRowH * 0.5f);
             const core::Color ink = rgb(selected ? kInk : kWhite);
             pushOpacity(row.enabled ? 1.0f : 0.45f);
-            text(kFontBody, 29, box(kListX + 18, y, row.kind == ListRow::Action && row.value.empty() ? kListW - 60 : kListW * 0.58f, kRowH), ink, row.label);
+            if (row.kind == ListRow::Heading)
+                return text(kFontDisplay, 30, box(kListX + 18, y, kListW - 60, kRowH), selected ? ink : rgb(kPink), upper(row.label)), popOpacity();
+            const float room = row.kind == ListRow::Info ? kListW - 60 - (row.value.empty() ? 0 : width(kFontBody, 27, row.value))
+                               : row.kind == ListRow::Action && row.value.empty() ? kListW - 60 : kListW * 0.58f;
+            text(kFontBody, 29, box(kListX + 18, y, room, kRowH), ink, row.label);
             switch (row.kind)
             {
             case ListRow::On:
@@ -735,6 +761,8 @@ namespace menuscreen
                 text(kFontBody, 27, box(right - 58 - 420, y, 420, kRowH), ink, row.value, ui::Align::Right);
                 break;
             case ListRow::Opens: chevron(right - 4, cy, true, ink); break;
+            case ListRow::Info: text(kFontBody, 27, box(right - 600, y, 600, kRowH), ink, row.value, ui::Align::Right); break;
+            case ListRow::Heading: break;
             case ListRow::Key: keySlot(right, y, row.value, g_capture == "#" + std::to_string(index), selected, selected); break;
             case ListRow::Action: text(kFontBody, 26, box(right - 360, y, 360, kRowH), selected ? rgb(kInk, 190) : rgb(kMuted), row.value, ui::Align::Right); break;
             }
@@ -753,7 +781,12 @@ namespace menuscreen
                 turnPage(source.row());
             if (rows.empty())
             {
-                nothingHere();
+                if (source.waiting())
+                    return true;
+                if (const std::string why = source.nothing(); !why.empty())
+                    ui::paragraph(kFontBody, u(28), box(kListX, kListTop + 20, 900, 200), rgb(kDim), why, 1.32f);
+                else
+                    nothingHere();
                 return true;
             }
             auto section = [&](int i) -> const std::string & { return rows[size_t(i)].section; };
@@ -791,7 +824,10 @@ namespace menuscreen
                 else
                     chosen = i;
             });
-            helpColumn(rows[size_t(g_row)].label, rows[size_t(g_row)].help);
+            if (const std::vector<vcs::menu::ListFact> facts = source.facts(g_row); !facts.empty())
+                factsColumn(facts);
+            else
+                helpColumn(rows[size_t(g_row)].label, rows[size_t(g_row)].help);
             if (changed >= 0 && rows[size_t(changed)].enabled)
                 source.change(changed, way);
             if (chosen < 0 || !rows[size_t(chosen)].enabled)
@@ -908,7 +944,7 @@ namespace menuscreen
         }
 
         // the bar over Map, Brief and Stats
-        void mapBar(Rect window, const Nav &nav)
+        bool mapBar(Rect window, const Nav &nav) // false: to the game's own map
         {
             rect({window.x, window.y, window.w, uy(116) - window.y}, rgb(kBar, 225));
             const char *names[] = {tr("MAPA", "MAP"), tr("RESUMO", "BRIEF"), tr("PROGRESSO", "PROGRESS")};
@@ -916,6 +952,7 @@ namespace menuscreen
             for (int i = 0; i < 3; ++i)
                 total += (w[i] = width(kFontDisplay, 36, names[i])) + (i ? 46 : 0);
             float x = 960 - total * 0.5f;
+            int to = -1;
             keycap(x - 38, 60, "Q", "LB");
             for (int i = 0; i < 3; ++i)
             {
@@ -925,12 +962,20 @@ namespace menuscreen
                 if (on)
                     rect(box(x + w[i] * 0.12f, 88, w[i] * 0.76f, 3), rgb(kPink));
                 if (clicked(r) && !on)
-                    go(kMap + i);
+                    to = kMap + i;
                 x += w[i] + 46;
             }
             keycap(x + 22, 60, "E", "RB");
             if (nav.previous || nav.next)
-                go(kMap + (g_page - kMap + (nav.next ? 1 : 2)) % 3);
+                to = kMap + (g_page - kMap + (nav.next ? 1 : 2)) % 3;
+            if (to == kMap) // until phase 5
+            {
+                g_request = "tab:Map_t";
+                return false;
+            }
+            if (to >= 0)
+                go(to);
+            return true;
         }
     }
 
@@ -1048,9 +1093,14 @@ namespace menuscreen
         case kMap:
         case kBrief:
         case kStats:
-            mapBar(window, nav);
-            soon(shown == kMap ? tr("O mapa entra na fase 5 do menu.", "The map comes with the menu's phase 5.")
-                               : tr("Esta página entra na fase 4 do menu.", "This page comes with the menu's phase 4."));
+            if (!mapBar(window, nav))
+                return false;
+            if (g_page != shown)
+                return true;
+            if (shown == kMap)
+                soon(tr("O mapa entra na fase 5 do menu.", "The map comes with the menu's phase 5."));
+            else if (vcs::menu::ListSource *list = source())
+                gameList(*list, keys);
             break;
         default: break;
         }
@@ -1106,6 +1156,15 @@ namespace menuscreen
                 go(kHub);
         }
         return true;
+    }
+
+    std::string listText()
+    {
+        std::string out;
+        if (vcs::menu::ListSource *list = source())
+            for (const ListRow &row : list->rows())
+                out += (out.empty() ? "" : " | ") + row.label + "\t" + row.value;
+        return out;
     }
 
     std::string describe()

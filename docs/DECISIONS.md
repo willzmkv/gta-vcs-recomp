@@ -1922,6 +1922,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   by its items' names (`vcs::frontend::startErrand`): the new menu only chooses, and reads the slots from the card's folder. No card
   code of our own, so no new way to lose a save. A page it does not know is left without a Yes, and it never formats.
   Saving works anywhere on foot outside missions, not only at a safehouse's bed; the saved game starts at the last safehouse, as ever.
+- **Brief and Stats are written by the game** (2026-12-23): `vcs_records.cpp` calls the routines behind the original pages at the frame kick
+  (`vcs_hook::callGuest`, rule 2's conditions: they look texts up and print numbers, no blocking call when the text object exists,
+  which is checked; `CheckpointDefer` around each call; the context restored after it, or the frame kick left at once when the
+  game is stopping). Values, language and which lines exist are therefore the original's; a port of 130 cases would have to be proven.
 - **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
   `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in

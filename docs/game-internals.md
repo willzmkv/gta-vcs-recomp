@@ -1881,6 +1881,17 @@ ACTIVATE_SAVE_MENU -> SURE_SAVE_GAME_PAGE -> SAVE_GAME_SLOT_PAGE -> YESNO_SAVE_G
 failure alike). Failures: DELETE_FAILED, SAVE_ / DELETE_ / LOAD_NOCARD (`OK`), FAIL_LOAD_GAME_PAGE (`Ok`); also
 YESNO_FORMAT_GAME_PAGE and SAVE_CHEAT_WARN (`OK`); the ..._PROCESS pages have no items to press.
 
+**What Brief and Stats list (2026-12-23, `src/game/vcs_records.cpp`; `eedecomp.py` of each).** Both are the scroll list class: +0xE0 what
+it lists (1 the statistics' names, 2 their values, 3 the previous briefs), +0xF4 how many lines, `FUN_001574e0(item, line)` one line's text.
+- `FUN_0028b2c0(line)` writes a statistic's name to `0x4FF3C8` and its value to `0x4FF5C8` (UTF-16, 256 each); past the last line
+  it returns their number. About 50 lines are always there (days, kills, distances: `0x4CD104`-`0x4CD4B8`), the others only
+  once there is something in them (races `0x741A70`.. with lap times `0x741AA0`.., best times `0x4CD210`.. in seconds, 0x7FFFFFFF: none).
+  A heading has no value; the best stunt's name and value are two lines; what belongs to a heading starts with spaces.
+- The previous briefs: 20 of 8 words at `0x72CB70`, **the newest first** (`FUN_003af768` adds, `FUN_003af980` empties), a null text
+  ends them: text, six numbers for its `~1~`s (-1: none), a string for its `~a~`. The list's line 0 is the oldest.
+- The criminal rating: `FUN_0028b0d0` the number, `FUN_0028a6b0` the text key for it (`RATNG1`..`57`, 8 bytes each at `0x4B0DC0`).
+- `FUN_003fb1a8(object, key)` finds a text (`0x48A2A0` the object; these routines make one when it is null - not to be left to them).
+
 **The pause menu's pictures (2026-12-23).** They are one texture dictionary (`xet`, the format `tools/txd2xtx.py` reads), stored
 compressed inside the already compressed image: `PS2/GAME.DTZ` is a zlib stream (6,591,952 bytes inflated), and at 0x581330 of
 that image a second zlib stream inflates to the dictionary's 0x97BCC bytes. The game inflates it each time the menu opens

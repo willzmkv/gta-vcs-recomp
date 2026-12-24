@@ -146,6 +146,11 @@ namespace ui
                 reply("ok " + g_state);
                 return;
             }
+            if (args == "rows")
+            {
+                reply("ok " + vcs::menu::listText());
+                return;
+            }
             if (args.rfind("mouse ", 0) == 0)
             {
                 // (commands run on the main thread, as drawGlobalMenu)
@@ -223,7 +228,7 @@ namespace ui
             std::string error;
             if (vcs::menu::init(assets(), error))
             {
-                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList()});
+                vcs::menu::setLists({&trainerList(), &modSettingsList(), &gameList(), &quitList(), &briefList(), &statsList()});
                 vcs::menu::open(page);
             }
             else

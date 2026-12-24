@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 class PS2Runtime;
 
@@ -21,4 +22,7 @@ namespace vcs::prompts
     // Game thread, at the frame kick: the glyph set for the device, the font's glyph table, this frame's glyphs to the
     // renderer.
     void onFrameKick(uint8_t *rdram);
+    // The name of the control a `~c~` token of the game's text stands for (the original X, O, T, S or one of ours), as the
+    // glyph set shown has it: "E", "LB", "L1". Empty: no control's (a colour).
+    std::string controlName(char16_t token, bool portuguese);
 }

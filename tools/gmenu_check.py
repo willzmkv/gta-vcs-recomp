@@ -10,7 +10,8 @@ Pictures of every page go to OUT/<renderer>/ - two of the first page, seconds ap
 show in the second one only. One more run ("pause", skipped with --boot) checks the menu in the pause menu's place: Escape,
 Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own map through it; and one ("pages") the keys bound and
 cleared, a page reset, the trainer's rows and a script mod's settings; a third ("saves"), on a copy of the card, saves, replaces, deletes and
-loads a game, starts a new one and quits. --boot: over the loading screens, without waiting for the card's game. Default OUT:
+loads a game, starts a new one and quits; a fourth ("records") reads Brief and Stats against the game's memory and its own pages.
+--boot: over the loading screens, without waiting for the card's game. Default OUT:
 build/gmenu_check. Exit code 0 = pass.
 """
 import argparse
@@ -18,6 +19,7 @@ import array
 import math
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -606,6 +608,149 @@ def run_saves(out, port, results):
     results["saves"] = checks
 
 
+def run_records(out, port, results):
+    checks = []
+    folder = os.path.join(out, "records")
+    os.makedirs(folder, exist_ok=True)
+
+    def check(name, ok, detail=""):
+        checks.append((name, bool(ok), str(detail)))
+
+    g = None
+    try:
+        g = rig.Game.start(save=rig.default_save(), name="gmenu_records", port=port,
+                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_MENU_LANG": "en", "VCS_PROMPTS": "4",
+                                "PS2X_HIDDEN_WINDOW": "1280x720", "PS2X_CAPTURE_SIZE": "1280x720"})
+        g.wait_ingame()
+
+        def shot(name):
+            time.sleep(0.4)
+            g.cmd("screenshot " + os.path.abspath(os.path.join(folder, name + ".png")))
+
+        def page(name):
+            g.cmd("gmenu " + name)
+            time.sleep(0.8)
+            text = g.cmd("gmenu rows").removeprefix("ok").strip(" \n")
+            return [tuple(r.split("\t")) for r in text.split(" | ")] if text else []
+
+        def words(a):  # the game's UTF-16 at a
+            raw = g.peek(a, 512).decode("utf-16-le", "replace")
+            return raw.split("\0")[0]
+
+        def poke(a, *values):
+            g.cmd("poke 0x%x %s" % (a, struct.pack("<%dI" % len(values), *values).hex()))
+
+        messages = 0x72CB70
+        poke(messages, 0)
+        rows = page("brief")
+        check("no messages", rows == [] and state(g).get("page") == "brief", (rows, state(g)))
+        shot("1_brief_empty")
+        g.cmd("gmenu close")
+        time.sleep(0.5)
+
+        # a message of each sort from the game's own texts
+        table = g.u32(0x48A2A0)
+        entries, count = g.u32(table), g.u32(table + 4)
+        raw = b"".join(g.peek(entries + i, min(4096, count * 12 - i)) for i in range(0, count * 12, 4096))
+        found, longest = {}, (0, 0)
+        for i in range(0, count, 3 if count > 6000 else 1):
+            a = struct.unpack_from("<I", raw, i * 12)[0]
+            t = words(a)
+            n = len(re.sub("~.~", "", t))
+            if "~1~" in t and "~k~" not in t and n < 100:
+                found.setdefault("number", (a, t))
+            if "~k~" in t and "~1~" not in t and n < 150:
+                found.setdefault("control", (a, t))
+            if "~a~" in t:
+                found.setdefault("string", (a, t))
+            if longest[0] < n < 230 and "~k~" not in t:
+                longest = (n, a, t)
+            if len(found) == 3 and i > 900:
+                break
+        none = 0xFFFFFFFF
+        put = [(longest[1],) + (none,) * 6 + (0,), (found["number"][0], 4321) + (none,) * 5 + (0,),
+               (found["control"][0],) + (none,) * 6 + (0,)]
+        if "string" in found:
+            put.append((found["string"][0],) + (none,) * 6 + (longest[1],))
+        for i, m in enumerate(put):
+            poke(messages + 32 * i, *m)
+        poke(messages + 32 * len(put), 0)
+        rows = page("brief")
+        plain = re.sub("~n~", " ", longest[2])
+        plain = re.sub("~.~", "", plain).strip()
+        check("the newest message first, whole", len(rows) == len(put) and rows[0][0] == plain, (rows, plain))
+        check("a number in a message", len(rows) > 1 and "4321" in rows[1][0] and "~" not in rows[1][0], (rows[1:2], found["number"][1]))
+        check("a control's name in a message", len(rows) > 2 and re.search(r"\[\w[^\]]*\]", rows[2][0]) and "~" not in rows[2][0],
+              (rows[2:3], found["control"][1]))
+        if "string" in found:
+            check("a text in a message", len(rows) > 3 and plain[:20] in rows[3][0], (rows[3:4], found["string"][1]))
+        shot("2_brief")
+        g.cmd("press e")
+        time.sleep(0.8)
+        check("E goes on to the progress", state(g).get("page") == "stats", state(g))
+
+        rows = page("stats")
+        shot("3_stats")
+        first = len(rows)
+        g.cmd("gmenu close")
+        time.sleep(0.5)
+        # two of the best times and one race: lines the game shows once there is something in them
+        old = g.u32(0x4CD288)
+        poke(0x4CD288, 83)
+        poke(0x741A70, 65)
+        poke(0x741AA0, 130)
+        rows = page("stats")
+        values = [v for _, v in rows]
+        check("a time and a race show up", len(rows) > first + 2 and any("1:23" in v for v in values) and any("1:05" in v for v in values)
+              and any("2:10" in v for v in values), (first, len(rows), values[-20:]))
+        total = g.peekf(0x4CD190, 1)[0]
+        percent = g.peekf(0x4CD18C, 1)[0] * 100 / total
+        shown = float(rows[0][1].rstrip("%"))
+        check("the percentage", abs(shown - percent) < 0.06, (shown, percent))
+        check("the missions passed and the days", rows[1][1] == str(g.u32(0x4CD1B8)) and rows[4][1] == str(g.u32(0x4CD354)), rows[:6])
+        check("no empty or unread line", all(n.strip() and "~" not in n + v for n, v in rows), [r for r in rows if not r[0].strip()])
+        for _ in range(12):  # (round to the end)
+            g.cmd("press up")
+            time.sleep(0.12)
+        shot("4_stats_more")
+        g.cmd("gmenu close")
+        time.sleep(0.6)
+        clock = g.u32(0x4CD104)
+        time.sleep(1)
+        check("the game goes on", g.u32(0x4CD104) > clock)
+
+        # the game's own page: as many lines (the best stunt's name and value are one of ours), and it still works
+        g.cmd("gmenu")
+        time.sleep(0.8)
+        g.cmd("press return")  # the hub's Map
+        time.sleep(1.5)
+        g.cmd("press f")  # to the tabs
+        time.sleep(1)
+        for _ in range(3):
+            g.cmd("press right")
+            time.sleep(1)
+        now = g.cmd("menustate")
+        lines = 0
+        pages = g.u32(0x729484)
+        stats = g.u32(pages + 4 * 3)
+        for item in struct.unpack("<8I", g.peek(g.u32(stats + 0x2C), 32)):
+            if 0x100000 < item < 0x2000000 and g.peek(g.u32(item), 19) == b"Stats_Scroll_Titles":
+                lines = g.u32(item + 0xF4)
+        check("as many lines as the game's page", "page=STATS_PAGE" in now and
+              lines == len(rows) + 1, (now, lines, len(rows)))
+        g.cmd("press return")
+        time.sleep(6)
+        shot("5_original_stats")
+        poke(0x4CD288, old)
+        check("still running", g.alive())
+    except Exception as e:  # noqa: BLE001
+        check("run", False, repr(e))
+    finally:
+        if g and g.alive():
+            g.quit()
+    results["records"] = checks
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "build", "gmenu_check"))
@@ -620,7 +765,7 @@ def main():
         threads.append(t)
         time.sleep(1)
     if not a.boot:
-        for k, part in enumerate((run_pause, run_pages, run_saves)):
+        for k, part in enumerate((run_pause, run_pages, run_saves, run_records)):
             t = threading.Thread(target=part, args=(a.out, a.port + 9 + k, results))
             t.start()
             threads.append(t)

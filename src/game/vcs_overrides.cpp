@@ -49,6 +49,7 @@
 #include "game/vcs_memory.h"
 #include "game/vcs_physics_timing.h"
 #include "game/vcs_prompts.h"
+#include "game/vcs_records.h"
 #include "game/vcs_renderer_native.h"
 #include "game/vcs_rsl_native.h"
 #include "game/vcs_rsl_render_native.h"
@@ -2030,6 +2031,8 @@ namespace
         vcs::onFrameKick();                         // the HUD context ends (game/vcs_hud.h)
         vcs::frontend::onFrameKick();               // the pause menu's drawing is over (game/vcs_frontend.h)
         vcs::prompts::onFrameKick(rdram);           // the button prompts' glyphs to the renderer (game/vcs_prompts.h)
+        if (!vcs::records::onFrameKick(rdram, ctx, runtime)) // the global menu's Brief and Stats (game/vcs_records.h)
+            return;
         vcs::rsltrace::onFrameKick(rdram);          // VCS_TRACE_RSL (debug/rsl_trace.h)
         vcs::rslshadow::onFrameKick(rdram);         // VCS_RSL_SHADOW (debug/rsl_shadow.h)
         vcs::rslworld::onFrameKick();               // world / model draws from RSL calls (game/vcs_rsl_world.h)

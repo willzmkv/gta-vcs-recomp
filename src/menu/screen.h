@@ -22,6 +22,7 @@ namespace menuscreen
     float blur(); // how much of the game shows blurred behind (KitFrame::blur)
     void setLists(const vcs::menu::Lists &lists);
     bool portuguese();
+    std::string listText();
     bool busy();
     bool capturing();
     std::string takeRequest(); // menu.h

@@ -2017,6 +2017,65 @@ namespace vcs::prompts
         }).detach();
     }
 
+    std::string controlName(char16_t token, bool portuguese)
+    {
+        int ctx = Foot, ctl = -1, set = g_shownSet.load(std::memory_order_relaxed);
+        if (token >= kTokenBase && token < kTokenBase + 0x40 * kCtxCount)
+        {
+            ctx = (token - kTokenBase) >> 6;
+            ctl = (token - kTokenBase) & 0x3F;
+        }
+        else
+        {
+            for (int k = Cross; k <= Square; ++k)
+                if (token == static_cast<char16_t>(kCtlNames[k][0]))
+                    ctl = k;
+            set = set == Original ? PlayStation : set;
+        }
+        if (ctl < 0 || ctl >= kCtlCount)
+            return "";
+        const std::string spec = specFor(set, ctx, ctl);
+        std::string out;
+        if (spec.rfind("keys:", 0) == 0)
+        {
+            for (size_t at = 5; at < spec.size();)
+            {
+                const size_t end = std::min(spec.find(',', at), spec.size());
+                const char *name = platform::keyName(std::atoi(spec.substr(at, end - at).c_str()));
+                out += (out.empty() ? "" : " / ") + std::string(name ? name : "");
+                at = end + 1;
+            }
+            return out;
+        }
+        const size_t colon = spec.rfind(':');
+        const std::string family = spec.substr(4, colon - 4), button = spec.substr(colon + 1);
+        const int f = family == "ps" ? 0 : family == "switch" ? 2 : 1;
+        static const struct
+        {
+            const char *button, *names[3]; // PlayStation, Xbox, Switch
+        } kNames[] = {{"south", {"X", "A", "B"}},           {"east", {"O", "B", "A"}},      {"west", {nullptr, "X", "Y"}},
+                      {"north", {nullptr, "Y", "X"}},       {"lb", {"L1", "LB", "L"}},      {"rb", {"R1", "RB", "R"}},
+                      {"lt", {"L2", "LT", "ZL"}},           {"rt", {"R2", "RT", "ZR"}},     {"ls", {"L3", "LS", "LS"}},
+                      {"rs", {"R3", "RS", "RS"}},           {"back", {"Select", "View", "-"}}, {"start", {"Start", "Menu", "+"}}};
+        for (const auto &n : kNames)
+            if (button == n.button)
+                return n.names[f] ? n.names[f] : button == "west" ? (portuguese ? "Quadrado" : "Square") : (portuguese ? "Triângulo" : "Triangle");
+        // the D-pad and the sticks, with the way they are pushed
+        const size_t under = button.find('_');
+        const std::string what = button.substr(0, under), way = under == std::string::npos ? "" : button.substr(under + 1);
+        out = what == "dpad" ? (portuguese ? "Direcional" : "D-pad")
+              : what == "lstick" ? (portuguese ? "Analógico esquerdo" : "Left stick")
+                                 : (portuguese ? "Analógico direito" : "Right stick");
+        static const struct
+        {
+            const char *way, *pt, *en;
+        } kWays[] = {{"u", "cima", "up"}, {"d", "baixo", "down"}, {"l", "esquerda", "left"}, {"r", "direita", "right"}};
+        for (const auto &w : kWays)
+            if (way == w.way)
+                out += std::string(portuguese ? " para " : " ") + (portuguese ? w.pt : w.en);
+        return out;
+    }
+
     void onFrameKick(uint8_t *rdram)
     {
         if (!g_installed)

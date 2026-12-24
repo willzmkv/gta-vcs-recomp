@@ -38,9 +38,10 @@ namespace vcs::menu
     void shutdown();
     struct Lists // the pages the game gives
     {
-        ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr;
+        ListSource *trainer = nullptr, *modSettings = nullptr, *game = nullptr, *quit = nullptr, *brief = nullptr, *stats = nullptr;
     };
     void setLists(const Lists &lists);
+    std::string listText(); // tests: the list shown, "label<tab>value" rows between " | "
     bool portuguese(); // the menu's language
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...

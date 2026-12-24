@@ -118,6 +118,7 @@ namespace vcs::menu
     bool busy() { return g_open && menuscreen::busy(); }
     void setLists(const Lists &lists) { menuscreen::setLists(lists); }
     bool portuguese() { return menuscreen::portuguese(); }
+    std::string listText() { return menuscreen::listText(); }
     std::string takeRequest() { return menuscreen::takeRequest(); }
     std::string describe() { return g_open ? menuscreen::describe() : "closed"; }
 
