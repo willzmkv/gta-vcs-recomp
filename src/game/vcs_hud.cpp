@@ -529,4 +529,14 @@ namespace vcs
                 runtime.replaceFunction(g_markers[i].address, markers[i]);
         }
     }
+
+    bool isInMenu()
+    {
+        return g_inMenu;
+    }
+
+    bool isInLoading()
+    {
+        return g_inLoading;
+    }
 }

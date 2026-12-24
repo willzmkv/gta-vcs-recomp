@@ -144,6 +144,10 @@ namespace vcs::distant
         thread_local const FrameGroups::Group *t_group = nullptr;
 
         uint8_t *g_rdram = nullptr;
+        uint8_t rd8(uint32_t a)
+        {
+            return g_rdram[a & PS2_RAM_MASK];
+        }
         uint32_t rd32(uint32_t a)
         {
             uint32_t v;
@@ -384,6 +388,17 @@ namespace vcs::distant
             return entity >= entries && entity < entries + size * entrySize && (entity - entries) % entrySize == 0u;
         }
         bool isVehicle(uint32_t entity) { return inPool(kVehiclePool, kVehicleSize, entity); }
+        uint32_t getVehicleFromAddress(uint32_t addr)
+        {
+            const uint32_t pool = rd32(kVehiclePool);
+            if (!pool)
+                return 0u;
+            const uint32_t entries = rd32(pool), size = rd32(pool + 8u);
+            if (addr < entries || addr >= entries + size * kVehicleSize)
+                return 0u;
+            const uint32_t idx = (addr - entries) / kVehicleSize;
+            return entries + idx * kVehicleSize;
+        }
         bool isRandomPed(uint32_t entity) { return inPool(kPedPool, kPedSize, entity) && rd32(entity + 0x5Cu) == kRandomPedVtable; }
         bool pedMoving(uint32_t ped)
         {
@@ -546,6 +561,62 @@ namespace vcs::distant
             {
                 g_statCoronaCalls.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t id = GPR_U32(ctx, 4);
+
+                // 1. Headlight beam slots (CShadows::RenderHeadLightBeams passes slot pointer as id)
+                if (id >= 0x0051E510u && id < 0x0051E510u + 48u * 80u)
+                {
+                    const uint32_t slot = id;
+                    const uint8_t active = rd8(slot + 0x34u);
+                    if (!active)
+                    {
+                        g_statCoronaTemplateSkip.fetch_add(1, std::memory_order_relaxed);
+                        ctx->pc = GPR_U32(ctx, 31);
+                        return;
+                    }
+                    const uint32_t veh = static_cast<uint32_t>(rd32(slot + 0x2Cu));
+                    if (veh >= 0x00010000u && veh < 0x02000000u)
+                    {
+                        const bool isParked = (!rd32(veh + 0x384u)) || (rd8(veh + 0x48u) == 4u);
+                        if (isParked)
+                        {
+                            g_statCoronaTemplateSkip.fetch_add(1, std::memory_order_relaxed);
+                            ctx->pc = GPR_U32(ctx, 31);
+                            return;
+                        }
+                        for (uint32_t e : g_addedCarTemplates)
+                        {
+                            if (veh == e)
+                            {
+                                g_statCoronaTemplateSkip.fetch_add(1, std::memory_order_relaxed);
+                                ctx->pc = GPR_U32(ctx, 31);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Direct vehicle pointer or 2DFX effect on vehicle
+                const uint32_t vehFromId = getVehicleFromAddress(id);
+                if (vehFromId != 0u)
+                {
+                    const bool isParked = (!rd32(vehFromId + 0x384u)) || (rd8(vehFromId + 0x48u) == 4u);
+                    if (isParked)
+                    {
+                        g_statCoronaTemplateSkip.fetch_add(1, std::memory_order_relaxed);
+                        ctx->pc = GPR_U32(ctx, 31);
+                        return;
+                    }
+                    for (uint32_t e : g_addedCarTemplates)
+                    {
+                        if (vehFromId == e)
+                        {
+                            g_statCoronaTemplateSkip.fetch_add(1, std::memory_order_relaxed);
+                            ctx->pc = GPR_U32(ctx, 31);
+                            return;
+                        }
+                    }
+                }
+
                 for (uint32_t e : g_addedCarTemplates)
                 {
                     if (id >= e && id < e + kVehicleSize)

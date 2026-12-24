@@ -115,13 +115,17 @@ namespace vcs::distance
 
         PS2Runtime::RecompiledFunction g_original = nullptr, g_pedPoolCtor = nullptr, g_carPoolCtor = nullptr;
         PS2Runtime::RecompiledFunction g_atomicFromDistance = nullptr, g_func3A53E0 = nullptr, g_largestLodDistance = nullptr;
-        PS2Runtime::RecompiledFunction g_setupEntityVisibility = nullptr;
+        PS2Runtime::RecompiledFunction g_scanSectorList = nullptr, g_scanBigBuildingList = nullptr;
+        PS2Runtime::RecompiledFunction g_automobilePreRender = nullptr;
         PS2Runtime::RecompiledFunction g_storeCarLightShadow = nullptr;
         PS2Runtime::RecompiledFunction g_renderHeadLightBeams = nullptr;
         PS2Runtime::RecompiledFunction g_process2dEffects = nullptr;
 
         constexpr uint32_t kFunc3A53E0 = 0x003A53E0u;
-        constexpr uint32_t kSetupEntityVisibility = 0x0035EFD8u;
+        constexpr uint32_t kScanSectorList = 0x0035FAE8u;
+        constexpr uint32_t kScanBigBuildingList = 0x0035FED0u;
+        constexpr uint32_t kStreamingLocked = 0x004CD5ACu;
+        constexpr uint32_t kAutomobilePreRender = 0x0014D070u;
         constexpr uint32_t kStoreCarLightShadow = 0x002E1140u;
         constexpr uint32_t kRenderHeadLightBeams = 0x002E23A0u;
         constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
@@ -491,8 +495,8 @@ namespace vcs::distance
                 const float mult = rdf(kLodMultiplier);
                 const float viewFactor = view;
                 const float baseLod = count > 0 ? rdf(mi + 0x2Cu) : 0.0f;
-                const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                const bool isSmallProp = (baseLod <= 120.0f) || ((flags & 0x6040u) != 0);
+                const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(300.0f * viewFactor, 300.0f, 600.0f) : 0.0f;
                 const float last = count > 0 ? std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(count - 1)) * mult, isSmallProp ? propFloor : 0.0f) : 0.0f;
                 for (int i = (flags & 8u) ? (flags & 3u) : 0; i < count; ++i)
                 {
@@ -577,8 +581,8 @@ namespace vcs::distance
                     const float mult = rdf(kLodMultiplier);
                     const float viewFactor = view;
                     const float baseLod = rdf(mi + 0x2Cu);
-                    const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                    const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                    const bool isSmallProp = (baseLod <= 120.0f) || ((flags & 0x6040u) != 0);
+                    const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(300.0f * viewFactor, 300.0f, 600.0f) : 0.0f;
                     const float limit = std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(idx)) * mult, propFloor);
                     if (distance < limit)
                     {
@@ -628,8 +632,8 @@ namespace vcs::distance
         // to decide whether to stream in models. At high speed (144 km/h = 40 m/s), a static 50m margin only gives 1.2s
         // of advance warning, causing billboards, streetlamps, and trees to pop in late. For streaming call sites,
         // we add a velocity-aware prefetch bonus so models stream well ahead of high-speed travel.
-        // Small attached props have tiny IDE distances (25m-40m); enforcing a 400m floor ensures CStreaming
-        // queues them well before the camera reaches propFloor (350m-950m).
+        // Small attached props have tiny IDE distances (25m-40m); enforcing a 450m floor ensures CStreaming
+        // queues them well before the camera reaches propFloor.
         PS2_GUEST_CC void largestLodDistance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t ra = GPR_U32(ctx, 31);
@@ -652,8 +656,9 @@ namespace vcs::distance
             {
                 const float speed = g_cameraSpeed.load(std::memory_order_relaxed);
                 // Advance streaming prefetch proportional to vehicle speed and view distance
-                const float prefetchBonus = std::max(60.0f, speed * 3.5f) * (viewFactor - 1.0f);
-                ctx->f[0] += prefetchBonus;
+                const float prefetchBonus = std::max(80.0f, speed * 4.0f) * (viewFactor - 1.0f);
+                const float prefetchFloor = 450.0f * viewFactor;
+                ctx->f[0] = std::max(ctx->f[0] + prefetchBonus, prefetchFloor);
                 g_statPrefetchLookahead.fetch_add(1, std::memory_order_relaxed);
             }
         }
@@ -669,58 +674,89 @@ namespace vcs::distance
             return entity >= entries && entity < entries + size * kCarSize && ((entity - entries) % kCarSize == 0u);
         }
 
-        // SetupEntityVisibility (0x0035EFD8):
-        // Rockstar's PS2 GS fillrate clamp subject entities returning 2 (foliage with bit 0x40, distance-fading entities
-        // with bit 36, storefront signs, fences, street poles, and trees) to an aggressive 30m box clamp in ScanSectorList
-        // and ScanBigBuildingList (abs(dx) < 30.0f && abs(dy) < 30.0f). Any entity >= 30.0f away is immediately discarded.
-        // When viewFactor > 1.0f, overriding return value 2 -> 1 routes them directly to the primary 2000-capacity render
-        // lists (0x744AC0 opaque, 0x742B80 transparent), rendering them natively at their full extended LOD distance.
-        PS2_GUEST_CC void setupEntityVisibility(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        // ScanSectorList (0x0035FAE8) and ScanBigBuildingList (0x0035FED0):
+        // In the original PS2 engine, ScanBigBuildingList sets ms_bStreamingLocked (0x004CD5AC) to 1 whenever
+        // a distant big building LOD is queued. When ms_bStreamingLocked != 0, ScanSectorList completely skips
+        // calling CStreaming::RequestModelFlags for all sector objects (trees, bushes, street poles, signs, fences).
+        // With extended draw distance constantly queueing distant buildings across the city, sector objects
+        // were completely starved from streaming in advance. Clearing ms_bStreamingLocked unshackles sector
+        // streaming, letting all props, foliage, and signs load hundreds of meters ahead.
+        PS2_GUEST_CC void scanSectorList(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const uint32_t ent = GPR_U32(ctx, 4);
-            g_setupEntityVisibility(rdram, ctx, runtime);
+            g_rdram = rdram;
             const float viewFactor = percent(g_view);
-            if (viewFactor > 1.0f && GPR_U32(ctx, 2) == 2u)
+            if (viewFactor > 1.0f)
             {
-                SET_GPR_U32(ctx, 2, 1u);
-                if (ent >= 0x00010000u && ent < 0x02000000u)
-                {
-                    const uint32_t hi = static_cast<uint32_t>(rd32(ent + 0x4Cu));
-                    constexpr uint32_t kHiDistanceFade = 1u << 4; // bit 36 in 64-bit entity flags
-                    if (hi & kHiDistanceFade)
-                        wr32(ent + 0x4Cu, static_cast<int32_t>(hi & ~kHiDistanceFade));
-                }
-                g_statPropsBoosted.fetch_add(1, std::memory_order_relaxed);
+                wr32(kStreamingLocked, 0);
+            }
+            g_scanSectorList(rdram, ctx, runtime);
+        }
+
+        PS2_GUEST_CC void scanBigBuildingList(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_rdram = rdram;
+            g_scanBigBuildingList(rdram, ctx, runtime);
+            const float viewFactor = percent(g_view);
+            if (viewFactor > 1.0f)
+            {
+                wr32(kStreamingLocked, 0);
             }
         }
 
+        // CAutomobile::PreRender (0x0014D070):
+        // Extinguishes headlights for parked / stationary vehicles (no driver or abandoned/parked status)
+        // by clearing bLightsOn (bit 15 at vehicle +0x264). When bLightsOn == 0, CAutomobile::PreRender jumps
+        // straight to its return, skipping all headlight beam processing and skipping StoreCarLightShadow.
+        PS2_GUEST_CC void automobilePreRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_rdram = rdram;
+            const uint32_t veh = GPR_U32(ctx, 4);
+            if (veh >= 0x00010000u && veh < 0x02000000u)
+            {
+                const bool isParked = (!rd32(veh + 0x384u)) || (rd8(veh + 0x48u) == 4u);
+                if (isParked)
+                {
+                    const uint32_t flagsWord = static_cast<uint32_t>(rd32(veh + 0x264u));
+                    wr32(veh + 0x264u, static_cast<int32_t>(flagsWord & ~(1u << 15)));
+                }
+            }
+            g_automobilePreRender(rdram, ctx, runtime);
+        }
+
         // CShadows::StoreCarLightShadow (0x002E1140):
-        // Prevents parked / stationary cars (m_pDriver == nullptr at vehicle +0x384) from storing headlight beam shadows.
+        // Prevents parked / stationary cars (m_pDriver == nullptr at vehicle +0x384 or status == 4) from storing headlight beam shadows.
         PS2_GUEST_CC void storeCarLightShadow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t veh = GPR_U32(ctx, 4);
-            if (veh >= 0x00010000u && veh < 0x02000000u && !rd32(veh + 0x384u))
+            if (veh >= 0x00010000u && veh < 0x02000000u)
             {
-                ctx->pc = GPR_U32(ctx, 31);
-                return;
+                if (!rd32(veh + 0x384u) || rd8(veh + 0x48u) == 4u)
+                {
+                    ctx->pc = GPR_U32(ctx, 31);
+                    return;
+                }
             }
             g_storeCarLightShadow(rdram, ctx, runtime);
         }
 
         // CShadows::RenderHeadLightBeams (0x002E23A0):
         // Deactivates any headlight beam slot belonging to a parked car before RegisterCorona is called.
+        // Scans all 48 slots.
         PS2_GUEST_CC void renderHeadLightBeams(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             constexpr uint32_t kSlots = 0x0051E510u;
-            for (uint32_t i = 0; i < 32u; ++i)
+            for (uint32_t i = 0; i < 48u; ++i)
             {
                 const uint32_t slot = kSlots + i * 80u;
                 if (rd8(slot + 0x34u))
                 {
                     const uint32_t veh = static_cast<uint32_t>(rd32(slot + 0x2Cu));
-                    if (veh >= 0x00010000u && veh < 0x02000000u && !rd32(veh + 0x384u))
+                    if (veh >= 0x00010000u && veh < 0x02000000u)
                     {
-                        wr8(slot + 0x34u, 0u);
+                        if (!rd32(veh + 0x384u) || rd8(veh + 0x48u) == 4u)
+                        {
+                            wr8(slot + 0x34u, 0u);
+                        }
                     }
                 }
             }
@@ -728,14 +764,17 @@ namespace vcs::distance
         }
 
         // CEntity::Process2dEffects (0x003C35A8):
-        // Prevents parked cars (no driver) from processing 2DFX headlight / tail light coronas.
+        // Prevents parked cars (no driver or abandoned/parked status) from processing 2DFX headlight / tail light coronas.
         PS2_GUEST_CC void process2dEffects(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t ent = GPR_U32(ctx, 4);
-            if (ent >= 0x00010000u && ent < 0x02000000u && isVehicle(ent) && !rd32(ent + 0x384u))
+            if (ent >= 0x00010000u && ent < 0x02000000u && isVehicle(ent))
             {
-                ctx->pc = GPR_U32(ctx, 31);
-                return;
+                if (!rd32(ent + 0x384u) || rd8(ent + 0x48u) == 4u)
+                {
+                    ctx->pc = GPR_U32(ctx, 31);
+                    return;
+                }
             }
             g_process2dEffects(rdram, ctx, runtime);
         }
@@ -1469,8 +1508,12 @@ namespace vcs::distance
             runtime.replaceFunction(kFunc3A53E0, &func3A53E0);
         if ((g_largestLodDistance = runtime.lookupFunction(kLargestLodDistance)))
             runtime.replaceFunction(kLargestLodDistance, &largestLodDistance);
-        if ((g_setupEntityVisibility = runtime.lookupFunction(kSetupEntityVisibility)))
-            runtime.replaceFunction(kSetupEntityVisibility, &setupEntityVisibility);
+        if ((g_scanSectorList = runtime.lookupFunction(kScanSectorList)))
+            runtime.replaceFunction(kScanSectorList, &scanSectorList);
+        if ((g_scanBigBuildingList = runtime.lookupFunction(kScanBigBuildingList)))
+            runtime.replaceFunction(kScanBigBuildingList, &scanBigBuildingList);
+        if ((g_automobilePreRender = runtime.lookupFunction(kAutomobilePreRender)))
+            runtime.replaceFunction(kAutomobilePreRender, &automobilePreRender);
         if ((g_storeCarLightShadow = runtime.lookupFunction(kStoreCarLightShadow)))
             runtime.replaceFunction(kStoreCarLightShadow, &storeCarLightShadow);
         if ((g_renderHeadLightBeams = runtime.lookupFunction(kRenderHeadLightBeams)))

@@ -12,4 +12,8 @@ namespace vcs
     // Widescreen, HUD "Screen edges": each HUD element squeezed towards the screen edge it sits near (any thread)
     void setHudAnchoring(bool on);
     uint32_t hudDrawCount(); // CHud::Draw calls drawn so far (the trainer's Hide HUD skips them)
+
+    // Game state queries for other modules
+    bool isInMenu();
+    bool isInLoading();
 }

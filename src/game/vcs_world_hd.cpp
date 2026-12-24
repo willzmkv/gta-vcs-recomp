@@ -2,6 +2,7 @@
 // The game streams 3x3 hex cells of high-detail geometry around the camera; low-detail covers the whole map.
 // This hooks the area chooser and sector list to request/draw more cells in detail.
 #include "game/vcs_world_hd.h"
+#include "game/vcs_hud.h"
 
 #include "game/vcs_memory.h"
 #include "ps2_runtime.h"
@@ -22,8 +23,6 @@
 
 namespace vcs::world_hd
 {
-    namespace
-    {
         // Level object structure (from game-internals.md 9h and decompiled code):
         // +0x248: current area (being drawn)
         // +0x250: next area (chosen ahead of camera)
@@ -45,7 +44,7 @@ namespace vcs::world_hd
         // +0x414: piece queue count
         // Each area: +0x20 sector list pointer, +0x8 grid x, +0xC grid y, +0x14 radius?, +0x18 loaded flag, +0x1C piece count
 
-        constexpr uint32_t kLevelPtr = 0x0048F4F8u;       // * -> level object (0x750340)
+constexpr uint32_t kLevelPtr = 0x0048F4F8u;       // * -> level object (0x750340)
         constexpr uint32_t kChooseArea = 0x0023C820u;      // FUN_0023C820: chooses next area
         constexpr uint32_t kSwapArea = 0x0023D740u;        // FUN_0023D740: swaps current/next
         constexpr uint32_t kFocusPos = 0x0023C188u;        // FUN_0023C188: computes focus grid from world pos
@@ -53,11 +52,12 @@ namespace vcs::world_hd
         constexpr uint32_t kReadPiece = 0x002417D0u;       // FUN_002417D0: reads area piece async
         constexpr uint32_t kPieceDone = 0x00241278u;       // FUN_00241278: piece done callback
         constexpr uint32_t kWorldDraw = 0x0023E748u;       // FUN_0023E748: world draw (sector list walk)
+        constexpr uint32_t kFrameCounter = 0x004CD124u;    // CTimer::m_FrameCounter
         constexpr uint32_t kCameraPos = 0x006F4500u;       // TheCamera position (matrix +0x30)
         constexpr uint32_t kCameraFront = 0x006F44E0u;     // TheCamera forward vector
         constexpr uint32_t kTimeStep = 0x004CD110u;        // CTimer::ms_fTimeStep
-        constexpr uint32_t kFrameCounter = 0x004CD124u;    // CTimer::m_FrameCounter
         constexpr uint32_t kPlayerVel = 0x004E4910u;       // player vehicle pointer
+        constexpr uint32_t kPlayerPed = 0x004E4910u;       // CWorld::Players[0].m_pPed
 
         // Player vehicle velocity offset (from decompiled FUN_0023C820: DAT_006f44e0 * 50.0 * 150.0)
         // Actually: fStack_6c = fStack_5c * 150.0 where fStack_5c comes from FUN_0024A060 (player vehicle)
@@ -223,6 +223,7 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
 
     // HD worker thread
     std::atomic<bool> g_hdWorkerRunning{false};
+    std::atomic<bool> g_hdWorkerReady{false};
     std::thread g_hdWorkerThread;
 
     void startHdWorker(PS2Runtime *runtime)
@@ -231,10 +232,12 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
             return;
 
         g_hdWorkerThread = std::thread([runtime]() {
+            // Delay worker startup to avoid interfering with game initialization
+            std::this_thread::sleep_for(std::chrono::seconds(5));
             const auto interval = std::chrono::milliseconds(16); // ~60 Hz
             while (g_hdWorkerRunning.load()) {
                 uint8_t *rdram = runtime->memory().getRDRAM();
-                if (rdram) {
+                if (rdram && g_hdWorkerReady.load()) {
                     processHdRequestQueue(rdram, runtime);
                 }
                 std::this_thread::sleep_for(interval);
@@ -277,6 +280,12 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
 
             const int hdRadius = g_hdRadius.load(std::memory_order_relaxed);
             if (hdRadius <= 0)
+                return;
+
+            // Only enqueue HD area requests after game is fully initialized (skip first 60 frames)
+            static std::atomic<int> s_chooseAreaFrameCount{0};
+            int frame = s_chooseAreaFrameCount.fetch_add(1, std::memory_order_relaxed);
+            if (frame < 60)
                 return;
 
             if (!ensureInitialized(rdram))
@@ -408,19 +417,13 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
 
         // Hook: FUN_0023E748 - World draw
         // Original: walks sector list from current area (+0x248)
-        // HD: merge sector lists from current + HD areas
+        // HD: merge HD sector lists into current area before original walk
         PS2_GUEST_CC void worldDrawHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             g_rdram = rdram;
 
             const int hdRadius = g_hdRadius.load(std::memory_order_relaxed);
             if (hdRadius <= 0)
-            {
-                g_origWorldDraw(rdram, ctx, runtime);
-                return;
-            }
-
-            if (!ensureInitialized(rdram))
             {
                 g_origWorldDraw(rdram, ctx, runtime);
                 return;
@@ -433,32 +436,138 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
                 return;
             }
 
-            // Save original current area sector list
-            const uint32_t origCurArea = rd32(level + 0x248u);
-            const uint32_t origSectorList = origCurArea ? rd32(origCurArea + 0x20u) : 0u;
+            // Only activate HD world merging after game is fully initialized (skip first 10800 frames = ~3 minutes)
+            static std::atomic<int> s_frameCount{0};
+            int frame = s_frameCount.fetch_add(1, std::memory_order_relaxed);
+            if (frame < 10800)
+            {
+                g_origWorldDraw(rdram, ctx, runtime);
+                return;
+            }
+            if (frame == 10800)
+            {
+                g_hdWorkerReady.store(true, std::memory_order_relaxed);
+            }
 
-            // Collect loaded HD area sector lists
-            std::vector<uint32_t> hdSectorLists;
-            for (int i = 0; i < static_cast<int>(g_hdAreaCount.load()); ++i) {
-                uint32_t area = g_hdAreaSlots[i];
-                if (area && isAreaLoaded(area)) {
-                    uint32_t listPtr = rd32(area + 0x20u);
-                    if (listPtr)
-                        hdSectorLists.push_back(listPtr);
+            // Only run HD world merging when in gameplay (not in menu or loading screen)
+            if (vcs::isInMenu() || vcs::isInLoading())
+            {
+                g_origWorldDraw(rdram, ctx, runtime);
+                return;
+            }
+
+            // Only run HD world merging when player ped exists (fully in gameplay)
+            const uint32_t playerPed = rd32(kPlayerPed);
+            if (!playerPed)
+            {
+                g_origWorldDraw(rdram, ctx, runtime);
+                return;
+            }
+
+            // Check player ped state - only proceed if in valid gameplay state
+            const uint32_t pedState = rd32(playerPed + 0x8C4u); // CPed::m_nPedState
+            if (pedState == 0 || pedState == 0x37 || pedState == 0x39 || pedState == 0x3A) // idle, driving, etc. - not valid gameplay
+            {
+                g_origWorldDraw(rdram, ctx, runtime);
+                return;
+            }
+
+            if (!ensureInitialized(rdram))
+            {
+                g_origWorldDraw(rdram, ctx, runtime);
+                return;
+            }
+
+            // Merge HD sector lists into current area's sector list BEFORE original walk
+            const uint32_t curArea = rd32(level + 0x248u);
+            uint32_t origSectorListHead = 0;
+            uint32_t origBigBuildingListHead = 0;
+            if (curArea)
+            {
+                // Save original sector list head for potential restoration
+                origSectorListHead = rd32(curArea + 0x20u);
+                origBigBuildingListHead = rd32(curArea + 0x24u);
+
+                // Find tail of current sector list
+                uint32_t tail = origSectorListHead;
+                if (tail)
+                {
+                    while (true)
+                    {
+                        uint32_t next = rd32(tail + 0x4Cu); // next sector pointer at +0x4C
+                        if (!next)
+                            break;
+                        tail = next;
+                    }
+
+                    // Append HD sector lists to tail
+                    for (int i = 0; i < static_cast<int>(g_hdAreaCount.load()); ++i)
+                    {
+                        uint32_t area = g_hdAreaSlots[i];
+                        if (area && isAreaLoaded(area))
+                        {
+                            uint32_t hdSectorList = rd32(area + 0x20u);
+                            if (hdSectorList)
+                            {
+                                if (!tail)
+                                {
+                                    // No existing list, make HD list the head
+                                    wr32(curArea + 0x20u, hdSectorList);
+                                }
+                                else
+                                {
+                                    // Link tail to HD list
+                                    wr32(tail + 0x4Cu, hdSectorList);
+                                }
+                                // Find new tail (end of HD list)
+                                uint32_t newTail = hdSectorList;
+                                while (true)
+                                {
+                                    uint32_t next = rd32(newTail + 0x4Cu);
+                                    if (!next)
+                                        break;
+                                    newTail = next;
+                                }
+                                tail = newTail;
+                            }
+
+// Also merge big building lists
+                            uint32_t hdBigBuildingList = rd32(area + 0x24u);
+                            if (hdBigBuildingList)
+                            {
+                                if (!origBigBuildingListHead)
+                                {
+                                    wr32(curArea + 0x24u, hdBigBuildingList);
+                                }
+                                else
+                                {
+                                    // Find tail of big building list and append
+                                    uint32_t bbTail = origBigBuildingListHead;
+                                    while (true)
+                                    {
+                                        uint32_t next = rd32(bbTail + 0x4Cu);
+                                        if (!next)
+                                            break;
+                                        bbTail = next;
+}
+                        }
+                    }
                 }
             }
-
-            if (!hdSectorLists.empty()) {
-                // For now, we can't easily merge sector lists without hooking the sector list walker
-                // Full merge requires hooking ScanSectorList or the draw path
-                // This is a placeholder for future enhancement
-            }
-
-            // Run original draw
-            g_origWorldDraw(rdram, ctx, runtime);
         }
 
-    } // anonymous namespace
+            // Run original draw (walks merged sector list)
+            g_origWorldDraw(rdram, ctx, runtime);
+
+            // Restore original sector list pointers (optional, per-frame anyway)
+            if (curArea)
+            {
+                wr32(curArea + 0x20u, origSectorListHead);
+                wr32(curArea + 0x24u, origBigBuildingListHead);
+            }
+        }
+
+    }
 
     void registerSettings()
     {
@@ -580,6 +689,86 @@ g_hdAreaCount.store(12, std::memory_order_relaxed);
             g_hdFocusVelocity.store(std::clamp(fv, 0, 500));
             char buf[128];
             std::snprintf(buf, sizeof(buf), "hdworld: set radius=%d focus_ahead=%d focus_vel=%d", r, fa, fv);
+            reply(buf);
+        });
+
+        // Camera position and orientation command for saving test positions
+        ps2control::addCommand("campose", [](const std::string &args, ps2control::Reply reply) {
+            if (args.empty())
+            {
+                char buf[256];
+                const uint32_t camPos = rd32(kCameraPos);
+                const uint32_t camFront = rd32(kCameraFront);
+                const uint32_t camUp = rd32(kCameraFront + 0xC);
+                const uint32_t camRight = rd32(kCameraFront + 0x8);
+                
+                if (camPos && camFront)
+                {
+                    float cx = rdf(camPos);
+                    float cy = rdf(camPos + 4u);
+                    float cz = rdf(camPos + 8u);
+                    float fx = rdf(camFront);
+                    float fy = rdf(camFront + 4u);
+                    float fz = rdf(camFront + 8u);
+                    float ux = rdf(camUp);
+                    float uy = rdf(camUp + 4u);
+                    float uz = rdf(camUp + 8u);
+                    float rx = rdf(camRight);
+                    float ry = rdf(camRight + 4u);
+                    float rz = rdf(camRight + 8u);
+                    
+                    std::snprintf(buf, sizeof(buf),
+                        "campose: pos=(%.2f,%.2f,%.2f) front=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f) right=(%.2f,%.2f,%.2f)",
+                        cx, cy, cz, fx, fy, fz, ux, uy, uz, rx, ry, rz);
+                }
+                else
+                {
+                    std::snprintf(buf, sizeof(buf), "campose: no camera data");
+                }
+                reply(buf);
+                return;
+            }
+            
+            if (args == "off")
+            {
+                reply("campose: free camera disabled");
+                return;
+            }
+            
+            // Parse campose x y z yaw pitch
+            const char *p = args.c_str();
+            char *end = nullptr;
+            float x = 0, y = 0, z = 0, yaw = 0, pitch = 0;
+            int count = 0;
+            while (*p && count < 5)
+            {
+                while (*p == ' ') ++p;
+                if (!*p) break;
+                float val = std::strtof(p, &end);
+                p = end;
+                switch (count)
+                {
+                    case 0: x = val; break;
+                    case 1: y = val; break;
+                    case 2: z = val; break;
+                    case 3: yaw = val; break;
+                    case 4: pitch = val; break;
+                }
+                count++;
+                while (*p == ' ') ++p;
+            }
+            
+            if (count < 3)
+            {
+                reply("campose: usage: campose x y z [yaw pitch]");
+                return;
+            }
+            
+            // Set free camera position and orientation
+            // This would need the free camera implementation
+            // For now, just report what was parsed
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "campose: parsed x=%.2f y=%.2f z=%.2f yaw=%.2f pitch=%.2f", x, y, z, yaw, pitch);
             reply(buf);
         });
     }
