@@ -540,6 +540,7 @@ namespace vcs
         int checkWorldArenaBindless(rhi::Device &dev, rhi::Backend bk);
         int checkHiZPipeline(rhi::Device &dev, rhi::Backend bk);
         int checkGpuCullPipeline(rhi::Device &dev, rhi::Backend bk);
+        int checkTemporalUpscale(rhi::Device &dev, rhi::Backend bk);
 
         // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
@@ -703,9 +704,63 @@ namespace vcs
                     fails += checkWorldArenaBindless(*dev, bk);
                     fails += checkHiZPipeline(*dev, bk);
                     fails += checkGpuCullPipeline(*dev, bk);
+                    fails += checkTemporalUpscale(*dev, bk);
                 }
                 else
                     ++fails;
+            }
+            return fails;
+        }
+
+        // FSR 3.1 / 4.1 (rhi/fsr.h): a plain orange picture enlarged stays orange, and the device draws as before after it.
+        // Not there without AMD's DLLs or on a card without them: said, not failed.
+        int checkTemporalUpscale(rhi::Device &dev, rhi::Backend bk)
+        {
+            int fails = 0;
+            for (const auto version : {rhi::TemporalUpscaler::Fsr3, rhi::TemporalUpscaler::Fsr4})
+            {
+                const char *name = version == rhi::TemporalUpscaler::Fsr4 ? "FSR 4.1" : "FSR 3.1";
+                if (!dev.temporalUpscalerAvailable(version))
+                {
+                    std::fprintf(stderr, "[selftest] skip %s (%s): not available\n", name, rhi::backendName(bk));
+                    continue;
+                }
+                auto color = dev.createTexture({128, 128, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st fsr color"});
+                auto depth = dev.createTexture({128, 128, rhi::Format::D32F, rhi::UsageDepth | rhi::UsageSampled, "st fsr depth"});
+                auto motion = dev.createTexture({128, 128, rhi::Format::RG16F, rhi::UsageRenderTarget | rhi::UsageSampled, "st fsr motion"});
+                auto out = dev.createTexture({256, 256, rhi::Format::RGBA8, rhi::UsageStorage | rhi::UsageSampled, "st fsr out"});
+                bool ok = color && depth && motion && out;
+                for (int frame = 0; ok && frame < 4; ++frame)
+                {
+                    rhi::PassDesc p{};
+                    p.color = color.get();
+                    p.depth = depth.get();
+                    p.clearColor = p.clearDepth = true;
+                    p.clearRgba[0] = 0.8f, p.clearRgba[1] = 0.4f, p.clearRgba[2] = 0.1f, p.clearRgba[3] = 1.0f;
+                    p.clearDepthValue = 0.25f;
+                    dev.beginPass(p);
+                    dev.endPass();
+                    p = {};
+                    p.color = motion.get();
+                    p.clearColor = true;
+                    p.clearRgba[3] = 0.0f;
+                    dev.beginPass(p);
+                    dev.endPass();
+                    rhi::TemporalUpscaleDesc d;
+                    d.version = version;
+                    d.color = color.get(), d.depth = depth.get(), d.motion = motion.get(), d.output = out.get();
+                    d.renderWidth = d.renderHeight = 128;
+                    d.jitterX = frame & 1 ? 0.25f : -0.25f;
+                    d.reset = frame == 0;
+                    ok = dev.temporalUpscale(d);
+                }
+                std::vector<uint8_t> px(256u * 256u * 4u);
+                ok = ok && dev.readTexture(*out, 0, 0, 256, 256, px.data(), 256u * 4u);
+                const size_t mid = (128u * 256u + 128u) * 4u;
+                ok = ok && std::abs(int(px[mid]) - 204) < 6 && std::abs(int(px[mid + 1]) - 102) < 6 && std::abs(int(px[mid + 2]) - 26) < 6;
+                std::fprintf(stderr, "[selftest] %s %s upscaling (%s): (%u,%u,%u), 204,102,26 wanted\n", ok ? "ok  " : "FAIL", name,
+                             rhi::backendName(bk), px[mid], px[mid + 1], px[mid + 2]);
+                fails += ok ? 0 : 1;
             }
             return fails;
         }

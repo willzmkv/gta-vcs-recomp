@@ -2104,6 +2104,22 @@ roam, in an interior, on a mission and with a destination.
   `u = x * 0.00027482 + 0.61511`, `v = 0.46507 - y * 0.00027482` (0..1), fitted on the roads of the two; fitted again on each quarter of the
   city alone it does not move.
 
+### 6p3. A frame's depth and what a draw says about motion (2026-12-24, FSR 3.1 / 4.1, `gs_temporal.h`)
+
+- The depth buffer holds `a + b / distance` (metres along the view): a = 0.00062, b = 0.00689 in the city, b = 0.01838 in a
+  room (another near plane). Larger is nearer; the sky is cleared to 0, less than a. Read from the window matrices of
+  the native draws (their z row against their w row).
+- **The depth is gone at the frame's end.** After the 3D and the motion blur's blend the game draws a rectangle over the
+  whole buffer with FBMSK = FFFFFFFF and ZTST ALWAYS, ZMSK 0: the depth is cleared for the screen effects and the HUD
+  (seen in the draw list, `PS2X_HW_DUMP`). Whoever wants the scene's depth takes it before that draw.
+- The world's meshes are stored squeezed, each axis by its own factor, and so are the cached lit ones: only a matrix of a
+  model skinned on the CPU is rigid, and gives the view's angle (55.4 degrees high on foot, up to 58.7 at speed in a car).
+- A model's texture coordinates never change with its animation: texture, vertex count and coordinates find the same part again
+  in the next frame.
+- Car paint is drawn by the emulated VU1, twice: the paint and, over it with GEQUAL, the reflection, whose texture is a
+  128x128 render target. Both must land on the same depth to the bit: move one by a fraction of a pixel and not the other
+  and the reflection comes and goes.
+
 ## 7. Textures: `.XTX`
 
 **Host replacement identity (2026-10-31).** PCSX2 packs match the GS texture as it is sampled, rather than the RAM

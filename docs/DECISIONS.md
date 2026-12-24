@@ -1947,3 +1947,12 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - **The destination is set with the game's own routines** (2026-12-24), called at the frame kick like the ones behind Brief and Stats
   (`vcs_guest_call.h`): the mark, its handle and the options are what the original page would have written, so the radar, the saves and
   the original page agree. The original map is reached from the new menu only when there is no picture (a build without a disc).
+
+## 2026-12-24 - FSR 3.1 and 4.1 come as AMD's signed libraries, off by default
+
+- The user wants FSR 3.1 and 4.1 in the game, shipped with it. The libraries are MIT; the headers are in the repository, the
+  four DLLs are downloaded by the build from AMD's tag v2.4.0 and checked against pinned SHA-256 sums, not committed.
+- FSR 4.1's shaders come only as those libraries, for Vulkan and D3D12 on Windows. D3D11 and Linux keep FSR 1; a choice
+  that is not available stays listed, falls back to FSR 1 and says so.
+- A failed download is a warning: the game builds and runs without them.
+- The upscaler stays Off by default ("authentic by default").

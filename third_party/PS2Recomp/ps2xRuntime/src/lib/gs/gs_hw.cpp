@@ -3,6 +3,7 @@
 #include "runtime/ps2_present.h" // [gta-recomp] ps2NoteFramesTaken
 #include "runtime/ps2_perf.h" // [gta-recomp]
 #include "runtime/gs/gs_hw.h"
+#include "gs_temporal.h" // [gta-recomp] FSR 3.1 / 4.1
 #include "runtime/gs/ps2_gs_memory.h" // [gta-recomp] RectBlocks (lazy uploads)
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_draw_source.h" // [gta-recomp] DrawSources
@@ -56,6 +57,11 @@ namespace
     std::atomic<uint32_t> g_outputW{0}, g_outputH{0};   // [gta-recomp] gsHwSetOutputSize
     std::atomic<int> g_renderPct{100};                 // [gta-recomp][sa] gsHwSetRenderPercent (25..100)
     std::atomic<bool> g_displayAtFrame{false};          // [gta-recomp][sa] gsHwSetDisplayAtFrameSize
+    std::atomic<int> g_temporal{0};                     // [gta-recomp] gsHwSetTemporalUpscaler
+    std::atomic<float> g_temporalSharpness{0.8f};
+    std::atomic<int> g_temporalHave[2] = {-1, -1};      // gsHwTemporalAvailable(3), (4)
+    std::mutex g_temporalReportMutex;
+    std::string g_temporalReport = "no frame yet";
     std::mutex g_dropletsMutex;                         // [gta-recomp] gsHwSetDroplets
     std::vector<GSHwDroplet> g_droplets;
     std::atomic<float> g_aspectWidening{1.0f};          // [gta-recomp] gsHwSetAspectWidening
@@ -170,6 +176,18 @@ void gsHwSetRenderPercent(int percent)
 int gsHwRenderPercent() { return g_renderPct.load(std::memory_order_relaxed); }
 void gsHwSetDisplayAtFrameSize(bool on) { g_displayAtFrame.store(on, std::memory_order_relaxed); }
 bool gsHwDisplayAtFrameSize() { return g_displayAtFrame.load(std::memory_order_relaxed); }
+void gsHwSetTemporalUpscaler(int version) { g_temporal.store(version == 3 || version == 4 ? version : 0, std::memory_order_relaxed); }
+int gsHwTemporalUpscaler() { return g_temporal.load(std::memory_order_relaxed); }
+void gsHwSetTemporalSharpness(float sharpness) { g_temporalSharpness.store(std::clamp(sharpness, 0.0f, 1.0f), std::memory_order_relaxed); }
+int gsHwTemporalAvailable(int version)
+{
+    return version == 3 || version == 4 ? g_temporalHave[version - 3].load(std::memory_order_relaxed) : 0;
+}
+std::string gsHwTemporalReport()
+{
+    std::lock_guard<std::mutex> lock(g_temporalReportMutex);
+    return g_temporalReport;
+}
 
 void gsHwSetAspectWidening(float widening) { g_aspectWidening.store(widening, std::memory_order_relaxed); }
 
@@ -1297,6 +1315,15 @@ namespace
         float filterSize[4]; // [gta-recomp] a filtered read (sampleRtFiltered): footprint xy, source size zw (texels)
         float filterDest[4]; // [gta-recomp] xy: target scale; z: cutoutTwoPass ref; [sa] w: shadowZBias
         float dstScale[4];   // [gta-recomp][sa] xy: target scale; z: hardware sampler LOD bias (TEX1)
+        float jitter[4];     // [gta-recomp] xy: the frame's sub-pixel offset for FSR 3.1 / 4.1, PS2 pixels
+    };
+
+    struct MotionConstants // [gta-recomp] render/shaders/motion.hlsl, cbuffer Motion
+    {
+        float cur[16];
+        float prev[16];
+        float view[4];
+        float target[4];
     };
 
     struct QuadConstants // render/shaders/gs_util.hlsl, cbuffer Quad
@@ -1629,6 +1656,7 @@ namespace
         void execute(const Frame &f, bool logDraws)
         {
             m_execWide = f.shown != 0; // [gta-recomp] the shape the frame's drawing is for (shapeOf)
+            temporalBegin(f);
             resetExecStateCache();
             if (m_gpuWorldReady)
             {
@@ -1920,7 +1948,14 @@ namespace
                             draw(ds, dc.first + k, 6u, nullptr, nullptr, dc.minVertAlpha);
                     }
                     else
+                    {
+                        // the game clears the depth before its screen effects: the scene's is needed for the vectors
+                        if (m_tScene.active && ds.fbp == m_tScene.fbp && ds.fbmsk == 0xFFFFFFFFu && ds.zte && ds.ztst == 1u && !ds.zmsk)
+                            temporalVectors(f);
+                        m_unjittered = m_tScene.active && coversScreen(f, dc);
                         draw(ds, dc.first, dc.count, nullptr, nullptr, dc.minVertAlpha);
+                        m_unjittered = false;
+                    }
                     if (timed)
                     {
                         endPass();
@@ -1954,6 +1989,14 @@ namespace
                     const MeshCreate &m = f.meshes[c.index];
                     if (m.bytes.empty()) // [gta-recomp] a merged native group's mesh that was cached (nativeMerge)
                         break;
+                    if ((m.kind == GSNativeDraw::VcsWorld && m.stride == 32u) || // [gta-recomp] FSR 3.1 / 4.1's movers
+                        (m.kind == GSNativeDraw::VcsLit && m.stride == 48u))
+                    {
+                        gstemporal::Samples &sm = m_tSamples[m.key];
+                        const size_t count = m.bytes.size() / m.stride;
+                        for (size_t k = 0; count && k < 4u; ++k)
+                            std::memcpy(sm.p[k], m.bytes.data() + (count - 1u) * k / 3u * m.stride, 12);
+                    }
                     bool arenaResident = false;
                     if (m_gpuWorldReady && !arenaFallback() && m.kind == GSNativeDraw::VcsWorld && m.stride == 32u)
                     {
@@ -1985,6 +2028,7 @@ namespace
                     }
                     m_meshes.erase(k);
                     m_meshCache.erase(k);
+                    m_tSamples.erase(k); // (std::unordered_map: the others stay where they are)
                     break;
                 }
                 case CmdType::NativeDraw:
@@ -2072,6 +2116,7 @@ namespace
             }
             sources.endFrame();
             endPass();
+            temporalEnd(f);
             if (m_hizFreezeCollecting && m_frameHiZBuilt)
             {
                 m_hizFrozenSnapValid = true;
@@ -2096,8 +2141,8 @@ namespace
             };
             // [gta-recomp][sa] Keep m_display at rendered size whenever render_pct < 100 or an upscaler is active so
             // Presenter runs EASU + RCAS from the true rendered image even when native HUD layer is active.
-            const bool atRenderSize =
-                g_renderPct.load(std::memory_order_relaxed) < 100 || g_displayAtFrame.load(std::memory_order_relaxed);
+            const bool atRenderSize = !temporalWanted() && (g_renderPct.load(std::memory_order_relaxed) < 100 ||
+                                                            g_displayAtFrame.load(std::memory_order_relaxed));
             if (atRenderSize && w && h)
             {
                 auto rt = m_rts.find(f.displayFbp);
@@ -2108,22 +2153,9 @@ namespace
                 }
                 layer = activeHudLayer();
             }
-            else if ((g_hudLayer.load(std::memory_order_relaxed) || m_frameScale.x > 0.0f) && w && h)
+            else if ((g_hudLayer.load(std::memory_order_relaxed) || m_frameScale.x > 0.0f || temporalWanted()) && w && h)
             {
-                uint32_t ow = g_outputW.load(std::memory_order_relaxed), oh = g_outputH.load(std::memory_order_relaxed);
-                // PS2X_HW_OUTPUT=WxH (testing): the output size of a full-screen window whatever the window
-                static const std::pair<uint32_t, uint32_t> forced = [] {
-                    unsigned fw = 0, fh = 0;
-                    if (const char *e = std::getenv("PS2X_HW_OUTPUT"))
-                        if (std::sscanf(e, "%ux%u", &fw, &fh) != 2)
-                            fw = fh = 0;
-                    return std::pair<uint32_t, uint32_t>(fw, fh);
-                }();
-                if (forced.first && forced.second)
-                {
-                    ow = forced.first;
-                    oh = forced.second;
-                }
+                const auto [ow, oh] = outputSize();
                 if (ow >= 64u && oh >= 64u && ow <= 8192u && oh <= 8192u)
                 {
                     // never below the render targets' resolution (a small window; screenshots are taken larger)
@@ -2175,7 +2207,11 @@ namespace
                 const float x0 = f.displayX * rs.x, y0 = f.displayY * rs.y;
                 const float sw = m_displayW * rs.x, sh = m_displayH * rs.y;
                 const bool scaled = std::fabs(w - sw) > 0.5f || std::fabs(h - sh) > 0.5f;
-                blit(shown, {x0 / tw, y0 / th, (x0 + sw) / tw, (y0 + sh) / th}, *m_display, 0, 0, w, h, scaled, true);
+                if (rhi::Texture *up = temporalPicture(f.displayFbp)) // [gta-recomp] FSR 3.1 / 4.1: the same picture, enlarged
+                    blit(*up, {f.displayX / 640.0f, f.displayY / 448.0f, (f.displayX + m_displayW) / 640.0f, (f.displayY + m_displayH) / 448.0f},
+                         *m_display, 0, 0, w, h, up->desc().width != w || up->desc().height != h || m_displayW != 640u || m_displayH != 448u, true);
+                else
+                    blit(shown, {x0 / tw, y0 / th, (x0 + sw) / tw, (y0 + sh) / th}, *m_display, 0, 0, w, h, scaled, true);
                 if (!f.menu) // [gta-recomp] lens droplets behind the native HUD layer (drawn on every VBlank, not just had3d frames)
                     drawDroplets(shown, {x0 / tw, y0 / th, (x0 + sw) / tw, (y0 + sh) / th}, *m_display, w, h);
                 if (layer)
@@ -2281,7 +2317,673 @@ namespace
         // [gta-recomp] MSAA (GSHwOptions::msaa): the picture's targets and their depth buffers are multisampled; reads
         // of such a target (render-target textures, copies, the display) see a resolved copy, made when it was drawn to
         // since the last read
-        uint32_t samplesFor(uint32_t fbw) const { return fbw == 10u ? m_msaa : 1u; }
+        uint32_t samplesFor(uint32_t fbw) const { return fbw == 10u && !temporalWanted() ? m_msaa : 1u; }
+
+        // ---- [gta-recomp] FSR 3.1 / 4.1 (rhi::Device::temporalUpscale; docs/NATIVE_RENDERER.md, "FSR 3.1 and 4.1") ------
+        // The picture's 3D is drawn moved by a fraction of a pixel, another one each frame (jitterFor); when its frame is
+        // executed, the camera's and the movers' motion (gs_temporal.h) are drawn into a target of vectors and the frame
+        // goes through FSR at the output's size (temporalEnd). The game copies the finished picture into the shown buffer
+        // at the start of its next frame: the enlarged one becomes the shown one then (temporalCopied) and composeDisplay
+        // puts it, with the HUD layer, into the display.
+        bool temporalWanted() const { return m_temporalVersion != 0; }
+
+        // the size the picture is shown at. PS2X_HW_OUTPUT=WxH (testing): a full-screen window's whatever the window
+        static std::pair<uint32_t, uint32_t> outputSize()
+        {
+            static const std::pair<uint32_t, uint32_t> forced = [] {
+                unsigned fw = 0, fh = 0;
+                if (const char *e = std::getenv("PS2X_HW_OUTPUT"))
+                    if (std::sscanf(e, "%ux%u", &fw, &fh) != 2)
+                        fw = fh = 0;
+                return std::pair<uint32_t, uint32_t>(fw, fh);
+            }();
+            if (forced.first && forced.second)
+                return forced;
+            return {g_outputW.load(std::memory_order_relaxed), g_outputH.load(std::memory_order_relaxed)};
+        }
+
+        struct TemporalScene // the frame being executed
+        {
+            bool active = false;
+            uint32_t fbp = 0, zbp = 0;
+            uint32_t w = 0, h = 0, outW = 0, outH = 0; // the picture's pixels, the output's
+            float jitterX = 0.0f, jitterY = 0.0f;      // pixels
+            float jx = 0.0f, jy = 0.0f;                // PS2 pixels
+            float mipBias = 0.0f;                      // the textures as sharp as the output needs them (AMD's advice)
+        };
+
+        void temporalBegin(const Frame &f)
+        {
+            for (int v = 3; v <= 4; ++v)
+                if (g_temporal.load(std::memory_order_relaxed) && g_temporalHave[v - 3].load(std::memory_order_relaxed) < 0)
+                    g_temporalHave[v - 3].store(
+                        m_dev.temporalUpscalerAvailable(v == 4 ? rhi::TemporalUpscaler::Fsr4 : rhi::TemporalUpscaler::Fsr3) ? 1 : 0,
+                        std::memory_order_relaxed);
+            const int wanted = g_temporal.load(std::memory_order_relaxed);
+            const int version = wanted && gsHwTemporalAvailable(wanted) == 1 ? wanted : 0;
+            if (version != m_temporalVersion)
+            {
+                m_temporalVersion = version;
+                invalidateTargetCache();
+                m_tPending = m_tShown = -1;
+                m_tPrev = {};
+            }
+            m_tScene = {};
+            m_tVectors = {};
+            if (!version)
+                return;
+            for (const NativeDrawCmd &d : f.nativeDraws)
+                if (d.s.fbw == 10u && d.s.zte && !d.s.zmsk)
+                {
+                    m_tScene.fbp = d.s.fbp;
+                    m_tScene.zbp = d.s.zbp;
+                    m_tScene.active = true;
+                    break;
+                }
+            if (!m_tScene.active)
+                return;
+            const Scale s = scaleFor(m_tScene.fbp, 10u);
+            m_tScene.w = px(640.0f, s.x);
+            m_tScene.h = px(448.0f, s.y);
+            const auto [ow, oh] = outputSize();
+            // (a window smaller than the picture: antialiasing only, as large as it is drawn)
+            m_tScene.outW = std::clamp<uint32_t>(ow, m_tScene.w, std::max(8192u, m_tScene.w));
+            m_tScene.outH = std::clamp<uint32_t>(oh, m_tScene.h, std::max(8192u, m_tScene.h));
+            const float ratio = static_cast<float>(m_tScene.outW) / static_cast<float>(m_tScene.w);
+            m_tScene.mipBias = -std::log2(ratio) - 1.0f;
+            const uint32_t phases = std::max(8u, static_cast<uint32_t>(std::ceil(8.0f * ratio * ratio)));
+            static const bool still = std::getenv("PS2X_FSR_NO_JITTER") != nullptr;
+            const uint32_t i = 1u + m_tFrame++ % phases;
+            m_tScene.jitterX = still ? 0.0f : gstemporal::halton(i, 2u) - 0.5f;
+            m_tScene.jitterY = still ? 0.0f : gstemporal::halton(i, 3u) - 0.5f;
+            m_tScene.jx = m_tScene.jitterX / s.x;
+            m_tScene.jy = m_tScene.jitterY / s.y;
+        }
+
+        // the frame's jitter for a draw: the picture's 3D, not what covers the screen or copies a target pixel by pixel
+        std::array<float, 2> jitterFor(const HwState &s, bool native) const
+        {
+            if (!m_tScene.active || m_unjittered || s.fbp != m_tScene.fbp || s.fbw != 10u || (s.texIsRt && (s.fst || s.ztst < 2u)) ||
+                !(native || s.zte)) // (a render target read with a depth test: the reflection on car paint, over the paint)
+                return {0.0f, 0.0f};
+            return {m_tScene.jx, m_tScene.jy};
+        }
+
+        static bool coversScreen(const Frame &f, const DrawCmd &d)
+        {
+            if (d.count > 12u)
+                return false;
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (uint32_t i = 0; i < d.count; ++i)
+            {
+                const HwVertex &v = f.vertices[d.first + i];
+                x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y), y1 = std::max(y1, v.y);
+            }
+            return x0 <= 1.0f && x1 >= 639.0f && y0 <= 1.0f && y1 >= 447.0f;
+        }
+
+        // the finished picture copied into the shown buffer: its enlarged one is shown with it
+        void temporalCopied(uint32_t from, uint32_t to)
+        {
+            if (m_tPending >= 0 && from == m_tPendingFbp)
+            {
+                m_tShown = m_tPending;
+                m_tShownFbp = to;
+            }
+            else if (to == m_tShownFbp)
+                m_tShown = -1;
+        }
+
+        // something drawn into a buffer whose picture was enlarged already: the enlarged one lacks it
+        void temporalDrawn(uint32_t fbp)
+        {
+            if (m_tShown >= 0 && fbp == m_tShownFbp)
+                m_tShown = -1;
+            if (m_tPending >= 0 && fbp == m_tPendingFbp && !m_tScene.active)
+                m_tPending = -1;
+        }
+
+        rhi::Texture *temporalPicture(uint32_t fbp) const
+        {
+            if (!temporalWanted())
+                return nullptr;
+            if (m_tShown >= 0 && fbp == m_tShownFbp)
+                return m_tOut[m_tShown].get();
+            return m_tPending >= 0 && fbp == m_tPendingFbp ? m_tOut[m_tPending].get() : nullptr;
+        }
+
+        struct TemporalDraws // a frame's native draws, for the next one
+        {
+            std::vector<gstemporal::WorldDraw> world;
+            std::vector<gstemporal::Mover> movers;
+            std::vector<float> positions; // the movers' vertices, 3 floats each
+            int64_t builtNs = 0;
+            bool valid = false;
+        };
+
+        void temporalGather(const Frame &f, TemporalDraws &out) const
+        {
+            out.world.clear();
+            out.movers.clear();
+            out.positions.clear();
+            for (uint32_t i = 0; i < f.nativeDraws.size(); ++i)
+            {
+                const NativeDrawCmd &d = f.nativeDraws[i];
+                if (d.s.fbp != m_tScene.fbp || d.s.fbw != 10u || d.s.zmsk || !d.s.zte || d.instanceCount || d.drawCount < 3u)
+                    continue; // (what leaves no depth can't be told apart from what is behind it)
+                if ((d.kind == GSNativeDraw::VcsWorld || d.kind == GSNativeDraw::VcsLit) && !d.transient)
+                {
+                    const gstemporal::Mat w = gstemporal::windowMatrix(d.constants);
+                    if (d.kind == GSNativeDraw::VcsWorld) // (the camera is estimated from these: nearly all stand still)
+                        out.world.push_back({d.meshKey, w});
+                    if (const auto sm = m_tSamples.find(d.meshKey); sm != m_tSamples.end())
+                    {
+                        gstemporal::Mover m;
+                        m.key = d.meshKey;
+                        m.draw = i;
+                        m.first = gstemporal::Mover::kRigid;
+                        m.count = d.drawCount;
+                        m.m = w;
+                        m.lit = d.kind == GSNativeDraw::VcsLit;
+                        m.at[0] = gstemporal::windowPoint(m.m, sm->second.p[0]);
+                        m.at[1] = gstemporal::windowPoint(m.m, sm->second.p[2]);
+                        out.movers.push_back(m);
+                    }
+                }
+                else if (d.kind == GSNativeDraw::VcsLit && d.transient)
+                {
+                    const uint8_t *v = f.nativeBytes.data() + d.transientOffset;
+                    if (d.transientOffset + size_t(d.drawCount) * 48u > f.nativeBytes.size())
+                        continue;
+                    gstemporal::Mover m;
+                    m.key = gstemporal::litKey(v, d.drawCount, d.s.tme ? d.s.texKey : 0u);
+                    m.draw = i;
+                    m.first = static_cast<uint32_t>(out.positions.size() / 3u);
+                    m.count = d.drawCount;
+                    m.m = gstemporal::windowMatrix(d.constants);
+                    m.lit = true;
+                    out.positions.resize(out.positions.size() + size_t(d.drawCount) * 3u);
+                    float *p = out.positions.data() + size_t(m.first) * 3u;
+                    for (uint32_t k = 0; k < d.drawCount; ++k)
+                        std::memcpy(p + size_t(k) * 3u, v + size_t(k) * 48u, 12);
+                    m.at[0] = gstemporal::windowPoint(m.m, p);
+                    m.at[1] = gstemporal::windowPoint(m.m, p + size_t(d.drawCount / 2u) * 3u);
+                    out.movers.push_back(m);
+                }
+            }
+            out.builtNs = f.builtNs;
+            out.valid = true;
+        }
+
+        // The triangles the emulated VU1 drew into the scene with depth: car paint and its reflection
+        void temporalGatherPlain(const Frame &f, TemporalDraws &out)
+        {
+            const gstemporal::Mat back = gstemporal::fromWindow(m_tView);
+            const float a = static_cast<float>(m_tView.a), b = static_cast<float>(m_tView.b);
+            for (uint32_t i = 0; i < f.draws.size(); ++i)
+            {
+                const DrawCmd &d = f.draws[i];
+                if (d.s.fbp != m_tScene.fbp || d.s.fbw != 10u || d.s.zmsk || !d.s.zte || d.s.fst || d.s.mode != 0u ||
+                    d.s.fbmsk == 0xFFFFFFFFu || d.count < 3u)
+                    continue;
+                const HwVertex *v = f.vertices.data() + d.first;
+                gstemporal::Mover m;
+                m.key = (d.s.texKey * 0x9E3779B97F4A7C15ull) ^ (uint64_t(d.count) << 1) ^ 1u;
+                m.draw = i;
+                m.first = static_cast<uint32_t>(out.positions.size() / 3u);
+                m.count = d.count;
+                m.plain = true;
+                m.m = back;
+                const size_t at = out.positions.size();
+                out.positions.resize(at + size_t(d.count) * 3u);
+                float *p = out.positions.data() + at;
+                double sum[2] = {};
+                bool ok = true;
+                for (uint32_t k = 0; k < d.count && ok; ++k)
+                {
+                    const float off = v[k].z - a;
+                    ok = off > b * 1e-4f && (!d.s.tme || std::fabs(v[k].q) > 1e-12f);
+                    if (!ok)
+                        break;
+                    const float w = b / off;
+                    p[k * 3u] = v[k].x * w;
+                    p[k * 3u + 1u] = v[k].y * w;
+                    p[k * 3u + 2u] = w;
+                    if (d.s.tme)
+                    {
+                        sum[0] += v[k].s / v[k].q;
+                        sum[1] += v[k].t / v[k].q;
+                    }
+                }
+                if (!ok)
+                {
+                    out.positions.resize(at);
+                    continue;
+                }
+                if (d.s.tme)
+                {
+                    m.uv[0] = v[0].s / v[0].q;
+                    m.uv[1] = v[0].t / v[0].q;
+                    m.uv[2] = static_cast<float>(sum[0] / d.count);
+                    m.uv[3] = static_cast<float>(sum[1] / d.count);
+                }
+                m.at[0] = gstemporal::windowPoint(m.m, p);
+                m.at[1] = gstemporal::windowPoint(m.m, p + size_t(d.count / 2u) * 3u);
+                out.movers.push_back(m);
+            }
+        }
+
+        bool temporalReady()
+        {
+            if (m_motionCamera && m_motionDepth && m_motionObject && m_motionTriangles && m_motionMesh && m_motionLitMesh && m_motionCb)
+                return true;
+            const render::GsShaders &sh = render::gsShaders(m_dev.backend());
+            if (!sh.motionScreenVS.data)
+                return false;
+            rhi::PipelineDesc p;
+            p.vertex = sh.motionScreenVS;
+            p.pixel = sh.motionCameraPS;
+            p.topology = rhi::Topology::TriangleStrip;
+            p.blend.writeMask = 0x3;
+            p.name = "gs motion camera";
+            m_motionCamera = m_dev.createPipeline(p);
+            p.pixel = sh.motionDepthPS;
+            p.name = "gs upscaler depth";
+            m_motionDepth = m_dev.createPipeline(p);
+            p.vertex = sh.motionObjectVS;
+            p.pixel = sh.motionObjectPS;
+            p.attributes = {{"POSITION", 0, rhi::VertexFormat::Float3, 0}, {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12}};
+            p.stride = 24;
+            p.depthClip = false;
+            p.name = "gs motion objects";
+            m_motionObject = m_dev.createPipeline(p);
+            p.topology = rhi::Topology::Triangles; // the emulated VU1's
+            p.name = "gs motion triangles";
+            m_motionTriangles = m_dev.createPipeline(p);
+            p.topology = rhi::Topology::TriangleStrip;
+            p.attributes = {{"POSITION", 0, rhi::VertexFormat::Float3, 0}, {"TEXCOORD", 0, rhi::VertexFormat::Float3, 0}};
+            p.stride = 32; // the world's meshes: rigid, the same vertices in both frames
+            p.name = "gs motion meshes";
+            m_motionMesh = m_dev.createPipeline(p);
+            p.stride = 48; // the lit ones
+            p.name = "gs motion lit meshes";
+            m_motionLitMesh = m_dev.createPipeline(p);
+            m_motionCb = m_dev.createBuffer({sizeof(MotionConstants), rhi::BufferUsage::Constant, true, "gs motion constants"});
+            return m_motionCamera && m_motionDepth && m_motionObject && m_motionTriangles && m_motionMesh && m_motionLitMesh && m_motionCb;
+        }
+
+        // The frame's vectors and depth for FSR, from the scene as it is drawn now: once a frame, before the game clears its
+        // depth for the screen effects (or at its end). False: not this frame.
+        bool temporalVectors(const Frame &f)
+        {
+            if (m_tVectors.done)
+                return m_tVectors.ok;
+            endPass();
+            m_tVectors = {};
+            m_tVectors.done = true;
+            const auto start = ps2x::hostNow();
+            const TemporalScene &t = m_tScene;
+            const auto rt = m_rts.find(t.fbp);
+            const Scale s = scaleFor(t.fbp, 10u);
+            const bool frame = m_frameScale.x > 0.0f && s == m_frameScale;
+            const auto dz = m_depth.find(t.zbp | (frame ? 0x80000000u : 0u));
+            auto give = [&](const char *why) {
+                m_tPending = -1;
+                m_tPrev.valid = false;
+                temporalReport(why);
+                return false;
+            };
+            if (rt == m_rts.end() || !rt->second.color || dz == m_depth.end() || !dz->second.tex || rt->second.samples != 1u || !temporalReady())
+                return give("the picture has no colour or depth target");
+            Depth &depth = dz->second;
+            if (!(depth.tex->desc().usage & rhi::UsageSampled)) // made before the upscaler was switched on: again next frame
+            {
+                invalidateTargetCache();
+                m_depth.erase(dz);
+                return give("depth not readable yet");
+            }
+            if (rt->second.color->desc().width < t.w || rt->second.color->desc().height < t.h || depth.tex->desc().width < t.w ||
+                depth.tex->desc().height < t.h)
+                return give("targets smaller than the picture");
+            for (auto &out : m_tOut)
+                if (!out || out->desc().width != t.outW || out->desc().height != t.outH)
+                {
+                    m_tShown = m_tPending = -1;
+                    out = m_dev.createTexture({t.outW, t.outH, rhi::Format::RGBA8, rhi::UsageSampled | rhi::UsageStorage, "gs upscaled"});
+                }
+            if (!m_tMotion || m_tMotion->desc().width != t.w || m_tMotion->desc().height != t.h)
+                m_tMotion = m_dev.createTexture({t.w, t.h, rhi::Format::RG16F, rhi::UsageSampled | rhi::UsageRenderTarget, "gs motion"});
+            if (!m_tDepth || m_tDepth->desc().width != t.w || m_tDepth->desc().height != t.h)
+                m_tDepth = m_dev.createTexture({t.w, t.h, rhi::Format::R32F, rhi::UsageSampled | rhi::UsageRenderTarget, "gs upscaler depth"});
+            if (!m_tOut[0] || !m_tOut[1] || !m_tMotion || !m_tDepth)
+                return give("no memory for its pictures");
+
+            auto lap = [&, last = ps2x::hostNow()](double &ms) mutable {
+                const auto now = ps2x::hostNow();
+                ms = std::chrono::duration<double, std::milli>(now - last).count();
+                last = now;
+            };
+            temporalGather(f, m_tCur);
+            lap(m_tVectors.gatherMs);
+            gstemporal::Camera cam;
+            if (m_tPrev.valid)
+                cam = gstemporal::Camera::estimate(m_tCur.world, m_tPrev.world);
+            if (cam.view.valid)
+                m_tView = cam.view;
+            else if (!m_tCur.world.empty())
+                if (const gstemporal::View v = gstemporal::viewOf(m_tCur.world[0].m, 224.0); v.valid)
+                    m_tView = v;
+            if (!m_tView.valid)
+                return give("no view yet");
+            for (const gstemporal::Mover &m : m_tCur.movers) // the angle: from a lit one (View)
+                if (m.lit && m.first != gstemporal::Mover::kRigid) // (the cached ones are stored squeezed too)
+                {
+                    if (const gstemporal::View v = gstemporal::viewOf(m.m, 224.0); v.valid && v.fovY > 0.1 && v.fovY < 2.8)
+                        m_tFovY = v.fovY;
+                    break;
+                }
+            lap(m_tVectors.cameraMs);
+            temporalGatherPlain(f, m_tCur);
+            lap(m_tVectors.plainMs);
+            m_tVectors.moving = temporalMotion(cam, s, *depth.tex);
+            lap(m_tVectors.drawMs);
+            m_tVectors.cam = cam;
+            m_tVectors.cpuMs = std::chrono::duration<double, std::milli>(ps2x::hostNow() - start).count();
+            m_tVectors.ok = true;
+            return true;
+        }
+
+        void temporalEnd(const Frame &f)
+        {
+            if (!m_tScene.active || !temporalVectors(f))
+                return;
+            const TemporalScene &t = m_tScene;
+            const gstemporal::Camera &cam = m_tVectors.cam;
+            const auto rt = m_rts.find(t.fbp);
+            const Scale s = scaleFor(t.fbp, 10u);
+            if (rt == m_rts.end() || !rt->second.color || rt->second.color->desc().width < t.w || rt->second.color->desc().height < t.h)
+                return;
+            rhi::TemporalUpscaleDesc d;
+            d.version = m_temporalVersion == 4 ? rhi::TemporalUpscaler::Fsr4 : rhi::TemporalUpscaler::Fsr3;
+            d.color = rt->second.color.get();
+            d.depth = m_tDepth.get();
+            d.motion = m_tMotion.get();
+            const int slot = m_tShown == 0 ? 1 : 0;
+            d.output = m_tOut[slot].get();
+            d.renderWidth = t.w;
+            d.renderHeight = t.h;
+            d.jitterX = t.jitterX;
+            d.jitterY = t.jitterY;
+            d.motionScaleX = s.x; // PS2 pixels to the picture's
+            d.motionScaleY = s.y;
+            d.sharpness = g_temporalSharpness.load(std::memory_order_relaxed);
+            const double ms = m_tPrev.valid && f.builtNs > m_tPrev.builtNs ? (f.builtNs - m_tPrev.builtNs) / 1e6 : 16.7;
+            d.frameMs = static_cast<float>(std::clamp(ms, 1.0, 100.0));
+            d.cameraNear = kTemporalNear;
+            d.cameraFar = kTemporalFar;
+            d.cameraFovY = static_cast<float>(m_tFovY);
+            d.reset = !cam.valid || cam.cut;
+            static const bool view = [] {
+                const char *e = std::getenv("PS2X_FSR_VIEW");
+                return e && *e && *e != '0';
+            }();
+            d.debugView = view;
+            temporalDump(*rt->second.color);
+            const bool ok = m_dev.temporalUpscale(d);
+            resetExecStateCache();
+            m_tPending = ok ? slot : -1;
+            m_tPendingFbp = t.fbp;
+            std::swap(m_tCur, m_tPrev);
+            m_tResets += d.reset ? 1u : 0u;
+            ++m_tCount;
+            if (!ok)
+                return temporalReport("the upscaler refused the frame");
+            const auto now = ps2x::hostNow();
+            if (now - m_tReported > std::chrono::seconds(1))
+            {
+                m_tReported = now;
+                char b[448];
+                std::snprintf(b, sizeof(b),
+                              "FSR %d %ux%u -> %ux%u, camera %u/%u meshes agree (moved %.1f), objects %zu (%u moving), depth %.5f + %.5f / m, fov %.1f, "
+                              "%llu resets in %llu frames, motion %.2f ms (gather %.2f, camera %.2f, triangles %.2f, match %.2f, rest %.2f)",
+                              m_temporalVersion, t.w, t.h, t.outW, t.outH, cam.agreeing, cam.candidates, cam.moved, m_tPrev.movers.size(), m_tVectors.moving,
+                              m_tView.a, m_tView.b, m_tFovY * 57.29578, (unsigned long long)m_tResets, (unsigned long long)m_tCount, m_tVectors.cpuMs, m_tVectors.gatherMs, m_tVectors.cameraMs, m_tVectors.plainMs, m_tVectors.matchMs,
+                              m_tVectors.drawMs - m_tVectors.matchMs);
+                temporalReport(b);
+            }
+        }
+
+        // PS2X_FSR_DUMP=<folder>: every 40th frame's picture, the one before it and the vectors between them, as raw files
+        // (tools/fsr_check.py moves the one by the vectors and compares)
+        void temporalDump(rhi::Texture &color)
+        {
+            static const char *dir = std::getenv("PS2X_FSR_DUMP");
+            if (!dir || !*dir || m_tCount % 40u < 38u)
+                return;
+            const bool last = m_tCount % 40u == 39u;
+            const uint32_t w = m_tScene.w, h = m_tScene.h;
+            std::vector<uint8_t> px(size_t(w) * h * 4u);
+            auto write = [&](rhi::Texture &t, const char *what) {
+                if (!m_dev.readTexture(t, 0, 0, w, h, px.data(), w * 4u))
+                    return;
+                char name[64];
+                std::snprintf(name, sizeof(name), "/%06llu_%ux%u_%s.raw", (unsigned long long)(m_tCount / 40u), w, h, what);
+                if (std::FILE *o = std::fopen((std::string(dir) + name).c_str(), "wb"))
+                {
+                    std::fwrite(px.data(), 1, px.size(), o);
+                    std::fclose(o);
+                }
+            };
+            write(color, last ? "now" : "then");
+            if (last)
+                write(*m_tMotion, "motion");
+        }
+
+        // a mesh's vertices on the GPU: a buffer of its own or its place in the arena (as draw() finds them)
+        rhi::Buffer *worldMeshBuffer(uint64_t key, uint32_t &offset)
+        {
+            offset = 0u;
+            if (const auto m = m_meshes.find(key); m != m_meshes.end())
+                return m->second.buf.get();
+            const auto a = m_arenaMeshes.find(key);
+            if (a == m_arenaMeshes.end() || !a->second.vbCount || !m_worldVb)
+                return nullptr;
+            offset = a->second.vbOffset * 32u;
+            return m_worldVb.get();
+        }
+
+        void temporalReport(const char *text)
+        {
+            std::lock_guard<std::mutex> lock(g_temporalReportMutex);
+            if (g_temporalReport == text)
+                return;
+            g_temporalReport = text;
+            static const bool log = std::getenv("PS2X_FSR_LOG") != nullptr;
+            if (log)
+                std::fprintf(stderr, "[gs-hw] upscaler: %s\n", text);
+        }
+
+        // The target of vectors: the static world by its depth, then what moved by itself. Returns how many of those.
+        uint32_t temporalMotion(const gstemporal::Camera &cam, Scale s, rhi::Texture &depth)
+        {
+            endPass();
+            rhi::PassDesc p;
+            p.color = m_tMotion.get();
+            p.clearColor = true;
+            p.clearRgba[3] = 0.0f;
+            p.name = "gs motion";
+            const bool still = !cam.valid;
+            uint32_t moving = 0;
+            MotionConstants c{};
+            c.view[0] = s.x;
+            c.view[1] = s.y;
+            c.view[2] = pixelCentreOffset() + m_tScene.jx;
+            c.view[3] = pixelCentreOffset() + m_tScene.jy;
+            c.target[0] = 2.0f * s.x / static_cast<float>(m_tScene.w);
+            c.target[1] = 2.0f * s.y / static_cast<float>(m_tScene.h);
+            c.target[2] = static_cast<float>(m_tView.depthAt(kTemporalFar * 0.5));
+            // the movers' vertices with both frames' positions, before the pass (one buffer)
+            struct Object
+            {
+                uint32_t first, count;
+                const gstemporal::Mover *now, *then;
+                rhi::Buffer *mesh = nullptr; // a rigid one's own vertices, at `first` bytes
+            };
+            m_tObjects.clear();
+            std::vector<Object> objects;
+            static const bool camOnly = std::getenv("PS2X_FSR_CAMERA_ONLY") != nullptr; // (diagnostics)
+            if (!still && !camOnly)
+            {
+                const auto start = ps2x::hostNow();
+                gstemporal::match(m_tCur.movers, m_tPrev.movers, cam.toPrev, m_tMatch);
+                m_tVectors.matchMs = std::chrono::duration<double, std::milli>(ps2x::hostNow() - start).count();
+                for (size_t i = 0; i < m_tCur.movers.size(); ++i)
+                {
+                    if (m_tMatch[i] < 0)
+                        continue;
+                    const gstemporal::Mover &now = m_tCur.movers[i], &then = m_tPrev.movers[static_cast<size_t>(m_tMatch[i])];
+                    if (now.first == gstemporal::Mover::kRigid)
+                    {
+                        if (then.first != now.first)
+                            continue;
+                        const auto sm = m_tSamples.find(now.key);
+                        if (sm == m_tSamples.end())
+                            continue;
+                        const gstemporal::Mat alone = cam.toPrev.mul(now.m);
+                        double most = 0.0;
+                        for (const auto &q : sm->second.p)
+                        {
+                            const gstemporal::Vec4 u = gstemporal::windowPoint(alone, q), v = gstemporal::windowPoint(then.m, q);
+                            if (u.w > 0.1 && v.w > 0.1)
+                                most = std::max(most, std::max(std::fabs(u.x - v.x), std::fabs(u.y - v.y)));
+                        }
+                        uint32_t offset = 0u;
+                        rhi::Buffer *mesh = most < 0.05 ? nullptr : worldMeshBuffer(now.key, offset);
+                        if (mesh)
+                            objects.push_back({offset, now.count, &now, &then, mesh});
+                        continue;
+                    }
+                    const float *a = m_tCur.positions.data() + size_t(now.first) * 3u;
+                    const float *b = m_tPrev.positions.data() + size_t(then.first) * 3u;
+                    // off by less than a twentieth of a PS2 pixel from the camera's motion: the static world's vectors do
+                    const gstemporal::Mat still2 = cam.toPrev.mul(now.m);
+                    double most = 0.0;
+                    const uint32_t step = std::max(1u, now.count / 12u);
+                    for (uint32_t k = 0; k < now.count; k += step)
+                    {
+                        const gstemporal::Vec4 u = gstemporal::windowPoint(still2, a + size_t(k) * 3u),
+                                               v = gstemporal::windowPoint(then.m, b + size_t(k) * 3u);
+                        if (u.w > 0.0 && v.w > 0.0)
+                            most = std::max(most, std::max(std::fabs(u.x - v.x), std::fabs(u.y - v.y)));
+                    }
+                    if (most < 0.05)
+                        continue;
+                    objects.push_back({static_cast<uint32_t>(m_tObjects.size() / 6u), now.count, &now, &then, nullptr});
+                    const size_t at = m_tObjects.size();
+                    m_tObjects.resize(at + size_t(now.count) * 6u);
+                    float *o = m_tObjects.data() + at;
+                    for (uint32_t k = 0; k < now.count; ++k, a += 3, b += 3, o += 6)
+                    {
+                        std::memcpy(o, a, 12);
+                        std::memcpy(o + 3, b, 12);
+                    }
+                }
+                const size_t bytes = m_tObjects.size() * sizeof(float);
+                if (bytes)
+                {
+                    if (!m_motionVb || m_motionVbCapacity < bytes)
+                    {
+                        m_motionVbCapacity = std::max<size_t>(bytes + bytes / 2, 1u << 20);
+                        m_motionVb = m_dev.createBuffer({m_motionVbCapacity, rhi::BufferUsage::Vertex, true, "gs motion vertices"});
+                    }
+                    if (m_motionVb)
+                        m_dev.updateBuffer(*m_motionVb, m_tObjects.data(), bytes);
+                    else
+                        std::erase_if(objects, [](const Object &o) { return !o.mesh; });
+                }
+            }
+            m_dev.beginPass(p);
+            if (!still)
+            {
+                m_dev.setScissor(0, 0, static_cast<int>(m_tScene.w), static_cast<int>(m_tScene.h));
+                cam.toPrev.store(c.cur);
+                m_dev.setPipeline(*m_motionCamera);
+                m_dev.updateBuffer(*m_motionCb, &c, sizeof(c));
+                m_dev.setConstants(0, *m_motionCb);
+                m_dev.setTexture(0, &depth, m_point.get());
+                m_dev.draw(4);
+                if (!objects.empty())
+                {
+                    std::stable_partition(objects.begin(), objects.end(), [](const Object &o) { return !o.mesh; });
+                    const rhi::Pipeline *bound = nullptr;
+                    for (const Object &o : objects)
+                    {
+                        rhi::Pipeline *want = !o.mesh ? (o.now->plain ? m_motionTriangles.get() : m_motionObject.get()) : o.now->lit ? m_motionLitMesh.get() : m_motionMesh.get();
+                        if (want != bound)
+                        {
+                            m_dev.setPipeline(*want);
+                            if (!o.mesh)
+                                m_dev.setVertexBuffer(*m_motionVb, 0);
+                            bound = want;
+                        }
+                        if (o.mesh)
+                            m_dev.setVertexBuffer(*o.mesh, o.first);
+                        o.now->m.store(c.cur);
+                        o.then->m.store(c.prev);
+                        m_dev.updateBuffer(*m_motionCb, &c, sizeof(c));
+                        m_dev.setConstants(0, *m_motionCb);
+                        m_dev.draw(o.count, o.mesh ? 0u : o.first);
+                    }
+                }
+                moving = static_cast<uint32_t>(objects.size());
+                m_dev.setTexture(0, nullptr, nullptr);
+            }
+            m_dev.endPass();
+            // the depth for FSR
+            p.color = m_tDepth.get();
+            p.name = "gs upscaler depth";
+            m_dev.beginPass(p);
+            c.cur[0] = static_cast<float>(m_tView.a);
+            c.cur[1] = static_cast<float>(m_tView.b);
+            c.cur[2] = kTemporalNear;
+            c.cur[3] = kTemporalFar;
+            m_dev.setPipeline(*m_motionDepth);
+            m_dev.updateBuffer(*m_motionCb, &c, sizeof(c));
+            m_dev.setConstants(0, *m_motionCb);
+            m_dev.setTexture(0, &depth, m_point.get());
+            m_dev.draw(4);
+            m_dev.setTexture(0, nullptr, nullptr);
+            m_dev.endPass();
+            return moving;
+        }
+
+        int m_temporalVersion = 0; // 3, 4: on (asked for and available), 0: off
+        TemporalScene m_tScene;
+        bool m_unjittered = false; // the draw being made covers the screen
+        uint32_t m_tFrame = 0;
+        TemporalDraws m_tCur, m_tPrev;
+        std::vector<int32_t> m_tMatch;
+        std::vector<float> m_tObjects;
+        struct TemporalVectors
+        {
+            bool done = false, ok = false;
+            gstemporal::Camera cam;
+            uint32_t moving = 0;
+            double cpuMs = 0.0, gatherMs = 0.0, cameraMs = 0.0, plainMs = 0.0, matchMs = 0.0, drawMs = 0.0;
+        } m_tVectors;
+        gstemporal::View m_tView;
+        double m_tFovY = 0.97; // 70 degrees across at 4:3
+        static constexpr float kTemporalNear = 0.1f, kTemporalFar = 10000.0f; // metres: the planes of the depth FSR gets
+        std::unique_ptr<rhi::Texture> m_tOut[2], m_tMotion, m_tDepth;
+        int m_tPending = -1, m_tShown = -1;           // of m_tOut: the last frame's, the one of the shown buffer
+        uint32_t m_tPendingFbp = 0, m_tShownFbp = ~0u; // the buffers they stand for
+        std::unique_ptr<rhi::Pipeline> m_motionCamera, m_motionDepth, m_motionObject, m_motionTriangles, m_motionMesh, m_motionLitMesh;
+        std::unordered_map<uint64_t, gstemporal::Samples> m_tSamples; // by mesh key, of the meshes on the GPU
+        std::unique_ptr<rhi::Buffer> m_motionCb, m_motionVb;
+        size_t m_motionVbCapacity = 0;
+        uint64_t m_tResets = 0, m_tCount = 0;
+        std::chrono::steady_clock::time_point m_tReported{};
+
 
         rhi::Texture &readable(Rt &rt)
         {
@@ -2480,7 +3182,7 @@ namespace
             d.width = std::max(1u, px(static_cast<float>(w), s.x));
             d.height = std::max(1u, px(static_cast<float>(h), s.y));
             d.format = depth ? rhi::Format::D32F : rhi::Format::RGBA8;
-            d.usage = depth ? (m_gpuWorldReady ? (rhi::UsageDepth | rhi::UsageSampled) : rhi::UsageDepth)
+            d.usage = depth ? (m_gpuWorldReady || temporalWanted() ? (rhi::UsageDepth | rhi::UsageSampled) : rhi::UsageDepth)
                             : (rhi::UsageRenderTarget | rhi::UsageSampled);
             d.name = depth ? "gs depth" : "gs target";
             // [gta-recomp] a colour target of this size given back by a drop or a growth (spareTarget), cleared below like
@@ -3268,7 +3970,10 @@ namespace
             Rt &dst = rtFor(s.fbp, s.fbw, s.scy1 + 1u);
             hudOnDraw(s);
             if (plain)
+            {
                 blurHistoryKeep(f, src->second, s.rtFbp, s.fbp); // [gta-recomp] the finished picture, for the motion blur
+                temporalCopied(s.rtFbp, s.fbp);
+            }
             if (plain && dst.scale == src->second.scale && dst.samples == 1u) // a multisampled copy is drawn (below)
             {
                 rhi::Texture &from = readable(src->second);
@@ -3840,6 +4545,7 @@ namespace
                     // [gta-recomp][sa] VCS_TEX1_MIPS=0 ignores TEX1 MXL/MMIN/K LOD selection; `tex1mips 0|1` switches live.
                     if (!replacement && tex1MipsFlag().load(std::memory_order_relaxed))
                         c.dstScale[2] = gsFilterSpareToBias(s.filterSpare);
+                    c.dstScale[2] += m_tScene.active ? m_tScene.mipBias : 0.0f; // [gta-recomp] FSR 3.1 / 4.1
                 }
             }
             static const int gather = [] {
@@ -4306,10 +5012,14 @@ namespace
 
             const auto *lastDc = reinterpret_cast<const DrawConstants *>(m_drawCbLast.data);
             const float pco = pixelCentreOffset();
+            const std::array<float, 2> jit = jitterFor(s, true);
             if (!m_drawCbLast.valid || m_drawCbLast.size != sizeof(DrawConstants) ||
-                lastDc->targetRtFix[0] != targetW || lastDc->targetRtFix[1] != targetH || lastDc->rtOrigin[2] != pco)
+                lastDc->targetRtFix[0] != targetW || lastDc->targetRtFix[1] != targetH || lastDc->rtOrigin[2] != pco ||
+                lastDc->jitter[0] != jit[0] || lastDc->jitter[1] != jit[1])
             {
                 DrawConstants dc{};
+                dc.jitter[0] = jit[0];
+                dc.jitter[1] = jit[1];
                 dc.targetRtFix[0] = targetW;
                 dc.targetRtFix[1] = targetH;
                 dc.rtOrigin[2] = pco;
@@ -4728,11 +5438,15 @@ namespace
             }
 
             const float pco = pixelCentreOffset();
+            const std::array<float, 2> jit = jitterFor(f.nativeDraws[f.cmds[ci].index].s, true); // (one target per batch)
             const auto *lastDc = reinterpret_cast<const DrawConstants *>(m_drawCbLast.data);
             if (!m_drawCbLast.valid || m_drawCbLast.size != sizeof(DrawConstants) ||
-                lastDc->targetRtFix[0] != batchW || lastDc->targetRtFix[1] != batchH || lastDc->rtOrigin[2] != pco)
+                lastDc->targetRtFix[0] != batchW || lastDc->targetRtFix[1] != batchH || lastDc->rtOrigin[2] != pco ||
+                lastDc->jitter[0] != jit[0] || lastDc->jitter[1] != jit[1])
             {
                 DrawConstants dc{};
+                dc.jitter[0] = jit[0];
+                dc.jitter[1] = jit[1];
                 dc.targetRtFix[0] = batchW;
                 dc.targetRtFix[1] = batchH;
                 dc.rtOrigin[2] = pco;
@@ -5008,6 +5722,13 @@ namespace
             rhi::Sampler *hwSampler = nullptr;
             (void)resolveSamplersAndFillConstants(s, tex, texStochastic, rtScale, targetScale, plainTexture, target,
                                                   native != nullptr, targetW, targetH, c, hwSampler);
+            if (!layer)
+            {
+                const std::array<float, 2> jit = jitterFor(s, native != nullptr);
+                c.jitter[0] = jit[0];
+                c.jitter[1] = jit[1];
+                temporalDrawn(s.fbp);
+            }
 
             GsBlend b;
             uint8_t mask = 0u, afail = 0u;

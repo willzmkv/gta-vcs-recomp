@@ -123,6 +123,11 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gs_world_arena_ps7_dual_noz.h"
 #include "dxbc/gs_world_arena_ps7_ca_noz.h"
 #include "dxbc/hiz_mip0_cs.h"
+#include "dxbc/motion_screen_vs.h"
+#include "dxbc/motion_camera_ps.h"
+#include "dxbc/motion_depth_ps.h"
+#include "dxbc/motion_object_vs.h"
+#include "dxbc/motion_object_ps.h"
 #include "dxbc/hiz_mip0_msaa_cs.h"
 #include "dxbc/hiz_downsample_cs.h"
 #include "dxbc/hiz_tail_cs.h"
@@ -250,6 +255,11 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_world_arena_ps7_dual_noz.h"
 #include "spirv/gs_world_arena_ps7_ca_noz.h"
 #include "spirv/hiz_mip0_cs.h"
+#include "spirv/motion_screen_vs.h"
+#include "spirv/motion_camera_ps.h"
+#include "spirv/motion_depth_ps.h"
+#include "spirv/motion_object_vs.h"
+#include "spirv/motion_object_ps.h"
 #include "spirv/hiz_mip0_msaa_cs.h"
 #include "spirv/hiz_downsample_cs.h"
 #include "spirv/hiz_tail_cs.h"
@@ -339,6 +349,11 @@ namespace render
             {kGpuCullPass2CS, sizeof(kGpuCullPass2CS)},
             {kGpuUpdateVisCS, sizeof(kGpuUpdateVisCS)},
             {kGsSkinnedVS, sizeof(kGsSkinnedVS)},
+            {kMotionScreenVS, sizeof(kMotionScreenVS)},
+            {kMotionCameraPS, sizeof(kMotionCameraPS)},
+            {kMotionDepthPS, sizeof(kMotionDepthPS)},
+            {kMotionObjectVS, sizeof(kMotionObjectVS)},
+            {kMotionObjectPS, sizeof(kMotionObjectPS)},
         };
         if (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12) // (DXBC runs on D3D12 as it is)
             return dxbc;
@@ -420,6 +435,11 @@ namespace render
             {kGpuCullPass2CS_spv, sizeof(kGpuCullPass2CS_spv)},
             {kGpuUpdateVisCS_spv, sizeof(kGpuUpdateVisCS_spv)},
             {kGsSkinnedVS_spv, sizeof(kGsSkinnedVS_spv)},
+            {kMotionScreenVS_spv, sizeof(kMotionScreenVS_spv)},
+            {kMotionCameraPS_spv, sizeof(kMotionCameraPS_spv)},
+            {kMotionDepthPS_spv, sizeof(kMotionDepthPS_spv)},
+            {kMotionObjectVS_spv, sizeof(kMotionObjectVS_spv)},
+            {kMotionObjectPS_spv, sizeof(kMotionObjectPS_spv)},
         };
         if (backend == rhi::Backend::Vulkan)
             return spirv;

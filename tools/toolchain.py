@@ -1402,7 +1402,9 @@ def deps_defines(deps_dir=DEPS_DIR):
     defines = []
     for name in sorted(os.listdir(deps_dir)):
         path = os.path.join(deps_dir, name)
-        if os.path.isdir(path):
+        if name == "fidelityfx":  # AMD's FSR DLLs (third_party/fidelityfx/fidelityfx.cmake)
+            defines.append("-DVCS_FSR_DLL_DIR=" + path.replace(os.sep, "/"))
+        elif os.path.isdir(path):
             defines.append("-DFETCHCONTENT_SOURCE_DIR_%s=%s" % (name.upper(), path.replace(os.sep, "/")))
         elif name.startswith("ffmpeg-") and name.endswith(".zip"):
             defines.append("-DFFMPEG_PREBUILT_URL=" + path.replace(os.sep, "/"))

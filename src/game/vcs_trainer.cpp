@@ -1616,4 +1616,12 @@ namespace vcs::trainer
         while (g_notices.size() > 8)
             g_notices.pop_front();
     }
+
+    void notify(const std::string &text)
+    {
+        std::lock_guard<std::mutex> lock(g_noticesMutex);
+        g_notices.push_back({text, now(), false});
+        while (g_notices.size() > 8)
+            g_notices.pop_front();
+    }
 }

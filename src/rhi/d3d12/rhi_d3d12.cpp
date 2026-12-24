@@ -16,6 +16,7 @@
 //   owner records the copies into the set-up commands at its next submit;
 // - Dear ImGui is drawn through the RHI by render::UiRenderer, as with Vulkan.
 #include "rhi/rhi.h"
+#include "rhi/fsr.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,6 +29,7 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include "fidelityfx/api/include/dx12/ffx_api_dx12.h"
 #ifdef DeviceCapabilities
 #undef DeviceCapabilities
 #endif
@@ -149,6 +151,7 @@ namespace rhi
             {
             case Format::RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
             case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
+            case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
             case Format::D32F: return DXGI_FORMAT_R32_TYPELESS; // DSV D32_FLOAT, SRV R32_FLOAT
             case Format::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
             case Format::BC1: return DXGI_FORMAT_BC1_UNORM;
@@ -1204,6 +1207,8 @@ namespace rhi
                     submit(false);
                 }
                 waitIdle();
+                if (m_fsr)
+                    m_fsr->destroy();
                 printDebugMessages();
                 m_offscreenBack.reset();
                 m_core->alive = false;
@@ -2148,6 +2153,48 @@ namespace rhi
                 m_cmd->Dispatch(groupX, groupY, groupZ);
             }
 
+            // ---- FSR 3.1 / 4.1 (rhi/fsr.h) --------------------------------------------------------------------------
+            bool temporalUpscalerAvailable(TemporalUpscaler version) override { return fsr().available(version); }
+
+            bool temporalUpscale(const TemporalUpscaleDesc &d) override
+            {
+                if (m_inPass)
+                    endPassInternal();
+                if (!m_recording || !fsr().prepare(d, [this] { flushAndWait(); }))
+                    return false;
+                DxTexture *in[3] = {static_cast<DxTexture *>(d.color), static_cast<DxTexture *>(d.depth), static_cast<DxTexture *>(d.motion)};
+                auto &out = *static_cast<DxTexture *>(d.output);
+                FfxApiResource r[3];
+                for (int i = 0; i < 3; ++i)
+                {
+                    transition(*in[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    r[i] = ffxApiGetResourceDX12(in[i]->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                }
+                r[1].description.format = FFX_API_SURFACE_FORMAT_R32_FLOAT; // (the depth's resource is typeless)
+                transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                flushBarriers();
+                pushMarker("fsr");
+                const bool ok = fsr().record(m_cmd.Get(), d, r[0], r[1], r[2],
+                                             ffxApiGetResourceDX12(out.resource.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS));
+                popMarker();
+                for (DxTexture *t : in)
+                    transition(*t, t->resting);
+                transition(out, out.resting);
+                bindListState();
+                return ok;
+            }
+
+            fsr::Upscaler &fsr()
+            {
+                if (!m_fsr)
+                {
+                    m_fsrBackend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+                    m_fsrBackend.device = m_core->device.Get();
+                    m_fsr = std::make_unique<fsr::Upscaler>(L"amd_fidelityfx_loader_dx12.dll", m_core->device.Get(), &m_fsrBackend.header);
+                }
+                return *m_fsr;
+            }
+
             void uavBarrier(Buffer *buffer, Texture *texture) override
             {
                 if (m_inPass)
@@ -2811,6 +2858,14 @@ namespace rhi
                 m_cmd = newList();
                 m_init.Reset();
                 m_recording = true;
+                bindListState();
+                m_markerDepth = 0;
+            }
+
+            // What every draw relies on, and nothing else: a new list has no state, and one somebody else recorded into
+            // (temporalUpscale) not ours - everything is set again at the next draw
+            void bindListState()
+            {
                 ID3D12DescriptorHeap *heaps[2] = {m_views.Get(), m_samplerHeap.Get()};
                 m_cmd->SetDescriptorHeaps(2, heaps);
                 m_cmd->SetGraphicsRootSignature(m_root.Get());
@@ -2819,7 +2874,6 @@ namespace rhi
                     m_cmd->SetGraphicsRootDescriptorTable(kRootBindlessSrv, m_bindlessSrvGpu);
                     m_cmd->SetGraphicsRootDescriptorTable(kRootBindlessSamplers, m_bindlessSamplerGpu);
                 }
-                // a new list has no state: everything is set again at the next draw
                 m_boundPso = nullptr;
                 m_emittedTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
                 std::fill(std::begin(m_emittedCbv), std::end(m_emittedCbv), D3D12_GPU_VIRTUAL_ADDRESS(~0ull));
@@ -2832,7 +2886,6 @@ namespace rhi
                 m_emittedViewportValid = m_emittedScissorValid = m_emittedBlendValid = false;
                 m_texturesDirty = m_gfxStorageDirty = m_buffersDirty = m_viewportDirty = m_scissorDirty = m_blendDirty = true;
                 m_uniformDirtyMask = static_cast<uint8_t>((1u << kUniformSlots) - 1u);
-                m_markerDepth = 0;
             }
 
             ID3D12GraphicsCommandList *initCmd()
@@ -4212,6 +4265,8 @@ namespace rhi
             ComPtr<ID3D12RootSignature> m_root, m_computeRoot;
             ComPtr<ID3D12CommandSignature> m_indirectSig;
             ComPtr<ID3D12DescriptorHeap> m_views, m_samplerHeap;
+            ffxCreateBackendDX12Desc m_fsrBackend{};
+            std::unique_ptr<fsr::Upscaler> m_fsr; // made at the first question about it
             UINT m_viewIncrement = 0, m_samplerIncrement = 0;
             std::unordered_map<Table, UINT, TableHash> m_samplerTables;
             UINT m_samplerNext = 0;

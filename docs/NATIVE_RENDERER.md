@@ -816,6 +816,51 @@ Follows `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` (commi
   - `PS2X_GPU_CULL=0`: keep multi-draw indirect bucket submission active with compute frustum/bypass mode (`enableHiZ=0`).
   - `PS2X_HIZ_FREEZE=1` / control command `hiz freeze|unfreeze|toggle`: freeze/inspect Hi-Z occlusion + frustum cull state.
 
+### FSR 3.1 and 4.1 (2026-12-24)
+
+F2 > Graphics > Upscaler: Off, FSR 1, **FSR 3.1**, **FSR 4.1**. The last two are AMD's own libraries (FidelityFX SDK 2.4.0,
+MIT; `third_party/fidelityfx/README.md`), called through `rhi::Device::temporalUpscale` (`src/rhi/fsr.cpp`) on Vulkan and
+D3D12, Windows only. They need more than a picture: the frames before it, a sub-pixel jitter, a depth buffer and, for every
+pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temporal...`) and `gs_temporal.h` make it:
+
+- **Jitter:** a Halton offset added to the picture's 3D in `gs_draw.hlsl` (`jitter`), not to what covers the screen or copies
+  a target. A draw that reads a render target *with a depth test* is 3D: the reflection on car paint. Left unjittered it
+  passed its GEQUAL test in some frames and not in others, and the paint flickered.
+- **Camera:** every native draw carries its window matrix, so for a mesh that stands still `prev * inverse(cur)` takes this
+  frame's window to the last one's. The answer most of up to 48 world meshes agree on is the camera's.
+- **Vectors** (`motion.hlsl`): first the whole picture through the depth buffer and the camera's move, then over it what
+  moved by itself: meshes on the GPU (found again by content), models skinned on the CPU (by their texture coordinates) and
+  the triangles the emulated VU1 still draws, car paint (by texture, count and S/Q, T/Q; the depth gives back the distance).
+- **When:** the vectors and FSR's depth are made just before the game clears its depth for the screen effects (a rectangle
+  with the colour masked, after the 3D); the picture is enlarged at the frame's end, the HUD stays a layer over it.
+- **Depth:** the game's is `a + b / distance`, a > 0, which no near / far pair stands for: converted to an R32F one.
+- No MSAA with it (the vectors need one sample). A cut, a teleport or a size change resets the history.
+- What has no vectors of its own: particles, shadows and other draws without depth (they get those of what is behind them),
+  distant decorative peds and cars (the camera's), models cut by the picture's edge while the VU1 draws them.
+
+`python tools/fsr_check.py` (needs numpy) drives a car and warps the frame before by the vectors: the pictures must agree best
+with the vectors as they are, against none, 0.5, 0.8, 1.2 and 1.5 times as long. 2026-12-24: 20 of 20 pairs with FSR 3.1 on
+Vulkan, 19 of 20 with 4.1 on D3D12.
+
+At the police station with a full street, 4K window, cap 100 fps, RX 7700 XT / Ryzen 7 5800X (`PS2X_FRAME_STATS=0`; with it on
+the test's own read-back puts the CPU and the GPU in series):
+
+| Render resolution | Upscaler | Vulkan | D3D12 |
+|---|---|---|---|
+| 100 % | Off | 70 fps | - |
+| 67 % | Off, FSR 1 | 100 (the cap) | 100 (Off) |
+| 67 % | FSR 3.1 | 99 | 100 |
+| 67 % | FSR 4.1 | 71 | 71 |
+| 50 % | FSR 3.1 | 100 | - |
+| 50 % | FSR 4.1 | 81 | - |
+
+On the GPU FSR 3.1 takes 2.6 ms and 4.1 9.2 ms a frame there; making the vectors 0.2 ms on the GPU and 1.5 to 4 ms on the
+render thread, more with a fuller street.
+
+On the drive (`bench_avenue.py`, 4K, 67 %, one round, Vulkan): FSR 1 8.74 ms a frame (114 fps), FSR 3.1 9.18 ms (109 fps); p99
+13.9 and 14.9 ms. With the upscaler off, the reference scenes are the same as before the change (Vulkan). Seen clean with 3.1 and
+4.1 while driving by day and by night on both APIs; sparks look slightly bent (no vectors). Not compiled on Linux yet.
+
 ## Verification
 
 - Every stage: the stage 0 capture diff over the reference scenes; perf CSV

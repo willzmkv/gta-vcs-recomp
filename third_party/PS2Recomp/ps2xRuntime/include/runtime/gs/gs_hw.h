@@ -195,4 +195,12 @@ bool gsHwHiZFreeze();
 void gsHwSetRenderPercent(int percent);
 int gsHwRenderPercent();
 void gsHwSetDisplayAtFrameSize(bool on);
+// [gta-recomp] FSR 3.1 / 4.1 (rhi::Device::temporalUpscale) between the drawn picture and the shown one: 0 off, 3, 4.
+// While on, the picture's targets are not multisampled. Sharpness 0..1. Any thread.
+void gsHwSetTemporalUpscaler(int version);
+int gsHwTemporalUpscaler();
+void gsHwSetTemporalSharpness(float sharpness);
+// Whether the card (its driver, AMD's DLLs) has version 3 / 4: known once the renderer runs; -1 before.
+int gsHwTemporalAvailable(int version);
+std::string gsHwTemporalReport(); // one line: what it does now
 bool gsHwDisplayAtFrameSize();

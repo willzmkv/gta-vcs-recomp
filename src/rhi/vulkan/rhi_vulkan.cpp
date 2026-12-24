@@ -17,9 +17,12 @@
 // - New render targets and depth textures start cleared to zero (D3D drivers hand them out that way).
 // - Objects freed while the GPU may still use them are destroyed when their frame's fence has passed.
 #include "rhi/rhi.h"
+#include "rhi/fsr.h"
 #include "rhi/vulkan/vk_pipeline_cache.h"
 
 #include <volk.h>
+
+#include "fidelityfx/api/include/vk/ffx_api_vk.h"
 
 #define VMA_STATIC_VULKAN_FUNCTIONS 0
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
@@ -211,6 +214,7 @@ namespace rhi
             {
             case Format::RGBA8: return VK_FORMAT_R8G8B8A8_UNORM;
             case Format::R32F: return VK_FORMAT_R32_SFLOAT;
+            case Format::RG16F: return VK_FORMAT_R16G16_SFLOAT;
             case Format::D32F: return VK_FORMAT_D32_SFLOAT;
             case Format::BGRA8: return VK_FORMAT_B8G8R8A8_UNORM;
             case Format::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -673,6 +677,7 @@ namespace rhi
                     submit(false, VK_NULL_HANDLE);
                 }
                 vkDeviceWaitIdle(m_core->device);
+                m_fsr.destroy();
                 for (uint32_t i = 0; i < kFrames; ++i)
                     m_core->collect(i);
                 for (auto &f : m_core->takeOrphans())
@@ -1736,6 +1741,47 @@ namespace rhi
                 vkCmdDispatch(m_cmd, groupX, groupY, groupZ);
             }
 
+            // ---- FSR 3.1 / 4.1 (rhi/fsr.h) --------------------------------------------------------------------------
+            bool temporalUpscalerAvailable(TemporalUpscaler version) override { return m_fsr.available(version); }
+
+            bool temporalUpscale(const TemporalUpscaleDesc &d) override
+            {
+                if (m_inPass)
+                    endPassInternal();
+                if (!m_recording || !m_fsr.prepare(d, [this] {
+                        flushAndWait(); // (recording goes on after it)
+                        vkDeviceWaitIdle(m_core->device);
+                    }))
+                    return false;
+                VkTexture *in[3] = {static_cast<VkTexture *>(d.color), static_cast<VkTexture *>(d.depth), static_cast<VkTexture *>(d.motion)};
+                auto &out = *static_cast<VkTexture *>(d.output);
+                auto native = [](const VkTexture &t, uint32_t state) {
+                    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                    ci.imageType = VK_IMAGE_TYPE_2D;
+                    ci.format = t.format;
+                    ci.extent = {t.desc().width, t.desc().height, 1};
+                    ci.mipLevels = t.mips;
+                    ci.arrayLayers = 1;
+                    ci.usage = (t.desc().usage & UsageStorage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+                    return ffxApiGetResourceVK(reinterpret_cast<void *>(t.image), ffxApiGetImageResourceDescriptionVK(t.image, ci, 0), state);
+                };
+                FfxApiResource r[3];
+                for (int i = 0; i < 3; ++i)
+                {
+                    barrier(m_cmd, *in[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    r[i] = native(*in[i], FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                }
+                barrier(m_cmd, out, VK_IMAGE_LAYOUT_GENERAL);
+                pushMarker("fsr");
+                const bool ok = m_fsr.record(m_cmd, d, r[0], r[1], r[2], native(out, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS));
+                popMarker();
+                for (VkTexture *t : in)
+                    barrier(m_cmd, *t, t->resting);
+                barrier(m_cmd, out, out.resting);
+                forgetState();
+                return ok;
+            }
+
             void uavBarrier(Buffer *buffer, Texture *texture) override
             {
                 if (m_inPass)
@@ -2394,6 +2440,36 @@ namespace rhi
                 }
                 VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
                 f13.pNext = &f12;
+#ifdef _WIN32
+                // What AMD's sample enables for FSR 3.1 / 4.1's shaders (rhi/fsr.h), where the card has it: half floats,
+                // 8 and 16 bit integers, subgroup sizes, the integer dot product, cooperative matrices
+                VkPhysicalDeviceCooperativeMatrixFeaturesKHR haveMatrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableMatrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+                VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+                const bool matrixExt = deviceHas(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+                {
+                    VkPhysicalDeviceVulkan11Features have11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+                    VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+                    VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    q.pNext = &have11;
+                    have11.pNext = &have13;
+                    have13.pNext = matrixExt ? &haveMatrix : nullptr;
+                    vkGetPhysicalDeviceFeatures2(m_core->physical, &q);
+                    f11.storageBuffer16BitAccess = have11.storageBuffer16BitAccess;
+                    f11.uniformAndStorageBuffer16BitAccess = have11.uniformAndStorageBuffer16BitAccess;
+                    f12.shaderFloat16 = have12.shaderFloat16;
+                    f12.shaderInt8 = have12.shaderInt8;
+                    f12.storageBuffer8BitAccess = have12.storageBuffer8BitAccess;
+                    f12.uniformAndStorageBuffer8BitAccess = have12.uniformAndStorageBuffer8BitAccess;
+                    f12.shaderSubgroupExtendedTypes = have12.shaderSubgroupExtendedTypes;
+                    f12.vulkanMemoryModel = have12.vulkanMemoryModel;
+                    f12.vulkanMemoryModelDeviceScope = have12.vulkanMemoryModelDeviceScope;
+                    f13.subgroupSizeControl = have13.subgroupSizeControl;
+                    f13.computeFullSubgroups = have13.computeFullSubgroups;
+                    f13.shaderIntegerDotProduct = have13.shaderIntegerDotProduct;
+                    f13.maintenance4 = have13.maintenance4;
+                }
+#endif
                 f13.dynamicRendering = VK_TRUE;
                 f13.synchronization2 = VK_TRUE;
                 f13.shaderDemoteToHelperInvocation = VK_TRUE;
@@ -2406,6 +2482,20 @@ namespace rhi
                 f2.features.samplerAnisotropy = supported.samplerAnisotropy;
                 f2.features.textureCompressionBC = supported.textureCompressionBC;
                 std::vector<const char *> extensions;
+#ifdef _WIN32
+                f2.features.shaderInt16 = supported.shaderInt16;
+                f2.features.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
+                f2.features.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
+                f2.pNext = &f11;
+                f11.pNext = &f13;
+                if (matrixExt && haveMatrix.cooperativeMatrix)
+                {
+                    enableMatrix.cooperativeMatrix = VK_TRUE;
+                    enableMatrix.pNext = &f13;
+                    f11.pNext = &enableMatrix;
+                    extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+                }
+#endif
                 if (deviceHas(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
                     extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
                 void **enableTail = &f12.pNext;
@@ -2458,6 +2548,9 @@ namespace rhi
                     return false;
                 }
                 volkLoadDevice(m_core->device);
+                m_fsrDevice = {m_core->device, m_core->physical, vkGetDeviceProcAddr};
+                m_fsrBackend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+                m_fsrBackend.deviceContext = m_fsrDevice;
                 if (!vkCmdPushDescriptorSetKHR && vkCmdPushDescriptorSet)
                     vkCmdPushDescriptorSetKHR = vkCmdPushDescriptorSet;
                 vkGetDeviceQueue(m_core->device, m_queueFamily, 0, &m_queue);
@@ -2955,7 +3048,14 @@ namespace rhi
                 m_init = VK_NULL_HANDLE;
                 m_recording = true;
                 m_rendering = false;
-                // a new command buffer has no state: everything is set again at the next draw
+                forgetState();
+                m_markerDepth = 0;
+            }
+
+            // A new command buffer has no state, and one somebody else recorded into (temporalUpscale) not ours:
+            // everything is set again at the next draw
+            void forgetState()
+            {
                 m_boundPipeline = VK_NULL_HANDLE;
                 m_boundComputePipeline = VK_NULL_HANDLE;
                 m_pushed.valid = false;
@@ -2963,7 +3063,6 @@ namespace rhi
                 m_pipelineDirty = m_descriptorsDirty = m_texturesDirty = m_gfxStorageDirty = m_buffersDirty = true;
                 m_uniformDirtyMask = (1u << kUniformSlots) - 1u;
                 m_viewportDirty = m_scissorDirty = m_blendDirty = true;
-                m_markerDepth = 0;
             }
 
             VkCommandBuffer initCmd()
@@ -4591,6 +4690,9 @@ namespace rhi
             std::vector<Staged> m_staged;
             uint64_t m_frameSerial = 0;
             VkCommandBuffer m_cmd = VK_NULL_HANDLE, m_init = VK_NULL_HANDLE;
+            VkDeviceContext m_fsrDevice{};
+            ffxCreateBackendVKDesc m_fsrBackend{};
+            fsr::Upscaler m_fsr{L"amd_fidelityfx_loader_vk.dll", &m_fsrDevice, &m_fsrBackend.header};
             bool m_recording = false, m_rendering = false;
             int m_markerDepth = 0;
 

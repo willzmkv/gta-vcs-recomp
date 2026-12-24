@@ -41,6 +41,7 @@ namespace rhi
             {
             case Format::RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
             case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
+            case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
             case Format::D32F: return DXGI_FORMAT_R32_TYPELESS; // DSV D32_FLOAT, SRV R32_FLOAT
             case Format::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
             case Format::BC1: return DXGI_FORMAT_BC1_UNORM;

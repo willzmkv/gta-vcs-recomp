@@ -128,6 +128,12 @@ vcs_shader(../../launcher/render/d3d11/ui.hlsl vs_main vs_5_0 kKitVS kit_vs.h VC
 vcs_shader(../../launcher/render/d3d11/ui.hlsl ps_main ps_5_0 kKitPS kit_ps.h VCS_GAME=1)
 vcs_shader(shaders/droplets.hlsl vs_main vs_5_0 kDropletsVS droplets_vs.h)
 vcs_shader(shaders/droplets.hlsl ps_main ps_5_0 kDropletsPS droplets_ps.h)
+foreach(m "vs_screen vs_5_0 kMotionScreenVS motion_screen_vs.h" "ps_camera ps_5_0 kMotionCameraPS motion_camera_ps.h"
+          "ps_depth ps_5_0 kMotionDepthPS motion_depth_ps.h"
+          "vs_object vs_5_0 kMotionObjectVS motion_object_vs.h" "ps_object ps_5_0 kMotionObjectPS motion_object_ps.h")
+    separate_arguments(m)
+    vcs_shader(shaders/motion.hlsl ${m})
+endforeach()
 vcs_shader(shaders/gpu_selftest.hlsl cs_selftest cs_5_1 kGpuSelfTestCS gpu_selftest_cs.h)
 vcs_shader(shaders/gpu_selftest.hlsl vs_selftest vs_5_1 kGpuSelfTestVS gpu_selftest_vs.h)
 vcs_shader(shaders/gpu_selftest.hlsl ps_selftest ps_5_1 kGpuSelfTestPS gpu_selftest_ps.h)

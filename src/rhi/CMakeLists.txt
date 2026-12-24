@@ -7,8 +7,8 @@ option(VCS_RHI_VULKAN "Build the Vulkan RHI backend" ON)
 set(VCS_RHI_D3D11 ${WIN32} CACHE INTERNAL "")
 option(VCS_RHI_D3D12 "Build the D3D12 RHI backend (Windows)" ${WIN32})
 
-add_library(vcs_rhi STATIC rhi.cpp null/rhi_null.cpp)
-target_include_directories(vcs_rhi PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${VCS_IMGUI_BACKENDS_DIR}")
+add_library(vcs_rhi STATIC rhi.cpp fsr.cpp null/rhi_null.cpp)
+target_include_directories(vcs_rhi PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${VCS_IMGUI_BACKENDS_DIR}" "${CMAKE_SOURCE_DIR}/third_party")
 target_link_libraries(vcs_rhi PUBLIC imgui)
 
 if(VCS_RHI_D3D11)

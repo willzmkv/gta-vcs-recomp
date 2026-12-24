@@ -173,6 +173,9 @@ if(VCS_HAVE_GENERATED)
         if(MSVC)
             target_link_options(ps2EntryRunner PRIVATE /MANIFEST:NO)  # lld in mingw mode makes none of its own
         endif()
+        # AMD's FSR 3.1 / 4.1 DLLs beside vcs.exe
+        include("${CMAKE_SOURCE_DIR}/third_party/fidelityfx/fidelityfx.cmake")
+        vcs_stage_fsr(ps2EntryRunner)
     endif()
     # [gta-recomp][sa] Keep register_functions*.cpp out of unity batches so split parts compile in parallel
     # instead of collapsing back into one giant translation unit.

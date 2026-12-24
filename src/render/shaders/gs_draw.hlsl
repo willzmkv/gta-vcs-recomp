@@ -45,6 +45,7 @@ cbuffer Draw : register(b0)
                            // PS2 pixel in source texels (the tent's half-width), zw the source's size in texels (clamp)
     float4 filterDest;     // a filtered read: xy the target's own scale (target pixels per PS2 pixel); z cutout minA; w shadow z-bias
     float4 dstScale;       // [gta-recomp][sa] xy: target pixels per PS2 pixel; z: hardware sampler LOD bias (TEX1)
+    float4 jitter;         // xy: the frame's sub-pixel offset for FSR 3.1 / 4.1, PS2 pixels (0 without them)
 };
 
 struct VSIn
@@ -75,7 +76,7 @@ struct VSOut
 VSOut vs_main(VSIn i)
 {
     VSOut o;
-    const float2 p = (i.pos.xy + rtOrigin.z) / targetRtFix.xy;
+    const float2 p = (i.pos.xy + rtOrigin.z + jitter.xy) / targetRtFix.xy;
     o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, saturate(i.pos.z + filterDest.w), 1.0);
     o.stq = i.stq;
     o.col = i.col;
@@ -106,7 +107,7 @@ cbuffer Native : register(b1)
 // parameterized on XYOFFSET.xy + Z scale (no pre-clip divide by S.w or non-linear trunc/min across w <= 0).
 void nativePosition(float4 S, float4 C, float3 st, float3 xyOffAndZScale, inout VSOut o)
 {
-    const float2 off = rtOrigin.z - xyOffAndZScale.xy;
+    const float2 off = rtOrigin.z + jitter.xy - xyOffAndZScale.xy;
     const float2 invTarget = 2.0 / targetRtFix.xy;
     const float cx = (S.x + off.x * S.w) * invTarget.x - S.w;
     const float cy = S.w - (S.y + off.y * S.w) * invTarget.y;

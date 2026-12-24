@@ -44,6 +44,11 @@ namespace render
         rhi::ShaderCode gpuCullPass2CS;   // M3 Pass 2 disocclusion re-test vs fresh Hi-Z
         rhi::ShaderCode gpuUpdateVisCS;   // M3 update persistent visibility history vs Frame N Hi-Z
         rhi::ShaderCode skinnedVS;        // Frente E GPU skinning (VcsSkinned)
+        rhi::ShaderCode motionScreenVS;   // FSR 3.1 / 4.1's motion vectors (shaders/motion.hlsl)
+        rhi::ShaderCode motionCameraPS;
+        rhi::ShaderCode motionDepthPS;
+        rhi::ShaderCode motionObjectVS;
+        rhi::ShaderCode motionObjectPS;
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).

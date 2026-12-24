@@ -29,6 +29,7 @@ namespace rhi
         BC4,
         BC5,
         BC7,
+        RG16F, // two half floats (motion vectors: a render target, no upload or read back)
     };
 
     constexpr bool blockCompressed(Format f) { return f >= Format::BC1 && f <= Format::BC7; }
@@ -347,6 +348,30 @@ namespace rhi
         uint32_t maxBindlessTextures = 0;
     };
 
+    // Upscaling from several frames (AMD's FSR 3.1 and FSR 4.1, rhi/fsr.h; docs/NATIVE_RENDERER.md, "FSR 3.1 and 4.1")
+    enum class TemporalUpscaler : uint8_t
+    {
+        Fsr3, // any card
+        Fsr4, // the cards AMD supports it on (its neural network)
+    };
+
+    struct TemporalUpscaleDesc
+    {
+        TemporalUpscaler version = TemporalUpscaler::Fsr3;
+        Texture *color = nullptr;  // RGBA8, drawn with the frame's jitter; its top left renderWidth x renderHeight is used
+        Texture *depth = nullptr;  // D32F or R32F, of the same draws, larger = nearer; UsageSampled
+        Texture *motion = nullptr; // RG16F: where each pixel was a frame ago minus where it is, without jitter
+        Texture *output = nullptr; // RGBA8 with UsageStorage, all of it written
+        uint32_t renderWidth = 0, renderHeight = 0;
+        float jitterX = 0.0f, jitterY = 0.0f;           // how far the picture was moved, render pixels, right / down
+        float motionScaleX = 1.0f, motionScaleY = 1.0f; // `motion` to render pixels
+        float sharpness = 0.0f;                         // 0..1, 0 = none
+        float frameMs = 16.7f;
+        float cameraNear = 0.1f, cameraFar = 1000.0f, cameraFovY = 1.0f; // the depth's 1 and 0 (metres); radians
+        bool reset = false;     // nothing of the frames before (a cut)
+        bool debugView = false; // FSR's own view of its inputs over the picture
+    };
+
     struct ComputePipelineDesc
     {
         ShaderCode compute{};
@@ -538,6 +563,20 @@ namespace rhi
         {
             (void)slot;
             (void)sampler;
+        }
+
+        // Whether temporalUpscale can use this version here (the DLLs, the card).
+        virtual bool temporalUpscalerAvailable(TemporalUpscaler version)
+        {
+            (void)version;
+            return false;
+        }
+        // Enlarges a picture with what the frames before it showed. Once per drawn frame, outside a pass (an active one is
+        // ended). false: nothing written.
+        virtual bool temporalUpscale(const TemporalUpscaleDesc &desc)
+        {
+            (void)desc;
+            return false;
         }
 
         virtual void pushMarker(const char *name) = 0; // debugger / profiler annotations

@@ -377,6 +377,32 @@ namespace
         std::fprintf(stderr, "[settings] preset Authentic\n");
     }
 
+    // Graphics > Upscaler: FSR 1 is the presenter's (render/upscaler.h), FSR 3.1 / 4.1 the renderer's (gsHwSetTemporalUpscaler)
+    void applyUpscaler(int v)
+    {
+        gsHwSetTemporalUpscaler(v);
+        // one the card does not have: FSR 1 in its place (checkUpscaler)
+        const bool fsr1 = v == 1 || (v >= 3 && gsHwTemporalAvailable(v) == 0);
+        render::upscale::setMode(fsr1 ? render::upscale::Mode::Fsr1 : render::upscale::Mode::Off);
+        gsHwSetDisplayAtFrameSize(fsr1);
+    }
+
+    // Each host frame: whether the card has the chosen upscaler is known once the renderer ran a frame with it
+    void checkUpscaler()
+    {
+        static int told = 0;
+        const int v = gsHwTemporalUpscaler();
+        if (v == told || (v && gsHwTemporalAvailable(v) < 0))
+            return;
+        told = v;
+        if (!v || gsHwTemporalAvailable(v))
+            return;
+        applyUpscaler(v);
+        std::fprintf(stderr, "[settings] FSR %s is not available here (Windows with Vulkan or Direct3D 12, AMD's DLLs beside the game%s): "
+                             "FSR 1 instead\n", v == 4 ? "4.1" : "3.1", v == 4 ? ", a card it supports" : "");
+        vcs::trainer::notify(v == 4 ? "FSR 4.1 is not available on this PC: using FSR 1" : "FSR 3.1 is not available on this PC: using FSR 1");
+    }
+
     // Each host frame: the frame-rate counter (Display > Show frame rate) - game frames per second, measured over half
     // a second, in the corner the setting names.
     void drawFrameRateCounter()
@@ -672,16 +698,16 @@ namespace
         s.page = "Graphics";
         s.section = "Image quality";
         s.label = "Upscaler";
-        s.help = "Enlarges pictures rendered below the window's size with FSR 1 (edge-adaptive EASU + sharpening RCAS) instead "
-                 "of bilinear filtering. Off matches original filtering.";
+        s.help = "Enlarges a picture rendered below the window's size (Render resolution) with AMD FSR instead of bilinear "
+                 "filtering. FSR 1 sharpens each picture by itself. FSR 3.1 and FSR 4.1 also use the pictures before it: "
+                 "sharper, smooth edges, no shimmer - also at 100 %, as anti-aliasing (MSAA is off with them). They need "
+                 "Vulkan or Direct3D 12 on Windows; FSR 4.1 a Radeon RX 6000 or newer, and more GPU time.";
         s.type = Type::Choice;
-        s.choices = {{"Off (original bilinear)", 0}, {"FSR 1 (EASU + RCAS)", 1}};
+        s.choices = {{"Off (original bilinear)", 0}, {"FSR 1", 1}, {"FSR 3.1", 3}, {"FSR 4.1", 4}};
         s.defaultValue = 0;
         s.env = "VCS_UPSCALE";
         s.onChange = [](int v) {
-            const bool fsr = v == static_cast<int>(render::upscale::Mode::Fsr1);
-            render::upscale::setMode(fsr ? render::upscale::Mode::Fsr1 : render::upscale::Mode::Off);
-            gsHwSetDisplayAtFrameSize(fsr);
+            applyUpscaler(v);
         };
         settings::add(s);
 
@@ -690,7 +716,7 @@ namespace
         s.page = "Graphics";
         s.section = "Image quality";
         s.label = "Upscaler sharpness";
-        s.help = "RCAS sharpening after FSR 1 upscaling (0% = plain EASU output, 80% default). Only active when Upscaler is FSR 1.";
+        s.help = "Sharpening after the upscaling (0% = none, 80% default). Only active with an Upscaler.";
         s.type = Type::Integer;
         s.min = 0;
         s.max = 100;
@@ -700,7 +726,10 @@ namespace
         s.locked = [] { return settings::value("display.upscaler") == 0; };
         s.lockedValue = 80;
         s.lockedNote = "Greyed while Upscaler is Off.";
-        s.onChange = [](int v) { render::upscale::setSharpness(v / 100.0f); };
+        s.onChange = [](int v) {
+            render::upscale::setSharpness(v / 100.0f);
+            gsHwSetTemporalSharpness(v / 100.0f);
+        };
         settings::add(s);
 
         s = {};
@@ -708,7 +737,7 @@ namespace
         s.page = "Graphics";
         s.section = "Image quality";
         s.label = "Render resolution";
-        s.help = "Renders below the window size when Internal resolution is \"Match window\". Lower is faster and pairs with FSR 1.";
+        s.help = "Renders below the window size when Internal resolution is \"Match window\". Lower is faster and pairs with an Upscaler.";
         s.type = Type::Choice;
         s.choices = {{"100 %", 100}, {"85 %", 85}, {"77 % (ultra quality)", 77}, {"67 % (quality)", 67},
                      {"59 % (balanced)", 59}, {"50 % (performance)", 50}};
@@ -867,6 +896,9 @@ namespace
         s.type = Type::Choice;
         s.choices = {{"Off (original)", 1}, {"2x", 2}, {"4x", 4}, {"8x", 8}};
         s.defaultValue = 1;
+        s.locked = [] { return gsHwTemporalUpscaler() != 0; };
+        s.lockedValue = 1;
+        s.lockedNote = "Greyed because FSR 3.1 and FSR 4.1 smooth the edges themselves.";
         s.apply = Apply::Restart;
         s.env = "PS2X_HW_MSAA";
         s.onChange = [](int v) { setEnv("PS2X_HW_MSAA", std::to_string(v)); };
@@ -1187,6 +1219,7 @@ int main(int argc, char *argv[])
                                         vcs::record::frame();
                                         vcs::bugshot::frame();
                                         vcs::diag::frame();
+                                        checkUpscaler();
                                         drawFrameRateCounter();
                                     },
                                     nullptr, nullptr);
@@ -1287,20 +1320,25 @@ int main(int argc, char *argv[])
             else if (args == "off" || args == "0")
             {
                 syncSetting("display.upscaler", 0);
-                render::upscale::setMode(render::upscale::Mode::Off);
-                gsHwSetDisplayAtFrameSize(false);
+                applyUpscaler(0);
             }
             else if (args == "fsr1" || args == "1")
             {
                 syncSetting("display.upscaler", 1);
-                render::upscale::setMode(render::upscale::Mode::Fsr1);
-                gsHwSetDisplayAtFrameSize(true);
+                applyUpscaler(1);
+            }
+            else if (args == "fsr3" || args == "fsr4")
+            {
+                const int v = args[3] - '0';
+                syncSetting("display.upscaler", v);
+                applyUpscaler(v);
             }
             else if (args.rfind("sharp ", 0) == 0)
             {
                 const int sharp = std::clamp(std::atoi(args.c_str() + 6), 0, 100);
                 syncSetting("display.upscale_sharpness", sharp);
                 render::upscale::setSharpness(sharp / 100.0f);
+                gsHwSetTemporalSharpness(sharp / 100.0f);
             }
             else if (args.rfind("pct ", 0) == 0)
             {
@@ -1312,10 +1350,11 @@ int main(int argc, char *argv[])
             }
             else
             {
-                return reply("error usage: upscale [status|off|fsr1|sharp <0..100>|pct <100|85|77|67|59|50>]");
+                return reply("error usage: upscale [status|off|fsr1|fsr3|fsr4|sharp <0..100>|pct <100|85|77|67|59|50>]");
             }
-            char extra[48];
-            std::snprintf(extra, sizeof(extra), " render_pct=%d", gsHwRenderPercent());
+            std::string extra = " render_pct=" + std::to_string(gsHwRenderPercent());
+            if (gsHwTemporalUpscaler())
+                extra += " | " + gsHwTemporalReport();
             reply(render::upscale::report(extra));
         });
         vcs::streaming_trace::install(runtime); // streaming pipeline trace (experimental, game/vcs_streaming_trace.h)

@@ -43,6 +43,7 @@ PLATFORMS = ("windows", "linux")
 
 def this_platform():
     return "windows" if tc.IS_WINDOWS else "linux"
+FIDELITYFX_CMAKE = "third_party/fidelityfx/fidelityfx.cmake"  # AMD's FSR DLLs (Windows): DIR/fidelityfx
 FFMPEG_CMAKE = "third_party/PS2Recomp/ps2xRuntime/CMakeLists.txt"
 # a release archive instead of the repository where the repository carries far more than the build needs
 ARCHIVES = {
@@ -76,6 +77,17 @@ def declared(platform=None):
     url = re.search(r'"(https://[^"]*ffmpeg[^"]*\.zip)"', text).group(1).replace("${FFMPEG_PREBUILT_TAG}", tag)
     ffmpeg = {"name": "ffmpeg", "url": url, "file": url.rsplit("/", 1)[1]} if platform == "windows" else None
     return sorted(deps.values(), key=lambda d: d["name"].lower()), ffmpeg
+
+
+def fidelityfx(platform=None):
+    """{url, files: {name: sha256}} of AMD's signed FSR DLLs, or None (Linux: AMD has none)."""
+    if (platform or this_platform()) != "windows":
+        return None
+    with open(os.path.join(tc.ROOT, FIDELITYFX_CMAKE), encoding="utf-8") as f:
+        text = f.read()
+    tag = re.search(r'set\(FIDELITYFX_TAG "([^"]+)"\)', text).group(1)
+    url = re.search(r'set\(FIDELITYFX_URL "([^"]+)"\)', text).group(1).replace("${FIDELITYFX_TAG}", tag)
+    return {"url": url, "files": dict(re.findall(r'"(\w+\.dll)=([0-9a-f]{64})"', text))}
 
 
 def _remove_tree(path):
@@ -175,6 +187,15 @@ def fetch(out_dir, platform=None):
         tc.stage("dep_ffmpeg", "Fetching FFmpeg")
         print("[deps] ffmpeg (%s)" % ffmpeg["url"])
         ffmpeg["sha256"] = download(ffmpeg["url"], os.path.join(out_dir, ffmpeg["file"]))
+    fsr = fidelityfx(platform)
+    if fsr:
+        tc.stage("dep_fidelityfx", "Fetching AMD FSR")
+        target = os.path.join(out_dir, "fidelityfx")
+        os.makedirs(target, exist_ok=True)
+        for name, sha in fsr["files"].items():
+            print("[deps] %s (%s)" % (name, fsr["url"]))
+            download("%s/%s" % (fsr["url"], name), os.path.join(target, name), sha)
+        shutil.copyfile(os.path.join(tc.ROOT, os.path.dirname(FIDELITYFX_CMAKE), "LICENSE.txt"), os.path.join(target, "LICENSE.txt"))
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
     print("[deps] %d libraries%s in %s (%s)" % (len(deps), " and FFmpeg" if ffmpeg else "", out_dir, platform))
@@ -210,6 +231,10 @@ def check(out_dir, platform=None):
             rec_ff = manifest.get("ffmpeg") or {}
             if rec_ff.get("sha256") and sha256_file(ff_path) != rec_ff["sha256"]:
                 problems.append(ffmpeg["file"] + " SHA-256 mismatch")
+    for name, sha in (fidelityfx(platform) or {"files": {}})["files"].items():
+        path = os.path.join(out_dir, "fidelityfx", name)
+        if not os.path.isfile(path) or sha256_file(path) != sha:
+            problems.append("fidelityfx/%s missing or not the pinned file" % name)
     return problems
 
 
@@ -228,6 +253,8 @@ def main():
         for d in deps:
             print("%-22s %-28s %s" % (d["name"], d["tag"], d["repo"]))
         print("%-22s %-28s %s" % ("ffmpeg", "", ffmpeg["url"] if ffmpeg else "(the system's)"))
+        for name in (fidelityfx(a.platform) or {"files": {}})["files"]:
+            print("%-22s %-28s %s" % ("fidelityfx", name, fidelityfx(a.platform)["url"]))
     elif a.cmd == "fetch":
         fetch(a.dir, a.platform)
     else:
