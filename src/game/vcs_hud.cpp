@@ -22,6 +22,7 @@
 // VCS_TRACE_IM2D=<n>: log n Im2D calls (caller, primitive, vertex count, the first vertices' raw words) and markers at
 // the 2D pass's calls (VCS_TRACE_IM2D_MARKERS=<1..6>), from 30 s on.
 #include "game/vcs_hud.h"
+#include "game/vcs_hook.h"
 
 #include "game/vcs_trainer.h"
 
@@ -613,6 +614,67 @@ namespace vcs
         g_textCentred = false;
         if (g_anchoring.load(std::memory_order_relaxed))
             resolveAnchors(); // the display list goes to the GS from here on
+    }
+
+    void drawHudStrips(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const std::vector<std::vector<HudVertex>> &strips, bool menu)
+    {
+        constexpr uint32_t kVertices = 0x00062000u, kMost = 240u; // guest scratch (0x60000.. aim, prompts; 0x64000.. fonts)
+        constexpr uint32_t kReturn = 0x0000FFF0u, kPacketEnd = 0x00520FA8u;
+        if (!g_origRender || !g_origRenderStateSet)
+            return;
+        vcs_hook::CheckpointDefer defer;
+        const R5900Context saved = *ctx;
+        auto call = [&](PS2Runtime::RecompiledFunction fn, uint32_t entry, uint32_t a0, uint32_t a1, uint32_t a2) {
+            *ctx = saved;
+            SET_GPR_U32(ctx, 4, a0);
+            SET_GPR_U32(ctx, 5, a1);
+            SET_GPR_U32(ctx, 6, a2);
+            return vcs_hook::callGuest(fn, entry, kReturn, rdram, ctx, runtime) || vcs_hook::finishGuestCall(kReturn, rdram, ctx, runtime);
+        };
+        // no texture, no depth, blended by the vertices' alpha, each vertex its colour
+        for (const auto &[state, value] : {std::pair{1u, 0u}, {4u, 0u}, {6u, 0u}, {7u, 2u}, {8u, 5u}, {9u, 6u}, {10u, 1u}})
+            if (!call(&renderStateSet, kRenderStateSet, state, value, 0))
+                return;
+        const float anchor = static_cast<float>(menu ? GSHwAnchorCentre | GSHwAnchorMenu
+                                                : g_edges.load(std::memory_order_relaxed) ? GSHwAnchorLeft : GSHwAnchorCentre);
+        for (const std::vector<HudVertex> &strip : strips)
+            for (size_t from = 0; from + 2 < strip.size(); from += kMost - 2) // (an even step: the same way round)
+            {
+                const uint32_t n = static_cast<uint32_t>(std::min<size_t>(kMost, strip.size() - from));
+                std::memset(rdram + kVertices, 0, n * 16u);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const HudVertex &v = strip[from + i];
+                    std::memcpy(rdram + kVertices + i * 16u + 4u, &v.r, 4);
+                    std::memcpy(rdram + kVertices + i * 16u + 12u, &kHudZ, 4);
+                }
+                if (!call(g_origRender, kIm2DRender, 4u, kVertices, n)) // 4: a strip (a list goes out as quads)
+                    return;
+                // the packet just written (FUN_002FB690): the places in sixteenths, and in ST, which no texture uses, the
+                // mark that keeps them so in the HUD layer and names their anchor
+                uint32_t end;
+                std::memcpy(&end, rdram + kPacketEnd, 4);
+                end &= PS2_RAM_MASK;
+                const uint32_t bytes = (2u + 3u * n) * 16u, at = end - bytes;
+                uint32_t tag[5];
+                if (end < bytes || end > PS2_RAM_SIZE)
+                    return;
+                std::memcpy(tag, rdram + at, sizeof(tag));
+                if (tag[0] != (0x10000000u | (3u * n + 1u)) || tag[4] != (0x8000u | n))
+                    return;
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const HudVertex &v = strip[from + i];
+                    const float st[2] = {kGSHwExactMark, anchor};
+                    const int32_t xy[2] = {static_cast<int32_t>(std::lround(std::clamp(v.x, -1000.0f, 2000.0f) * 16.0f)) + 0x6C0 * 16 - 8,
+                                           static_cast<int32_t>(std::lround(std::clamp(v.y, -1000.0f, 2000.0f) * 16.0f)) + 0x720 * 16 - 8};
+                    std::memcpy(rdram + at + 32u + i * 48u, st, sizeof(st));
+                    // (the colours too: the game halves them as for a texture)
+                    const uint32_t rgba[4] = {v.r, v.g, v.b, (v.a * 128u + 127u) / 255u};
+                    std::memcpy(rdram + at + 48u + i * 48u, rgba, sizeof(rgba));
+                    std::memcpy(rdram + at + 64u + i * 48u, xy, sizeof(xy));
+                }
+            }
     }
 
     uint32_t hudDrawCount() { return g_hudDraws.load(std::memory_order_relaxed); }

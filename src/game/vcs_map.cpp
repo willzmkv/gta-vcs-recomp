@@ -1,6 +1,7 @@
 // See vcs_map.h.
 #include "game/vcs_map.h"
 
+#include "game/vcs_gps.h"
 #include "game/vcs_guest.h"
 #include "game/vcs_guest_call.h"
 
@@ -40,7 +41,7 @@ namespace vcs::map
         constexpr uint32_t kAddMark = 0x00115030u;    // (radar, position) -> the mark's handle, -1 when all are in use
         constexpr uint32_t kRemoveMark = 0x001153B0u; // (radar, handle)
         constexpr uint32_t kPeds = 0x00487A94u, kVehicles = 0x00487A98u, kObjects = 0x00487AA4u; // pools
-        constexpr uint32_t kPlayerPed = 0x004E4910u, kPlayerVehicle = 0x004E4914u, kPlayerInFocus = 0x004CD128u, kPlayerSize = 400u;
+        constexpr uint32_t kPlayerPed = 0x004E4910u, kRemoteVehicle = 0x004E4914u, kPlayerInFocus = 0x004CD128u, kPlayerSize = 400u;
         constexpr uint32_t kZones = 0x00488C60u;
         constexpr int kTargetSprite = 0x10, kPlace = 7;
 
@@ -64,19 +65,16 @@ namespace vcs::map
         class Reader
         {
         public:
-            Reader(uint8_t *ram, Caller &call) : m_ram(ram), m_call(call) {}
+            Reader(uint8_t *ram, Caller *call) : m_ram(ram), m_call(call) {}
 
             std::shared_ptr<menu::MapSnapshot> read()
             {
                 auto out = std::make_shared<menu::MapSnapshot>();
-                m_radar = rd32(m_ram, kRadar);
-                m_options = rd32(m_ram, kOptions);
-                if (!vcs_guest::inRam(m_radar, 0x1B10u) || !vcs_guest::inRam(m_options, 0x80u))
+                if (!begin())
                     return out;
-                m_outside = vec(m_radar + kInteriorOutside);
-                m_origin = vec(m_radar + kInteriorOrigin);
                 player(*out);
                 marks(*out);
+                out->routes = gps::routes(m_ram);
                 collectables(*out);
                 empires(*out);
                 zones(*out);
@@ -84,21 +82,52 @@ namespace vcs::map
                 return out;
             }
 
+            Trip trip()
+            {
+                Trip out;
+                menu::MapSnapshot found;
+                if (!begin())
+                    return out;
+                m_outside = {}; // (outdoors only: nothing is at a door)
+                player(found);
+                out.player = found.player;
+                const uint32_t slot = uint32_t(rd8(m_ram, kPlayerInFocus)) * kPlayerSize, ped = rd32(m_ram, kPlayerPed + slot);
+                out.vehicle = rd32(m_ram, kRemoteVehicle + slot) || (vcs_guest::inRam(ped, 0x484u) && rd32(m_ram, ped + 0x480u));
+                out.x = found.playerX;
+                out.y = found.playerY;
+                out.z = m_player.z;
+                out.forwardX = found.forwardX;
+                out.forwardY = found.forwardY;
+                marks(found, &out.goals);
+                return out;
+            }
+
         private:
+            bool begin()
+            {
+                m_radar = rd32(m_ram, kRadar);
+                m_options = rd32(m_ram, kOptions);
+                if (!vcs_guest::inRam(m_radar, 0x1B10u) || !vcs_guest::inRam(m_options, 0x80u))
+                    return false;
+                m_outside = vec(m_radar + kInteriorOutside);
+                m_origin = vec(m_radar + kInteriorOrigin);
+                return true;
+            }
+
             Vec vec(uint32_t at) const { return {rdf(m_ram, at), rdf(m_ram, at + 4), rdf(m_ram, at + 8)}; }
 
             std::string text(const std::string &key)
             {
-                if (key.empty() || key.size() > 15)
+                if (!m_call || key.empty() || key.size() > 15)
                     return "";
                 const auto known = m_texts.find(key);
                 if (known != m_texts.end())
                     return known->second;
                 uint32_t at = 0;
-                std::memset(m_ram + m_call.item(), 0, 16);
-                std::memcpy(m_ram + m_call.item(), key.data(), key.size());
+                std::memset(m_ram + m_call->item(), 0, 16);
+                std::memcpy(m_ram + m_call->item(), key.data(), key.size());
                 std::string found;
-                if (m_call(guestcall::kFindText, rd32(m_ram, guestcall::kText), m_call.item(), at))
+                if ((*m_call)(guestcall::kFindText, rd32(m_ram, guestcall::kText), m_call->item(), at))
                     found = guestcall::trimmed(guestcall::textAt(m_ram, at, false));
                 return m_texts[key] = found;
             }
@@ -133,7 +162,7 @@ namespace vcs::map
             void player(menu::MapSnapshot &out)
             {
                 const uint32_t slot = uint32_t(rd8(m_ram, kPlayerInFocus)) * kPlayerSize;
-                uint32_t entity = rd32(m_ram, kPlayerVehicle + slot);
+                uint32_t entity = rd32(m_ram, kRemoteVehicle + slot);
                 if (!entity)
                     entity = rd32(m_ram, kPlayerPed + slot);
                 if (!vcs_guest::inRam(entity, 0x40u))
@@ -183,7 +212,7 @@ namespace vcs::map
                 return text(key);
             }
 
-            void marks(menu::MapSnapshot &out) // FUN_00113418
+            void marks(menu::MapSnapshot &out, std::vector<Goal> *goals = nullptr) // FUN_00113418
             {
                 if (rd8(m_ram, kNoMarks) || rd32(m_ram, kRadarOff) == 1 || !rd32(m_ram, rd32(m_ram, kHud) + kHudShown))
                     return;
@@ -215,6 +244,12 @@ namespace vcs::map
                         mark.level = m_player.z < at.z - 2 ? 1 : m_player.z > at.z + 4 ? -1 : 0;
                     }
                     mark.target = target == (i | rd16(m_ram, m + kMarkUses) << 16);
+                    if (goals)
+                    {
+                        if (mark.target || !mark.sprite)
+                            goals->push_back({i | rd16(m_ram, m + kMarkUses) << 16, mark.color, at.x, at.y, at.z, mark.target});
+                        continue;
+                    }
                     mark.name = name(mark.sprite, mark.color, entity);
                     const int s = mark.sprite;
                     const int pass = s == (entity ? 7 : 9) ? 0 : s == 4 || s == 5 || s == 6 || s == 8 || s == 29 ? 1 : entity ? 3 : 2;
@@ -329,7 +364,7 @@ namespace vcs::map
             }
 
             uint8_t *m_ram;
-            Caller &m_call;
+            Caller *m_call; // null: no texts
             uint32_t m_radar = 0, m_options = 0;
             Vec m_player, m_outside, m_origin;
             std::map<std::string, std::string> m_texts;
@@ -398,6 +433,8 @@ namespace vcs::map
         return s;
     }
 
+    Trip trip(uint8_t *ram) { return Reader(ram, nullptr).trip(); }
+
     bool onFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!g_asked.load(std::memory_order_relaxed) || !rdram || !ctx || !runtime)
@@ -421,7 +458,7 @@ namespace vcs::map
                 case Job::ShowKind: rdram[options + kKindShown] = uint8_t(int8_t(std::clamp(job.value, -1, 2))); break;
                 case Job::ShowEmpires: rdram[options + kEmpiresShown] = job.value ? 1 : 0; break;
                 }
-            made = Reader(rdram, call).read();
+            made = Reader(rdram, &call).read();
         }
         else
             made = std::make_shared<menu::MapSnapshot>();

@@ -29,6 +29,7 @@
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_movie.h"
 #include "game/vcs_hud.h"
@@ -959,6 +960,7 @@ namespace
         vcs::mods::registerSettings(exeDirectory()); // the Mods page: modloader/ and texture packs (mods/modloader.h)
         vcs::prompts::registerSettings(); // the Enhancements page: button prompts by device (game/vcs_prompts.h)
         vcs::world::registerSettings();   // Enhancements > World: density, draw distance (game/vcs_world_detail.h)
+        vcs::gps::registerSettings();     // Enhancements > Radar: GPS route (game/vcs_gps.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
         vcs::aim::registerSettings();     // Enhancements > Combat: the free-aim reticle (game/vcs_aim.h)
         vcs::aimbar::registerSettings();  // Enhancements > Combat: free-aim health bar (game/vcs_aimbar.h)

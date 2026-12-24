@@ -4457,6 +4457,31 @@ measured with `tools/melee_check.py`.
     - **State fields left untouched:** `+0x3368` (`m_CurrentStoredValue`), `+0x336C`, `+0x3370`, `+0x3374`, `+0x3378` (`m_ExtraColourInter`).
   - Handled by `src/game/vcs_timecyc.{h,cpp}` (`VCS_TIMECYC_HYST=0` disables; control command `timecyc [0|1|reset]`) using two strictly Rule 2 before-only hooks (`0x001CCF20` sets per-frame recalc flag; `0x0040CE30` gated on `$ra == 0x003BAC20` applies `TimeCycleHysteresis`).
 
+### 12i. The road graph, and the GPS route over it (2026-12-24)
+
+`src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the
+water nodes were found by olaftnt (gothamor/gta-vcs-recomp, PR 183); the lanes were read here from a dump of the running game.
+
+- `ThePaths` = `*0x00487490`, all in memory at once: `+0x00` the nodes, `+0x04` the roads' lanes, `+0x08` the lanes' index per
+  link, `+0x0C` nodes in all (8387), `+0x10` car nodes (3079, the first ones; the rest are the peds'), `+0x7BA0` the links.
+- Node, 10 bytes: s16 x, y (1/8 m), s8 z (whole metres; below 0: z - 100), u8 width, s16 first link, u16 flags. Flags: 0-3 links,
+  0x10 dead end, 0x20 switched off for traffic, 0x40 between the islands, 0x100 water (boats), 0x200 small boats (`FUN_00268880`,
+  the nearest node, filters by 0x20 / 0x40 / 0x100 / 0x200; the names are VC's).
+- Link: u16, `& 0x3FFF` the other node. The u16 at the same index in `+0x08` names the road, one per pair of nodes (3177 for 6354
+  links): 4 bytes, u16 `& 0x3FFF` one of its two nodes, u8 lanes. Bits 0-2 are the lanes **towards** that node, 3-5 the lanes away
+  from it, 0 on one side = one way (570 roads). Checked: all 6354 links' roads name one of their own two nodes; and with this
+  reading the opposite carriageway is on the left in 30 of 30 pairs, with the other in none.
+- The way starts and ends on the nearest piece of road (heights count tenfold past 2 m: roads run over each other), at the end on
+  any road up to 22 m farther (an avenue's other side). Against the traffic costs 8 x the length, a switched-off road 1.4 x.
+- Radar: `FUN_00113418` draws the marks, for the HUD and for the game's pause map (`+0x1AD9` set); `FUN_00114C98` world to radar
+  (middle `0x4D3E68`, sine / cosine `0x4D3E70` / `74`, range `+0x1AC8`), `FUN_00114758` radar to the screen. The line goes out
+  before it, by `drawHudStrips` (`vcs_hud.cpp`): `RwIm2D` takes whole pixels, so the packet's places are rewritten in sixteenths, as
+  the Moon's (6f). An Im2D triangle *list* whose count divides by 6 goes out as quads (`FUN_002FB9D0`): strips are used.
+- The player's vehicle is the ped's `+0x480`; `0x4E4914` is the remote-controlled one.
+- Not known: whether a bridge the story still keeps shut is marked in the graph; the route may lead over it.
+
+Check: `tools/gps_check.py`.
+
 ## 13. Open questions / next research targets
 
 - Main loop, frame limiter, CTimer (section 4) - milestone 4 (60 fps).

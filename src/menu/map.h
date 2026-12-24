@@ -24,6 +24,12 @@ namespace vcs::menu
         float x = 0, y = 0;
     };
 
+    struct MapRoute // along the roads, from the player
+    {
+        uint32_t color = 0; // 0xRRGGBB
+        std::vector<MapPoint> points;
+    };
+
     struct MapEmpire // a business of the empire map
     {
         float x = 0, y = 0;
@@ -46,6 +52,7 @@ namespace vcs::menu
         bool player = false;
         float playerX = 0, playerY = 0, forwardX = 0, forwardY = 1;
         std::vector<MapMark> marks; // in the order they are painted
+        std::vector<MapRoute> routes;
         // the collectables whose places the player has found out: the kind shown (-1: none), the kinds' names, the places
         int kind = -1;
         std::vector<std::string> kinds;

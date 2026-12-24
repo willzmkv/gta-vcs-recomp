@@ -14,6 +14,7 @@
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_loading.h"
 #include "game/vcs_physguard.h"
@@ -3207,6 +3208,7 @@ namespace
         vcs::carcam::install(runtime);     // the mouse on the camera behind a vehicle (game/vcs_carcam.h)
         vcs::footcam::install(runtime);    // on-foot mouse camera stabilisation (game/vcs_footcam.h)
         vcs::world::install(runtime);      // density and draw distance (game/vcs_world_detail.h)
+        vcs::gps::install(runtime);        // the GPS route on the radar (game/vcs_gps.h)
         vcs::driveby::install(runtime);    // the NPC drive-by's fire rate (game/vcs_driveby.h)
         vcs::installFrameRateHooks(runtime); // 30 / 60 fps (game/vcs_framerate.h)
         vcs::installPhysicsTimingHooks(runtime); // per-frame vehicle pushes on the time step (game/vcs_physics_timing.h)

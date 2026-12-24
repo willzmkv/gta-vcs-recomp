@@ -605,6 +605,7 @@ namespace
         // x' = pivot + (x - pivot) * squeeze in GS pixel-centre coordinates, the scissor alike (1 = none)
         float hudPivot = 0.0f, hudSqueeze = 1.0f;
         int16_t minVertAlpha = -1; // [gta-recomp] minimum vertex alpha across primitives when known (atePrune)
+        bool exact = false; // [gta-recomp] kGSHwExactMark: not snapped
     };
 
     // [gta-recomp] A texture made on a helper thread (a free-threaded device: D3D11, Vulkan; HwBackend::makeTextureEarly): its
@@ -2847,7 +2848,7 @@ namespace
             auto add = [&](const HwState &s, const HwVertex *from, uint32_t count) {
                 const size_t start = layer.vertices.size();
                 layer.vertices.insert(layer.vertices.end(), from, from + count);
-                const uint32_t kept = snapToPixels(layer.vertices, start, s.mode);
+                const uint32_t kept = d.exact ? count : snapToPixels(layer.vertices, start, s.mode);
                 layer.vertices.resize(start + kept);
                 if (!kept)
                     return;
@@ -6587,6 +6588,8 @@ namespace
             const float squeeze = g_hudSqueeze.load(std::memory_order_relaxed);
             const GSHwAnchorFn classify = g_hudClassifier.load(std::memory_order_relaxed);
             bool hud = false; // a HUD primitive for the native layer
+            const bool exact = !s.tme && n && gsDrawSourcePath(source) == 2u && // [gta-recomp] kGSHwExactMark
+                               std::all_of(out, out + n, [](const HwVertex &v) { return v.s == kGSHwExactMark; });
             float hudPivot = 0.0f, hudSqueeze = 1.0f; // its squeeze, applied in the layer (DrawCmd::hudSqueeze)
             // the classifier also names menus in frames without 3D (the pause menu); the squeeze is for 3D frames only.
             // [gta-recomp] A HUD layer draw records its squeeze in any widescreen frame and the layer applies it when the
@@ -6607,7 +6610,7 @@ namespace
                         xy[2 * i] = batch->vertices[i].x - ofx;
                         xy[2 * i + 1] = batch->vertices[i].y - ofy;
                     }
-                    anchor = classify(xy, count);
+                    anchor = exact ? static_cast<uint8_t>(out[0].t) : classify(xy, count);
                     if (anchor & GSHwAnchorMenu) // [gta-recomp] the game's menu: the frame may switch to 4:3 at once
                     {
                         m_frame->menu = true;
@@ -6656,11 +6659,11 @@ namespace
             Frame &f = *m_frame;
             const CmdType cmdType = hud ? CmdType::HudDraw : CmdType::Draw;
             if (f.draws.empty() || f.cmds.empty() || f.cmds.back().type != cmdType || f.draws.back().source != source ||
-                f.draws.back().hudPivot != hudPivot || f.draws.back().hudSqueeze != hudSqueeze ||
+                f.draws.back().hudPivot != hudPivot || f.draws.back().hudSqueeze != hudSqueeze || f.draws.back().exact != exact ||
                 std::memcmp(&f.draws.back().s, &s, sizeof(HwState)) != 0)
             {
                 f.cmds.push_back({cmdType, static_cast<uint32_t>(f.draws.size())});
-                f.draws.push_back({s, static_cast<uint32_t>(f.vertices.size()), 0u, source, hudPivot, hudSqueeze});
+                f.draws.push_back({s, static_cast<uint32_t>(f.vertices.size()), 0u, source, hudPivot, hudSqueeze, -1, exact});
             }
             f.vertices.insert(f.vertices.end(), out, out + n);
             f.draws.back().count += n;

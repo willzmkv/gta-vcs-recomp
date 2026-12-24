@@ -1941,6 +1941,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   comes from the disc: the radar's tiles, the 16x16 icons enlarged. Only the clear water shows the menu's ground.
   The HD HUD is the project owner's own work: its map and icons are in the repository and the releases (`assets/map/`, their decision,
   2026-12-24), so every player has them. A pack among the player's mods comes first; what is taken from the disc stays in `menu_art/`.
+- **The GPS route follows the traffic's direction** (2026-12-24), so it can go round a block where a road is one way. Off by
+  default like every addition to the original. Its hook before the radar's marks calls the 2D's own state and draw routines
+  (`0x175198`, `0x2FBE08`: they write a packet and never wait) with checkpoints deferred, and gives the context back.
 - **The destination is set with the game's own routines** (2026-12-24), called at the frame kick like the ones behind Brief and Stats
   (`vcs_guest_call.h`): the mark, its handle and the options are what the original page would have written, so the radar, the saves and
   the original page agree. The original map is reached from the new menu only when there is no picture (a build without a disc).

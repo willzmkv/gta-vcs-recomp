@@ -131,6 +131,25 @@ namespace menuscreen
             mapPicture({a.x, a.y, b.x - a.x, b.y - a.y}, mappicture::size());
         }
 
+        void routes(const MapSnapshot &map)
+        {
+            for (int pass = 0; pass < 2; ++pass) // the dark edges first: roads two routes share stay clean
+                for (const auto &route : map.routes)
+                {
+                    const float w = u(std::clamp(5.0f + g_zoom * 5.0f, 6.0f, 11.0f) + (pass ? 0.0f : 5.0f));
+                    const core::Color color = rgb(pass ? route.color : 0x000000);
+                    for (size_t i = 0; i < route.points.size(); ++i)
+                    {
+                        const Point b = toPixel({route.points[i].x, route.points[i].y});
+                        circle(b.x, b.y, w * 0.5f, color);
+                        if (!i)
+                            continue;
+                        const Point a = toPixel({route.points[i - 1].x, route.points[i - 1].y});
+                        line(a.x, a.y, b.x, b.y, w, color);
+                    }
+                }
+        }
+
         // ---- the legend -----------------------------------------------------------------------------------------------
         struct Row
         {
@@ -448,6 +467,7 @@ namespace menuscreen
             return true;
         };
         pushOpacity(enter);
+        routes(map);
         for (const vcs::menu::MapPoint &c : map.places)
         {
             const Point p = toPixel({c.x, c.y});
@@ -556,15 +576,24 @@ namespace menuscreen
 
     std::string mapDescribe()
     {
-        char s[400];
+        char s[500];
         const MapMark *target = nullptr;
         if (g_map)
             for (const MapMark &m : g_map->marks)
                 if (m.target)
                     target = &m;
-        std::snprintf(s, sizeof(s), " ready=%d x=%.0f y=%.0f zoom=%.3f row=%d legend=%d marks=%zu places=%zu kind=%d empires=%zu shown=%d target=%s player=%.0f,%.0f zone=\"%s\"",
+        std::string route = "none"; // the destination's: its ends
+        if (g_map && !g_map->routes.empty() && g_map->routes.back().points.size() > 1)
+        {
+            const auto &p = g_map->routes.back().points;
+            route = std::to_string(p.size());
+            for (const auto &e : {p.front(), p.back()})
+                route += "," + std::to_string(int(std::lround(e.x))) + "," + std::to_string(int(std::lround(e.y)));
+        }
+        std::snprintf(s, sizeof(s), " ready=%d x=%.0f y=%.0f zoom=%.3f row=%d legend=%d marks=%zu places=%zu kind=%d empires=%zu shown=%d routes=%zu route=%s target=%s player=%.0f,%.0f zone=\"%s\"",
                       g_map ? 1 : 0, g_at.x, g_at.y, g_zoom, g_row, g_legend, g_map ? g_map->marks.size() : 0, g_map ? g_map->places.size() : 0,
                       g_map ? g_map->kind : -1, g_map ? g_map->empires.size() : 0, g_map && g_map->empiresShown,
+                      g_map ? g_map->routes.size() : 0, route.c_str(),
                       target ? (std::to_string(int(std::lround(target->x))) + "," + std::to_string(int(std::lround(target->y)))).c_str() : "none",
                       g_map ? g_map->playerX : 0, g_map ? g_map->playerY : 0, g_zone.c_str());
         return s;

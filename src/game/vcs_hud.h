@@ -2,8 +2,10 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 class PS2Runtime;
+struct R5900Context;
 
 namespace vcs
 {
@@ -13,5 +15,13 @@ namespace vcs
     void setHudAnchoring(bool on);
     // Widescreen: the HUD's squeeze ((4:3) / aspect; 1 = none, HUD "Stretch"), for the scope mask's side bars (any thread)
     void setHudSqueeze(float factor);
+    // Triangle strips on the radar (`menu`: on the game's own pause map), one colour a vertex, drawn now, where the game draws
+    // its 2D: positions in pixels of the 640x448 picture, kept to sixteenths. Game thread, from a hook; changes ctx.
+    struct HudVertex
+    {
+        float x, y;
+        uint8_t r, g, b, a; // a: 255 opaque
+    };
+    void drawHudStrips(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const std::vector<std::vector<HudVertex>> &strips, bool menu);
     uint32_t hudDrawCount(); // CHud::Draw calls drawn so far (the trainer's Hide HUD skips them)
 }
