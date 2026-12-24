@@ -3,6 +3,7 @@
 
 #include "game/vcs_frontend.h"
 #include "game/vcs_map.h"
+#include "game/vcs_sound.h"
 #include "game/vcs_text_language.h"
 #include "menu/language.h"
 #include "menu/menu.h"
@@ -287,10 +288,12 @@ namespace ui
             const double now = std::chrono::duration<double>(ps2x::hostNow().time_since_epoch()).count();
             frame = vcs::menu::frame(w, h, now, readInput());
         }
+        bool toGame = false; // to the game's own menu, which has its own sound
         if (const std::string wanted = vcs::menu::takeRequest(); wanted.rfind("tab:", 0) == 0)
         {
             vcs::menu::hide();
             frame = nullptr;
+            toGame = true;
             for (const char *name : {"Map_t", "Brief_t", "Game_t", "Stats_t"})
                 if (wanted.compare(4, std::string::npos, name) == 0)
                     vcs::frontend::openTab(name);
@@ -300,6 +303,14 @@ namespace ui
         vcs::frontend::holdPause(g_open);
         if (was && !g_open)
             g_draining = true;
+        static bool s_sounded = false; // the menu was open at the last frame, as heard
+        const vcs::menu::Cue cue = vcs::menu::takeCue();
+        if (g_open != s_sounded && !toGame)
+            vcs::playMenuSound(vcs::MenuSound::Toggle);
+        else if (cue != vcs::menu::Cue::None && !toGame)
+            vcs::playMenuSound(cue == vcs::menu::Cue::Back ? vcs::MenuSound::Back
+                               : cue == vcs::menu::Cue::Confirm ? vcs::MenuSound::Confirm : vcs::MenuSound::Move);
+        s_sounded = g_open;
         if (g_draining && !anyHeld(readInput()))
             g_draining = false;
         if (g_open || was || request)

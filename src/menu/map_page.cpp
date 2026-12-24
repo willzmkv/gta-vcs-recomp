@@ -416,12 +416,14 @@ namespace menuscreen
                 g_row = g_row < 0 ? (nav.down ? 0 : n - 1) : (g_row + (nav.down ? 1 : n - 1)) % n;
                 g_place = 0;
                 g_mouse = false;
+                cue(vcs::menu::Cue::Move);
                 if (rows[size_t(g_row)].kind == Row::Marks)
                     showPlace(rows[size_t(g_row)], 0);
             }
             if ((nav.left || nav.right) && g_row >= 0)
             {
                 g_mouse = false;
+                cue(rows[size_t(g_row)].kind == Row::Marks ? vcs::menu::Cue::Move : vcs::menu::Cue::Confirm);
                 if (rows[size_t(g_row)].kind == Row::Marks)
                     showPlace(rows[size_t(g_row)], g_place + (nav.right ? 1 : -1));
                 else
@@ -567,6 +569,7 @@ namespace menuscreen
         if (hit == 0)
             chosen = true;
         if (chosen && g_map)
+            cue(vcs::menu::Cue::Confirm);
         if (chosen && option)
             change(map, rows[size_t(g_row)], 1, *source);
         else if (chosen && remove)
@@ -588,6 +591,7 @@ namespace menuscreen
         {
             g_legend = !g_legend;
             g_row = -1;
+            cue(vcs::menu::Cue::Confirm);
         }
         return !nav.back && hit != 4 && !in.pressed[platform::kMouseRight];
     }

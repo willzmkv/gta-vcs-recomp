@@ -32,8 +32,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vcs
@@ -166,7 +168,7 @@ namespace vcs
                     static thread_local std::vector<int16_t> mixBuf;
                     if (mixBuf.size() < size_t(frames) * 2u)
                         mixBuf.resize(size_t(frames) * 2u);
-                    const bool mixed = vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames);
+                    bool mixed = vcs::sfxmod::mixInto(stereo, mixBuf.data(), frames);
                     const int target = m_held.load(std::memory_order_relaxed) || m_muted.load(std::memory_order_relaxed) ? 0 : kFadeFrames;
                     if (m_fade != kFadeFrames || target != kFadeFrames) // out before the sound is held, in after it
                     {
@@ -177,10 +179,20 @@ namespace vcs
                             for (uint32_t c = 0; c < 2; ++c)
                                 mixBuf[i * 2u + c] = static_cast<int16_t>(in[i * 2u + c] * m_fade / kFadeFrames);
                         }
+                        mixMenuSounds(mixBuf.data(), frames);
                         ps2AudioPush(mixBuf.data(), frames);
                     }
                     else
+                    {
+                        if (!mixed && menuSounding())
+                        {
+                            std::copy(stereo, stereo + size_t(frames) * 2u, mixBuf.data());
+                            mixed = true;
+                        }
+                        if (mixed)
+                            mixMenuSounds(mixBuf.data(), frames);
                         ps2AudioPush(mixed ? mixBuf.data() : stereo, frames);
+                    }
                 });
                 return true;
             }
@@ -210,6 +222,7 @@ namespace vcs
 
             void setSink(Spu2::SampleSink sink) { m_spu.setSampleSink(std::move(sink)); }
             void hold(bool held) { m_held.store(held, std::memory_order_relaxed); }
+            void playMenu(MenuSound sound) { m_menuAsked.fetch_or(1u << static_cast<uint32_t>(sound), std::memory_order_relaxed); }
             void mute(bool muted) { m_muted.store(muted, std::memory_order_relaxed); }
 
             // IOP time: the SPU2 mixes up to it in steps of 32 samples, so its IRQs reach the music stream on time
@@ -219,13 +232,18 @@ namespace vcs
                 if (m_held.load(std::memory_order_relaxed) && m_fade == 0)
                 {
                     // held (holdSound): silence for the time that passes, so the output keeps its pace; ours stands still
-                    static constexpr int16_t kSilence[512] = {};
+                    // (but for the menu's own sounds)
                     constexpr uint64_t kEePerSample = Spu2::kCyclesPerSample * 8u;
                     m_heldCycles += eeCycles;
                     uint64_t frames = m_heldCycles / kEePerSample;
                     m_heldCycles %= kEePerSample;
                     for (; frames > 0; frames -= std::min<uint64_t>(frames, 256u))
-                        ps2AudioPush(kSilence, static_cast<uint32_t>(std::min<uint64_t>(frames, 256u)));
+                    {
+                        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(frames, 256u));
+                        int16_t block[512] = {};
+                        mixMenuSounds(block, n);
+                        ps2AudioPush(block, n);
+                    }
                     return;
                 }
                 m_eeCycles += eeCycles;
@@ -243,6 +261,104 @@ namespace vcs
             }
 
         private:
+            // ======== the menu's sounds (ours) ============================================================================
+            // What the pause menu gives a voice for each (read with VCS_SOUND_VOICES=1): the sound and its bank, always at
+            // volume 84, 25000 Hz; opening and closing is a pair, left and right.
+            struct MenuVoice
+            {
+                int32_t sound, bank, pan;
+            };
+            static constexpr uint32_t kMenuVolume = 84;
+            struct MenuPlaying
+            {
+                std::shared_ptr<const std::vector<int16_t>> pcm;
+                double at = 0, step = 0;
+                float left = 0, right = 0;
+            };
+
+            bool menuSounding() const { return !m_menuPlaying.empty() || m_menuAsked.load(std::memory_order_relaxed); }
+
+            // a sound of a bank, whole, from the disc: a 48-byte header, then ADPCM blocks of 16 bytes / 28 samples
+            std::shared_ptr<const std::vector<int16_t>> menuPcm(const MenuVoice &voice)
+            {
+                std::shared_ptr<const std::vector<int16_t>> &kept = m_menuPcm[voice.sound];
+                if (kept)
+                    return kept;
+                auto pcm = std::make_shared<std::vector<int16_t>>();
+                const uint32_t *s = sound(voice.sound);
+                const DiscFile &raw = m_rawFile[size_t(voice.bank)];
+                if (s && s[1] > 48 && s[1] < (1u << 20) && raw.size && s[0] < raw.size && s[1] <= raw.size - s[0])
+                {
+                    const uint32_t skip = s[0] % 2048u, sectors = (skip + s[1] + 2047u) / 2048u;
+                    std::vector<uint8_t> data(size_t(sectors) * 2048u);
+                    if (readSectors(raw.lsn + s[0] / 2048u, sectors, data.data(), data.size()))
+                    {
+                        static constexpr int kFilter[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
+                        int last = 0, before = 0;
+                        for (uint32_t b = 48; b + 16 <= s[1]; b += 16)
+                        {
+                            const uint8_t *block = data.data() + skip + b;
+                            const int shift = std::min(block[0] & 15, 12), filter = std::min(block[0] >> 4, 4);
+                            for (int i = 0; i < 28; ++i)
+                            {
+                                const int nibble = (block[2 + i / 2] >> (i & 1 ? 4 : 0)) & 15;
+                                int v = static_cast<int16_t>(nibble << 12) >> shift;
+                                v = std::clamp(v + ((last * kFilter[filter][0] + before * kFilter[filter][1] + 32) >> 6), -32768, 32767);
+                                before = std::exchange(last, v);
+                                pcm->push_back(static_cast<int16_t>(v));
+                            }
+                            if (block[1] & 1) // its last
+                                break;
+                        }
+                    }
+                }
+                if (pcm->empty())
+                    std::fprintf(stderr, "[sound] the menu's sound 0x%x is not in bank %d\n", voice.sound, voice.bank);
+                return kept = pcm;
+            }
+
+            // into `out`, over what is there (under m_mutex)
+            void mixMenuSounds(int16_t *out, uint32_t frames)
+            {
+                if (const uint32_t asked = m_menuAsked.exchange(0, std::memory_order_relaxed); asked && m_sfxReady)
+                {
+                    static constexpr MenuVoice kToggleLeft{0xB6, 0, 0}, kToggleRight{0xB7, 0, 127}, kMove{0x16BE, 3, 63},
+                        kConfirm{0x16C2, 3, 63}, kBack{0x16BB, 3, 63};
+                    auto start = [&](const MenuVoice &voice) {
+                        const std::shared_ptr<const std::vector<int16_t>> pcm = menuPcm(voice);
+                        if (pcm->empty())
+                            return;
+                        if (m_menuPlaying.size() >= 6)
+                            m_menuPlaying.erase(m_menuPlaying.begin());
+                        // as voiceBlock sets a voice up: the volume register's full scale is 0x4000
+                        const int32_t volume = kMenuVolume, left = std::min(((volume * (127 - voice.pan)) / 127) * 2, volume),
+                                      right = std::min(((volume * voice.pan) / 127) * 2, volume);
+                        m_menuPlaying.push_back({pcm, 0, 25000.0 / 48000.0, float(left * m_sfxVolume) / 16384.0f, float(right * m_sfxVolume) / 16384.0f});
+                    };
+                    // one for what happened at once: the menu closing over a choice, a choice over a move
+                    if (asked & (1u << uint32_t(MenuSound::Toggle)))
+                        start(kToggleLeft), start(kToggleRight);
+                    else if (asked & (1u << uint32_t(MenuSound::Back)))
+                        start(kBack);
+                    else if (asked & (1u << uint32_t(MenuSound::Confirm)))
+                        start(kConfirm);
+                    else
+                        start(kMove);
+                }
+                const bool heard = !m_muted.load(std::memory_order_relaxed);
+                for (MenuPlaying &p : m_menuPlaying)
+                    for (uint32_t i = 0; i < frames; ++i, p.at += p.step)
+                    {
+                        const size_t k = static_cast<size_t>(p.at);
+                        if (k + 1 >= p.pcm->size())
+                            break;
+                        const float t = static_cast<float>(p.at - double(k)), v = float((*p.pcm)[k]) * (1 - t) + float((*p.pcm)[k + 1]) * t;
+                        for (uint32_t c = 0; heard && c < 2; ++c)
+                            out[i * 2 + c] = static_cast<int16_t>(std::clamp(float(out[i * 2 + c]) + v * (c ? p.right : p.left), -32768.0f, 32767.0f));
+                    }
+                std::erase_if(m_menuPlaying, [](const MenuPlaying &p) { return static_cast<size_t>(p.at) + 1 >= p.pcm->size(); });
+            }
+
             static uint8_t *guest(uint8_t *rdram, uint32_t address, uint32_t size)
             {
                 address &= 0x1FFFFFFFu;
@@ -510,8 +626,8 @@ namespace vcs
                 if (voiceLog)
                     for (uint32_t v = 0; v < kVoices; ++v)
                         if (blockWord(9 + v) != -1 && blockWord(9 + kVoices + v) != -1)
-                            std::fprintf(stderr, "[sound-voice] voice %u sound 0x%x bank 0x%x volume %d pan %d\n", v, m_voiceSound[v],
-                                         m_voiceBank[v], blockWord(9 + 6 * kVoices + v), blockWord(9 + 5 * kVoices + v));
+                            std::fprintf(stderr, "[sound-voice] voice %u sound 0x%x bank 0x%x volume %d pan %d rate %d\n", v, m_voiceSound[v],
+                                         m_voiceBank[v], blockWord(9 + 6 * kVoices + v), blockWord(9 + 5 * kVoices + v), blockWord(9 + 4 * kVoices + v));
                 pickAux();
             }
 
@@ -1385,6 +1501,9 @@ namespace vcs
             std::mutex m_mutex;
             static constexpr int kFadeFrames = 9600; // 200 ms, with the global menu's coming and going
             std::atomic<bool> m_held{false}, m_muted{false};
+            std::atomic<uint32_t> m_menuAsked{0};    // bits of MenuSound
+            std::map<int32_t, std::shared_ptr<const std::vector<int16_t>>> m_menuPcm;
+            std::vector<MenuPlaying> m_menuPlaying;
             int m_fade = kFadeFrames;      // the output's gain, 0..kFadeFrames (under m_mutex)
             uint64_t m_heldCycles = 0;     // EE cycles passed while held, not yet a sample
             Spu2 m_spu;
@@ -1588,6 +1707,12 @@ namespace vcs
     {
         if (g_engine)
             g_engine->hold(held);
+    }
+
+    void playMenuSound(MenuSound sound)
+    {
+        if (g_engine)
+            g_engine->playMenu(sound);
     }
 
     void muteSound(bool muted)

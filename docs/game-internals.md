@@ -2391,6 +2391,11 @@ of every writer and caller.
   scream (speech sounds). A Voices volume that scaled those voices in the native driver was tried on 2026-10-28 and
   removed (DECISIONS.md).
 
+**The pause menu's sounds (2026-12-24, measured with `VCS_SOUND_VOICES=1` in the game's own menu).** `FUN_002fa808(0x520D60, event)`
+plays them: event 0xAA open and close = samples 0xB6 (pan 0) and 0xB7 (pan 127) of bank 0; 0xC5 move and change of page = 0x16BE; 0xC6
+confirm and change of a value = 0x16C2; 0xC4 back = 0x16BB (bank 3, pan 63). All at volume 84, 25000 Hz. The global menu plays the same
+samples (`playMenuSound`, `src/game/vcs_sound.cpp`), decoded from the disc's banks and mixed on the host: the game stands still behind it.
+
 ### 9d. GTA3PS2.IMG: the model archive and its directory (2026-11-03)
 
 Found for the mod loader's game files (docs/MODS.md "Game files"), with the rig reading the tables in a running game

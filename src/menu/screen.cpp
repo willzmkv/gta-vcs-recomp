@@ -25,6 +25,7 @@
 
 namespace menuscreen
 {
+    using vcs::menu::Cue;
     using vcs::menu::ListRow;
 
     namespace
@@ -48,6 +49,7 @@ namespace menuscreen
         int g_slot = 0;                     // the key shown second in its row
         bool g_revealRow = false;           // the list scrolls to its row at once
         vcs::menu::Lists g_lists;
+        Cue g_cue = Cue::None;
 
         vcs::menu::ListSource *source() // of the page shown; null: not a list of the game's
         {
@@ -60,6 +62,7 @@ namespace menuscreen
 
         void confirm(const std::string &what)
         {
+            cue(Cue::Confirm);
             g_confirm = what;
             g_confirmUntil = ui::state.wall + 3;
         }
@@ -294,6 +297,8 @@ namespace menuscreen
                 const int span = s.max - s.min; // (whole fives, so that a round value stays in reach)
                 settings::set(s.key, std::clamp(v + dir * (span < 100 ? 1 : std::max(1, span / 200) * 5), s.min, s.max));
             }
+            if (settings::value(s.key) != v)
+                cue(Cue::Confirm);
         }
 
         void activate(const settings::Spec &s)
@@ -303,6 +308,7 @@ namespace menuscreen
             if (s.confirm && !confirming(s.key))
                 return confirm(s.key);
             g_confirm.clear();
+            cue(Cue::Confirm);
             if (s.onChange)
                 s.onChange(0);
         }
@@ -338,7 +344,10 @@ namespace menuscreen
             const core::Color ink = rgb(selected ? kInk : kWhite);
             const Rect track = box(right - room - 210, y + kRowH * 0.5f - 4, 200, 8), grab = {track.x - u(14), uy(y), track.w + u(28), u(kRowH)};
             if (enabled && clicked(grab))
+            {
                 g_dragging = s.key;
+                cue(Cue::Confirm);
+            }
             if (g_dragging == s.key && s.max > s.min)
             {
                 const float t = core::clamp01((platform::input.mouseX - track.x) / track.w);
@@ -358,6 +367,7 @@ namespace menuscreen
         void capture(const std::string &what)
         {
             g_capture = what;
+            cue(Cue::Confirm);
             g_captureArmed = false;
             g_refusal.clear();
         }
@@ -366,11 +376,17 @@ namespace menuscreen
         template <class Take> void captureStep(const Nav &nav, Take take)
         {
             if (nav.back)
+            {
                 g_capture.clear();
+                cue(Cue::Back);
+            }
             else if (!g_captureArmed)
                 g_captureArmed = !nav.anyHeld; // the click / Enter that started it is let go first
             else if (nav.pressedKey && take(nav.pressedKey))
+            {
                 g_capture.clear();
+                cue(Cue::Confirm);
+            }
         }
 
         constexpr float kSlotW = 196, kSlotGap = 12, kPriorityW = 172; // the words beside a mod's slider
@@ -407,7 +423,10 @@ namespace menuscreen
         void clearKey(const settings::Spec &s)
         {
             if (s.optional && !settings::overridden(s.key))
+            {
                 settings::set(s.key, 0);
+                cue(Cue::Confirm);
+            }
         }
 
         void settingRow(const settings::Spec &s, float y, bool selected)
@@ -521,6 +540,7 @@ namespace menuscreen
                 g_row = g_row < n - 1 ? g_row + 1 : 0;
             if (g_row != before)
             {
+                cue(Cue::Move);
                 g_confirm.clear();
                 g_refusal.clear();
                 reveal(l);
@@ -542,6 +562,7 @@ namespace menuscreen
                     if (i != g_row && hovered(box(kListX, kListTop + l.at[size_t(i)] - g_scroll, kListW, kRowH)))
                     {
                         g_row = i;
+                        cue(Cue::Move);
                         g_confirm.clear();
                         g_refusal.clear();
                     }
@@ -605,7 +626,11 @@ namespace menuscreen
             if (keys)
             {
                 if (second(s) && (nav.left || nav.right))
+                {
+                    if (g_slot != int(nav.right))
+                        cue(Cue::Move);
                     g_slot = nav.right;
+                }
                 if (nav.accept && editable(slotSpec(s, g_slot)))
                     capture(slotSpec(s, g_slot).key);
                 if (nav.clear)
@@ -729,7 +754,11 @@ namespace menuscreen
             else
                 helpColumn(rows[size_t(g_row)].label, rows[size_t(g_row)].help);
             if (changed >= 0 && rows[size_t(changed)].enabled)
+            {
+                if (const ListRow::Kind kind = rows[size_t(changed)].kind; kind == ListRow::Choice || kind == ListRow::On || kind == ListRow::Off)
+                    cue(Cue::Confirm);
                 source.change(changed, way);
+            }
             if (chosen < 0 || !rows[size_t(chosen)].enabled)
                 return true;
             if (rows[size_t(chosen)].kind == ListRow::Key)
@@ -737,6 +766,8 @@ namespace menuscreen
                 capture("#" + std::to_string(chosen));
                 return true;
             }
+            if (const ListRow::Kind kind = rows[size_t(chosen)].kind; kind != ListRow::Info && kind != ListRow::Heading)
+                cue(Cue::Confirm);
             const int at = source.step();
             const bool leave = source.select(chosen);
             if (source.title() != page || source.step() != at)
@@ -774,6 +805,7 @@ namespace menuscreen
         // rows in the hub's panel; true: the selected one was chosen
         bool panelRows(int count, int &row, float pitch, const Nav &nav)
         {
+            const int before = row;
             if (nav.up)
                 row = (row + count - 1) % count;
             if (nav.down)
@@ -791,6 +823,10 @@ namespace menuscreen
                 }
             }
             selection(box(32, glide(216 + float(row) * pitch), 478, kRowH));
+            if (chosen)
+                cue(Cue::Confirm);
+            else if (row != before)
+                cue(Cue::Move);
             return chosen;
         }
 
@@ -875,7 +911,10 @@ namespace menuscreen
                 return false;
             }
             if (to >= 0)
+            {
                 go(to);
+                cue(Cue::Move);
+            }
             return true;
         }
     }
@@ -907,6 +946,8 @@ namespace menuscreen
     }
     bool capturing() { return !g_capture.empty(); }
     std::string takeRequest() { return std::exchange(g_request, {}); }
+    void cue(Cue what) { g_cue = std::max(g_cue, what); }
+    Cue takeCue() { return std::exchange(g_cue, Cue::None); }
 
     bool overGame() { return g_page == kHub; }
     float ease(float t)
@@ -952,7 +993,10 @@ namespace menuscreen
             if (!mapBar(window, nav))
                 return false;
             if (g_page == kMap && !stay)
+            {
                 go(kHub);
+                cue(Cue::Back);
+            }
             return true;
         }
         switch (g_page)
@@ -976,6 +1020,7 @@ namespace menuscreen
                 go(kSettings);
                 g_tab = to;
                 keys = {};
+                cue(Cue::Move);
             }
             settingsList(names[size_t(g_tab)], keys);
             break;
@@ -995,6 +1040,7 @@ namespace menuscreen
                 go(kMods);
                 g_tab = to;
                 keys = {};
+                cue(Cue::Move);
             }
             if (g_tab)
                 gameList(*g_lists.modSettings, keys);
@@ -1051,7 +1097,10 @@ namespace menuscreen
         if (wasCapturing) // that press was for the key
         {
             if (what == kBack && capture)
+            {
                 g_capture.clear();
+                cue(Cue::Back);
+            }
             return true;
         }
         if (capture)
@@ -1066,6 +1115,7 @@ namespace menuscreen
             {
                 resetPage(page);
                 g_confirm.clear();
+                cue(Cue::Confirm);
             }
             else
                 confirm("#reset");
@@ -1077,6 +1127,7 @@ namespace menuscreen
                 turnPage(list->row());
             else
                 go(kHub);
+            cue(Cue::Back);
         }
         return true;
     }

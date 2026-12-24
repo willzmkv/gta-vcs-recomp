@@ -32,5 +32,6 @@ namespace menuscreen
     bool busy();
     bool capturing();
     std::string takeRequest(); // menu.h
+    vcs::menu::Cue takeCue();
     std::string describe();
 }

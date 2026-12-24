@@ -15,6 +15,10 @@ namespace vcs
     // output gets silence, and the radio, speech and effects go on from the same sample afterwards. Commands are still taken.
     // Nothing with VCS_NATIVE_SOUND=0. Any thread.
     void holdSound(bool held);
+    // The game's own menu sounds, for the global menu: what its pause menu plays (game-internals.md 9), from the disc's effect
+    // banks, at the effects' level - also while the sound is held. Nothing with VCS_NATIVE_SOUND=0. Any thread.
+    enum class MenuSound { Toggle, Move, Confirm, Back }; // Toggle: the menu opens or closes
+    void playMenuSound(MenuSound sound);
     void muteSound(bool muted); // any thread: nothing is heard, but its time goes on
 
     // The second output (the police radio on a DualSense's speaker, game/vcs_dualsense.cpp): the effect voices `pick`

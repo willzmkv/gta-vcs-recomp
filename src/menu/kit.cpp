@@ -191,6 +191,7 @@ namespace vcs::menu
     std::string textReport(const std::vector<ListRow> &rows, const std::vector<std::string> &words) { return menuscreen::textReport(rows, words); }
     std::string listText() { return menuscreen::listText(); }
     std::string takeRequest() { return menuscreen::takeRequest(); }
+    Cue takeCue() { return menuscreen::takeCue(); }
     std::string describe() { return g_open ? menuscreen::describe() : "closed"; }
 
     const KitFrame *frame(int width, int height, double now, const Input &in)

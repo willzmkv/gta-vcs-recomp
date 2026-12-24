@@ -66,5 +66,9 @@ namespace vcs::menu
     // What the player chose that the game has to do, once: "tab:NAME" (the game's own menu on that tab). The menu is closed.
     std::string takeRequest();
 
+    // What the player just did, for the game's menu sounds: the strongest of a frame, once.
+    enum class Cue { None, Move, Confirm, Back };
+    Cue takeCue();
+
     std::string describe(); // the control channel: what is shown and selected
 }

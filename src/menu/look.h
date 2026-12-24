@@ -3,6 +3,7 @@
 
 #include "core/math.h"
 #include "menu/language.h"
+#include "menu/menu.h"
 #include "platform/platform.h"
 #include "render/draw.h"
 #include "render/font.h"
@@ -47,6 +48,8 @@ namespace menuscreen
     inline bool hovered(Rect r) { return ui::mouseOver(r); }
     inline bool clicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseLeft]; }
     inline bool rightClicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseRight]; }
+
+    void cue(vcs::menu::Cue what); // the game's menu sound for it (menu.h)
 
     void selection(Rect r, float alpha = 1); // the row chosen: white fading out
 
