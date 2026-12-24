@@ -145,8 +145,8 @@ python tools/menu_check.py [OUT]                              # the pause menu: 
                                                               # map drag), the gamepad as before
 python tools/menu_art.py [ISO] [--dump DIR]                   # the global menu's palms from the disc: texture -> palms.svg -> palms.png
                                                               # (tools/vectorise.py; the build runs it, never committed)
-python tools/menu_map.py [ISO] [--force]                      # its map and icons: the player's HD HUD pack's, else the disc's, into
-                                                              # menu_art/ (the build runs it, never committed)
+python tools/menu_map.py [ISO] [--force]                      # its map and icons: a pack's among the mods, else assets/map (the
+                                                              # owner's HD HUD), else the disc's, into menu_art/ (the build runs it)
 python tools/gmenu_check.py [OUT] [--boot]                    # the global menu (src/menu): every page, keys, a setting changed,
                                                               # on D3D12, Vulkan and D3D11 side by side
 python tools/prompts_check.py [OUT]                           # button prompts: each glyph set in help text and the menu, the

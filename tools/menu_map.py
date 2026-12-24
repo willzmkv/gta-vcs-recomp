@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""The global menu's map and its icons: the player's HD texture pack's, or the game's own.
+"""The global menu's map and its icons: the HD HUD's, or the game's own.
 
     python tools/menu_map.py [ISO] [--out DIR] [--force]     DIR/map.png, DIR/icons.png (default: menu_art/ next to vcs.exe)
     python tools/menu_map.py [ISO] --radar DIR               the disc's 64 radar tiles joined, for a look
 
 tools/build.py runs it after building the game. What it writes stays in the build folder, never in git or a release.
 
-map.png is the pause menu's map (gta3_pause_map) as a texture pack among the player's mods has it ("HUD Remastered":
-4096x4096), copied as it is; without one, the radar's tiles from the disc laid out the same way. Its alpha is the PS2's
+map.png is the pause menu's map (gta3_pause_map) as a texture pack among the player's mods has it, else the project's HD HUD
+(assets/map: 4096x4096), copied as it is; without either, the radar's tiles from the disc laid out the same way. Its alpha is the PS2's
 (128: opaque). icons.png is 8 x 7 cells of 128 pixels, the radar's icons by the game's number for them; the few the packs do not
 have are the disc's 16x16 ones enlarged. docs/game-internals.md 6m has the numbers and where the map lies in the world.
 """
@@ -26,6 +26,7 @@ import vcs_disc  # noqa: E402
 
 VERSION = "4"  # raise it when what is written changes
 CELL, COLUMNS, ROWS = 128, 8, 7
+OWN = os.path.join(tc.ROOT, "assets", "map")
 MAP = "d9b6d82c4afcf5db"  # a pack's file: the start of its PCSX2 name (the texture's hash)
 # number -> (the game's name, a pack's file)
 ICONS = {
@@ -51,8 +52,8 @@ SCALE, LEFT, TOP = 0.00027482, 0.61511, 0.46507
 
 
 def pack_files():
-    """{the start of a PCSX2 name: its PNG} of the packs the player has: the mods beside vcs.exe first, then the source
-    folder's."""
+    """{the start of a PCSX2 name: its PNG}: the packs the player has - the mods beside vcs.exe first, then the source
+    folder's -, then the project's own copy of the HD HUD (assets/map, by the game's names)."""
     wanted = {MAP} | {f for _, f in ICONS.values() if f}
     found = {}
     for base in (os.path.dirname(tc.VCS_EXE), tc.ROOT):
@@ -63,6 +64,10 @@ def pack_files():
                     key = f.split("-")[0].lower()
                     if key in wanted and f.lower().endswith(".png"):
                         found.setdefault(key, os.path.join(folder, f))
+    for name, key in [("map", MAP)] + [i for i in ICONS.values() if i[1]]:
+        path = os.path.join(OWN, name + ".png")
+        if os.path.isfile(path):
+            found.setdefault(key, path)
     return found
 
 
@@ -286,7 +291,7 @@ def make(iso_path, out_dir, force=False):
     with open(stamp, "w") as f:
         f.write(source + "\n")
     print("[build] the menu's map: %s; %d of its icons from there too" %
-          ("your texture pack's, " + tc.show(packs[MAP]) if MAP in packs else "your disc's radar", len(packs) - (MAP in packs)))
+          (tc.show(packs[MAP]) if MAP in packs else "your disc's radar", len(packs) - (MAP in packs)))
 
 
 def main():

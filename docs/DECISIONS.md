@@ -1938,7 +1938,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - **The map is the player's texture pack's, or the disc's, as it is** (2026-12-24, the user's decision: a version redrawn from the radar's
   tiles in the menu's own colours, with icons of our own, was refused outright). The build copies the pause map and the radar's icons
   of the community's HD HUD pack out of the player's mods into `menu_art/` (`tools/menu_map.py`); what a pack does not have
-  comes from the disc: the radar's tiles, the 16x16 icons enlarged. Only the clear water shows the menu's ground. None of it is committed or released.
+  comes from the disc: the radar's tiles, the 16x16 icons enlarged. Only the clear water shows the menu's ground.
+  The HD HUD is the project owner's own work: its map and icons are in the repository and the releases (`assets/map/`, their decision,
+  2026-12-24), so every player has them. A pack among the player's mods comes first; what is taken from the disc stays in `menu_art/`.
 - **The destination is set with the game's own routines** (2026-12-24), called at the frame kick like the ones behind Brief and Stats
   (`vcs_guest_call.h`): the mark, its handle and the options are what the original page would have written, so the radar, the saves and
   the original page agree. The original map is reached from the new menu only when there is no picture (a build without a disc).
