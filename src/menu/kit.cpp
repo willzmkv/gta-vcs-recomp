@@ -67,7 +67,14 @@ namespace vcs::menu
                 return true;
             }
         };
-        Repeat g_up, g_down, g_left, g_right, g_accept, g_back, g_prev, g_next;
+        Repeat g_up, g_down, g_left, g_right, g_accept, g_back, g_prev, g_next, g_clear, g_reset;
+
+        // what is held now is not a press in the menu
+        void ignoreHeld()
+        {
+            for (Repeat *r : {&g_up, &g_down, &g_left, &g_right, &g_accept, &g_back, &g_prev, &g_next, &g_clear, &g_reset})
+                *r = {1e30, true};
+        }
     }
 
     bool init(const Assets &assets, std::string &error)
@@ -102,13 +109,13 @@ namespace vcs::menu
         menuscreen::reset(page);
         g_open = true;
         g_last = 0;
-        // what is held while the menu opens (Escape, Start) is not a press in it
-        for (Repeat *r : {&g_up, &g_down, &g_left, &g_right, &g_accept, &g_back, &g_prev, &g_next})
-            *r = {1e30, true};
+        ignoreHeld(); // Escape, Start
     }
 
     void close() { g_open = false; }
     bool isOpen() { return g_open; }
+    bool capturing() { return g_open && menuscreen::capturing(); }
+    void setLists(ListSource *trainer, ListSource *modSettings) { menuscreen::setLists(trainer, modSettings); }
     std::string takeRequest() { return menuscreen::takeRequest(); }
     std::string describe() { return g_open ? menuscreen::describe() : "closed"; }
 
@@ -151,13 +158,20 @@ namespace vcs::menu
         nav.back = g_back.step(in.back, now, false);
         nav.previous = g_prev.step(in.previous, now, false);
         nav.next = g_next.step(in.next, now, false);
+        nav.clear = g_clear.step(in.clear, now, false);
+        nav.reset = g_reset.step(in.reset, now, false);
+        nav.pressedKey = in.pressedKey;
+        nav.anyHeld = in.anyHeld;
         nav.gamepad = in.gamepad;
         nav.keyName = in.keyName;
 
         render::fontsBeginFrame();
         render::beginFrame(float(width), float(height));
         ui::beginFrame(dt, now);
+        const bool bound = menuscreen::capturing();
         const bool stay = menuscreen::draw({0, 0, float(width), float(height)}, nav);
+        if (bound && !menuscreen::capturing())
+            ignoreHeld(); // the key just bound
         ui::endFrame();
         render::endFrame();
         if (!stay)

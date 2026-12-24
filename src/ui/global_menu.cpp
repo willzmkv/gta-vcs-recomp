@@ -8,6 +8,7 @@
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_host_std.h"
 #include "settings/settings.h"
+#include "ui/menu_lists.h"
 #include "ui/settings_menu.h"
 #include "ui/trainer_menu.h"
 
@@ -34,7 +35,7 @@ namespace ui
 
         float g_testMouseX = -1, g_testMouseY = -1; // "gmenu mouse"
 
-        bool g_open = false, g_draining = false, g_failed = false;
+        bool g_open = false, g_draining = false, g_failed = false, g_wasCapturing = false;
         std::filesystem::path g_exeFolder;
 
         // launcher/assets and assets/fonts: next to vcs.exe, or in the source folder this was built from. The palms come out of
@@ -89,7 +90,20 @@ namespace ui
             in.left = keyDown(KEY_LEFT) || gamepadButton(GAMEPAD_DPAD_LEFT) || (!vertical && x < -0.6f);
             in.right = keyDown(KEY_RIGHT) || gamepadButton(GAMEPAD_DPAD_RIGHT) || (!vertical && x > 0.6f);
             in.accept = keyDown(KEY_ENTER) || gamepadButton(GAMEPAD_SOUTH);
-            in.back = keyDown(KEY_ESCAPE) || gamepadButton(GAMEPAD_EAST) || in.mouseDown[1];
+            in.back = keyDown(KEY_ESCAPE) || gamepadButton(GAMEPAD_EAST); // (the right button: the page decides)
+            in.clear = keyDown(KEY_DELETE) || keyDown(KEY_BACKSPACE) || gamepadButton(GAMEPAD_WEST);
+            in.reset = keyDown(KEY_R) || gamepadButton(GAMEPAD_NORTH);
+            if (vcs::menu::capturing())
+            {
+                for (int k = 1; k < KEY_COUNT; ++k)
+                {
+                    in.anyHeld = in.anyHeld || keyDown(k);
+                    if (!in.pressedKey && keyPressed(k))
+                        in.pressedKey = k;
+                }
+                for (int b = 0; b < GAMEPAD_BUTTON_COUNT; ++b)
+                    in.anyHeld = in.anyHeld || gamepadButton(static_cast<GamepadButton>(b));
+            }
             in.previous = keyDown(KEY_Q) || gamepadButton(GAMEPAD_LEFT_SHOULDER);
             in.next = keyDown(KEY_E) || gamepadButton(GAMEPAD_RIGHT_SHOULDER);
             static bool gamepad = false;
@@ -118,7 +132,7 @@ namespace ui
         bool anyHeld(const vcs::menu::Input &in)
         {
             return startHeld() || in.mouseDown[0] || in.mouseDown[1] || in.up || in.down || in.left || in.right || in.accept || in.back ||
-                   in.previous || in.next;
+                   in.previous || in.next || in.clear || in.reset;
         }
     }
 
@@ -146,8 +160,24 @@ namespace ui
         });
     }
 
+    bool globalMenuWaitingForKey() { return g_wasCapturing || vcs::menu::capturing(); }
+
+    bool toggleGlobalMenu(const std::string &page)
+    {
+        if (globalMenuWaitingForKey())
+            return true; // the press was for the key
+        if (!g_open && (g_failed || !settings::value("controls.new_pause_menu") || vcs::frontend::open() || settingsMenuOpen() || trainerMenuOpen()))
+            return false;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_request = true;
+        g_requestClose = g_open;
+        g_requestPage = page;
+        return true;
+    }
+
     void drawGlobalMenu()
     {
+        g_wasCapturing = vcs::menu::capturing();
         bool request = false, close = false;
         std::string page;
         {
@@ -158,7 +188,7 @@ namespace ui
         }
         const int key = settings::value("controls.global_menu_key");
         const bool physical = !ps2control::hiddenMode() && !ImGui::GetIO().WantTextInput;
-        if (key && ((physical && platform::keyPressed(key)) || ps2control::keyPressed(key)))
+        if (key && !vcs::menu::capturing() && ((physical && platform::keyPressed(key)) || ps2control::keyPressed(key)))
         {
             if (vcs::menu::isOpen())
                 request = close = true;
@@ -171,6 +201,11 @@ namespace ui
         }
         const bool start = startHeld();
         static bool startWas = false;
+        if (vcs::menu::capturing())
+        {
+            startWas = true; // the key being bound may become Start's
+            request = false;
+        }
         const bool startPressed = start && !startWas;
         startWas = start;
         if (vcs::frontend::newMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
@@ -187,7 +222,10 @@ namespace ui
         {
             std::string error;
             if (vcs::menu::init(assets(), error))
+            {
+                vcs::menu::setLists(&trainerList(), &modSettingsList());
                 vcs::menu::open(page);
+            }
             else
                 g_failed = true;
             if (!error.empty())

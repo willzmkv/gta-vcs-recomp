@@ -4,12 +4,14 @@
 // pink and cyan, and that menu's own palms behind everything (out of the player's disc, tools/menu_art.py).
 //
 // Laid out in units of a 1920x1080 picture (u(), ux(), uy()), centred on other shapes. Settings shows the settings registry
-// (settings/settings.h), one tab per registry page. The pages of later phases of the plan (issues #49-#52) say so.
+// (settings/settings.h), one tab per registry page. The pages of later phases of the plan (issues #50-#52) say so. The
+// trainer and the mods' own settings are lists the game gives (list.h).
 #include "menu/screen.h"
 
 #include "platform/platform.h"
 #include "render/draw.h"
 #include "render/font.h"
+#include "settings/keybind.h"
 #include "settings/settings.h"
 #include "ui/theme.h"
 #include "ui/ui.h"
@@ -32,6 +34,7 @@ namespace menuscreen
     using namespace render;
     using core::Rect;
     using core::rgb;
+    using vcs::menu::ListRow;
 
     namespace
     {
@@ -53,6 +56,13 @@ namespace menuscreen
         float g_enter = 0;                  // 0..1: the page just came in
         std::string g_dragging;             // the slider the mouse holds
         std::string g_confirm;              // the action that waits for its second press
+        double g_confirmUntil = 0;
+        std::string g_capture;              // the key being bound: its setting, or "#row" of a list; empty: none
+        bool g_captureArmed = false;
+        std::string g_refusal;              // why the last key was not bound
+        int g_slot = 0;                     // the key shown second in its row
+        bool g_revealRow = false;           // the list scrolls to its row at once
+        vcs::menu::ListSource *g_trainer = nullptr, *g_modSettings = nullptr;
         std::string g_request;              // takeRequest
         bool g_gamepad = false;
         const char *(*g_keyName)(int) = nullptr;
@@ -104,16 +114,36 @@ namespace menuscreen
 
         bool hovered(Rect r) { return ui::mouseOver(r); }
         bool clicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseLeft]; }
+        bool rightClicked(Rect r) { return hovered(r) && platform::input.pressed[platform::kMouseRight]; }
 
-        void go(int page)
+        void confirm(const std::string &what)
         {
-            g_page = page;
-            g_tab = g_row = 0;
+            g_confirm = what;
+            g_confirmUntil = ui::state.wall + 3;
+        }
+        bool confirming(const std::string &what) { return g_confirm == what && ui::state.wall < g_confirmUntil; }
+
+        void turnPage(int row) // the list shows something else, from this row on
+        {
+            g_row = row;
+            g_slot = 0;
             g_scroll = g_scrollTo = 0;
             g_bar = -1;
             g_enter = 0;
+            g_revealRow = true;
             g_confirm.clear();
             g_dragging.clear();
+            g_capture.clear();
+            g_refusal.clear();
+        }
+
+        void go(int page)
+        {
+            if (page == kTrainer && g_trainer)
+                g_trainer->opened();
+            g_page = page;
+            g_tab = 0;
+            turnPage(0);
         }
 
         // What changes with the page or the tab slides in; the titles and tabs over it stay where they are.
@@ -179,13 +209,13 @@ namespace menuscreen
             const char *label, *key, *button;
         };
         // bottom right, the last one at the edge; the index of the one clicked, or -1
-        int footer(std::initializer_list<Prompt> prompts)
+        int footer(const std::vector<Prompt> &prompts)
         {
             float x = 1862;
             int hit = -1;
             for (size_t i = prompts.size(); i-- > 0;)
             {
-                const Prompt &p = prompts.begin()[i];
+                const Prompt &p = prompts[i];
                 const float end = x;
                 x -= keycap(x, 1036, p.key, p.button) + 14;
                 const float w = width(kFontDisplay, 25, p.label);
@@ -254,7 +284,9 @@ namespace menuscreen
         {
             text(kFontDisplay, 34, box(1180, 194, 690, 52), rgb(kWhite), upper(name));
             gradient(box(1180, 256, 690, 3), rgb(kPink), rgb(kPink, 0), {}, Gradient::Horizontal);
-            ui::paragraph(kFontBody, u(28), box(1180, 280, 690, 520), rgb(kDim), help, 1.32f);
+            const float h = ui::paragraph(kFontBody, u(28), box(1180, 280, 690, 520), rgb(kDim), help, 1.32f);
+            if (!g_refusal.empty())
+                ui::paragraph(kFontBody, u(28), {ux(1180), uy(280) + h + u(24), u(690), u(200)}, rgb(kPinkHi), g_refusal, 1.32f);
         }
 
         // ---- the settings -------------------------------------------------------------------------------------------
@@ -311,15 +343,6 @@ namespace menuscreen
                 const int i = choiceIndex(s, v);
                 return i >= 0 ? s.choices[size_t(i)].label : std::to_string(v);
             }
-            if (s.type == settings::Type::Key)
-            {
-                auto name = [](int key) { return key && g_keyName ? std::string(g_keyName(key)) : std::string(); };
-                std::string keys = name(v);
-                if (!s.partner.empty()) // the same control's second key
-                    if (const std::string second = name(settings::value(s.partner)); !second.empty())
-                        keys += (keys.empty() ? "" : "  /  ") + second;
-                return keys.empty() ? "-" : keys;
-            }
             if (s.format.empty())
                 return std::to_string(v);
             char buf[64];
@@ -340,18 +363,18 @@ namespace menuscreen
                 settings::set(s.key, s.choices[size_t((i + dir + n) % n)].value);
             }
             else if (s.type == settings::Type::Integer)
-                settings::set(s.key, std::clamp(v + dir * std::max(1, (s.max - s.min) / 40), s.min, s.max));
+            {
+                const int span = s.max - s.min; // (whole fives, so that a round value stays in reach)
+                settings::set(s.key, std::clamp(v + dir * (span < 100 ? 1 : std::max(1, span / 200) * 5), s.min, s.max));
+            }
         }
 
         void activate(const settings::Spec &s)
         {
             if (s.type != settings::Type::Action)
                 return step(s, 1);
-            if (s.confirm && g_confirm != s.key)
-            {
-                g_confirm = s.key;
-                return;
-            }
+            if (s.confirm && !confirming(s.key))
+                return confirm(s.key);
             g_confirm.clear();
             if (s.onChange)
                 s.onChange(0);
@@ -366,49 +389,130 @@ namespace menuscreen
             line(cx + d * s * 0.5f, cy, cx - d * s * 0.5f, cy + s, w, color);
         }
 
+        void pill(float right, float y, bool on, bool selected, std::string_view key, bool words)
+        {
+            const core::Color ink = rgb(selected ? kInk : kWhite);
+            const float target = on ? 1.0f : 0.0f;
+            ui::Widget &anim = ui::widget(ui::id(key));
+            if (anim.fresh)
+                anim.t = target;
+            ui::animate(anim.t, target, 20.0f);
+            const Rect r = box(right - 62, y + kRowH * 0.5f - 15, 62, 30);
+            const core::Color fill = rgb(on ? kPink : selected ? 0xB9A9C2 : kPillOff);
+            rectEx(r, fill, fill, Corners(r.h * 0.5f), on ? rgb(kPinkHi) : selected ? rgb(kInk, 120) : rgb(kWhite, 130), std::max(1.0f, u(1.5f)));
+            circle(r.x + r.h * 0.5f + (r.w - r.h) * anim.t, r.y + r.h * 0.5f, r.h * 0.36f, rgb(kWhite));
+            if (words)
+                text(kFontBody, 27, box(right - 262, y, 182, kRowH), ink, on ? tr("Sim", "On") : tr("Não", "Off"), ui::Align::Right);
+        }
+
+        // the track, 200 wide, `room` before the right edge for the value
+        void slider(const settings::Spec &s, float right, float room, float y, bool selected, bool enabled)
+        {
+            const core::Color ink = rgb(selected ? kInk : kWhite);
+            const Rect track = box(right - room - 210, y + kRowH * 0.5f - 4, 200, 8), grab = {track.x - u(14), uy(y), track.w + u(28), u(kRowH)};
+            if (enabled && clicked(grab))
+                g_dragging = s.key;
+            if (g_dragging == s.key && s.max > s.min)
+            {
+                const float t = core::clamp01((platform::input.mouseX - track.x) / track.w);
+                if (const int v = s.min + int(std::lround(t * float(s.max - s.min))); v != settings::value(s.key))
+                    settings::set(s.key, v);
+            }
+            const float t = s.max > s.min ? core::clamp01(float(shownValue(s) - s.min) / float(s.max - s.min)) : 0.0f;
+            rect(track, selected ? rgb(kInk, 70) : rgb(kWhite, 50), Corners(track.h * 0.5f));
+            rect({track.x, track.y, track.w * t, track.h}, rgb(kPink), Corners(track.h * 0.5f));
+            rect({track.x + track.w * t - u(3), uy(y + kRowH * 0.5f) - u(13), u(6), u(26)}, ink, Corners(u(3)));
+            text(kFontBody, 27, box(right - room, y, room, kRowH), ink, valueText(s), ui::Align::Right);
+        }
+
+        // ---- a key being bound: the next one pressed is for it (menu.h, capturing) ----
+        std::string keyLabel(int key) { return key && g_keyName ? g_keyName(key) : "-"; }
+
+        void capture(const std::string &what)
+        {
+            g_capture = what;
+            g_captureArmed = false;
+            g_refusal.clear();
+        }
+
+        // `take`: gives the key away; false: not one it can be, the next is waited for
+        template <class Take> void captureStep(const Nav &nav, Take take)
+        {
+            if (nav.back)
+                g_capture.clear();
+            else if (!g_captureArmed)
+                g_captureArmed = !nav.anyHeld; // the click / Enter that started it is let go first
+            else if (nav.pressedKey && take(nav.pressedKey))
+                g_capture.clear();
+        }
+
+        constexpr float kSlotW = 196, kSlotGap = 12, kPriorityW = 172; // the words beside a mod's slider
+
+        // a key in its box; true: clicked
+        bool keySlot(float right, float y, const std::string &name, bool capturing, bool current, bool selected)
+        {
+            const Rect r = box(right - kSlotW, y + 15, kSlotW, kRowH - 30);
+            const core::Color ink = rgb(selected ? kInk : kWhite);
+            if (capturing)
+                rect(r, rgb(kPink), Corners(u(5)));
+            else
+                rectEx(r, selected ? rgb(kInk, current ? 40 : 12) : rgb(kWhite, 14), selected ? rgb(kInk, current ? 40 : 12) : rgb(kWhite, 14),
+                       Corners(u(5)), selected ? rgb(kInk, current ? 230 : 90) : rgb(kWhite, 70), std::max(1.0f, u(current ? 2.5f : 1.3f)));
+            text(kFontBody, capturing ? 22.0f : 25.0f, {r.x + u(8), r.y, r.w - u(16), r.h}, capturing ? rgb(kWhite) : ink,
+                 capturing ? tr("Aperte uma tecla", "Press a key") : name, ui::Align::Centre);
+            return clicked(r);
+        }
+
+        const settings::Spec *second(const settings::Spec &s) // the setting drawn in this row beside it
+        {
+            return s.partner.empty() ? nullptr : settings::find(s.partner);
+        }
+        bool hasSlider(const settings::Spec &s) // a mod: its switch and its priority
+        {
+            const settings::Spec *p = second(s);
+            return s.type == settings::Type::Toggle && p && p->type == settings::Type::Integer;
+        }
+        const settings::Spec &slotSpec(const settings::Spec &s, int slot)
+        {
+            const settings::Spec *p = second(s);
+            return slot && p ? *p : s;
+        }
+        void clearKey(const settings::Spec &s)
+        {
+            if (s.optional && !settings::overridden(s.key))
+                settings::set(s.key, 0);
+        }
+
         void settingRow(const settings::Spec &s, float y, bool selected)
         {
             const Rect r = box(kListX, y, kListW, kRowH);
             const float cy = r.y + r.h * 0.5f, right = kListX + kListW - 18;
             const core::Color ink = rgb(selected ? kInk : kWhite), soft = selected ? rgb(kInk, 165) : rgb(kMuted);
-            pushOpacity(editable(s) || s.type == settings::Type::Key ? 1.0f : 0.45f);
-            text(kFontBody, 29, box(kListX + 18, y, kListW * 0.58f, kRowH), ink, s.label);
+            pushOpacity(editable(s) ? 1.0f : 0.45f);
+            const float room = s.type == settings::Type::Key && second(s) ? 470.0f : hasSlider(s) ? 400.0f : kListW * 0.58f;
+            text(kFontBody, 29, box(kListX + 18, y, room, kRowH), ink, s.label);
+            if (s.apply == settings::Apply::Restart && settings::changedSinceStart(s.key))
+                text(kFontBody, 34, box(kListX + 26 + std::min(width(kFontBody, 29, s.label), room - 24), y, 24, kRowH), rgb(selected ? 0xC0247A : kPink), "*");
             switch (s.type)
             {
             case settings::Type::Toggle:
             {
-                const float target = shownValue(s) ? 1.0f : 0.0f;
-                ui::Widget &anim = ui::widget(ui::id(s.key));
-                if (anim.fresh)
-                    anim.t = target;
-                ui::animate(anim.t, target, 20.0f);
-                const Rect pill = box(right - 62, y + kRowH * 0.5f - 15, 62, 30);
-                rectEx(pill, rgb(target > 0 ? kPink : selected ? 0xB9A9C2 : kPillOff), rgb(target > 0 ? kPink : selected ? 0xB9A9C2 : kPillOff),
-                       Corners(pill.h * 0.5f), target > 0 ? rgb(kPinkHi) : selected ? rgb(kInk, 120) : rgb(kWhite, 130), std::max(1.0f, u(1.5f)));
-                circle(pill.x + pill.h * 0.5f + (pill.w - pill.h) * anim.t, cy, pill.h * 0.36f, rgb(kWhite));
-                text(kFontBody, 27, box(right - 262, y, 182, kRowH), ink, target > 0 ? tr("Sim", "On") : tr("Não", "Off"), ui::Align::Right);
-                if (clicked(r))
+                const bool on = shownValue(s) != 0;
+                pill(right, y, on, selected, s.key, !hasSlider(s));
+                if (hasSlider(s))
+                {
+                    const settings::Spec &p = *second(s);
+                    pushOpacity(on ? 1.0f : 0.4f);
+                    slider(p, right - 84, kPriorityW, y, selected, on && editable(p));
+                    popOpacity();
+                    if (clicked(r) && g_dragging.empty() && !(on && platform::input.mouseX > ux(right - 84 - kPriorityW - 240) && platform::input.mouseX < ux(right - 74)))
+                        step(s, 1);
+                }
+                else if (clicked(r))
                     step(s, 1);
                 break;
             }
-            case settings::Type::Integer:
-            {
-                const Rect track = box(right - 300, y + kRowH * 0.5f - 4, 200, 8), grab = {track.x - u(14), r.y, track.w + u(28), r.h};
-                if (editable(s) && clicked(grab))
-                    g_dragging = s.key;
-                if (g_dragging == s.key && s.max > s.min)
-                {
-                    const float t = core::clamp01((platform::input.mouseX - track.x) / track.w);
-                    if (const int v = s.min + int(std::lround(t * float(s.max - s.min))); v != settings::value(s.key))
-                        settings::set(s.key, v);
-                }
-                const float t = s.max > s.min ? core::clamp01(float(shownValue(s) - s.min) / float(s.max - s.min)) : 0.0f;
-                rect(track, selected ? rgb(kInk, 70) : rgb(kWhite, 50), Corners(track.h * 0.5f));
-                rect({track.x, track.y, track.w * t, track.h}, rgb(kPink), Corners(track.h * 0.5f));
-                rect({track.x + track.w * t - u(3), cy - u(13), u(6), u(26)}, ink, Corners(u(3)));
-                text(kFontBody, 27, box(right - 90, y, 90, kRowH), ink, valueText(s), ui::Align::Right);
-                break;
-            }
+            case settings::Type::Integer: slider(s, right, 90, y, selected, editable(s)); break;
             case settings::Type::Choice:
             {
                 chevron(right - 4, cy, true, ink);
@@ -421,12 +525,27 @@ namespace menuscreen
                     step(s, platform::input.mouseX < ux(right - 19) && platform::input.mouseX > ux(right - 48) ? -1 : 1);
                 break;
             }
-            case settings::Type::Key: // (binding a key here comes with phase 2)
-                text(kFontBody, 27, box(right - 420, y, 420, kRowH), ink, valueText(s), ui::Align::Right);
+            case settings::Type::Key:
+            {
+                const int slots = second(s) ? 2 : 1;
+                for (int k = 0; k < slots; ++k)
+                {
+                    const settings::Spec &key = slotSpec(s, k);
+                    const float edge = right - float(slots - 1 - k) * (kSlotW + kSlotGap);
+                    const bool here = selected && g_slot == k;
+                    if (keySlot(edge, y, keyLabel(settings::value(key.key)), g_capture == key.key, here, selected) && g_capture.empty() && editable(key))
+                    {
+                        g_slot = k;
+                        capture(key.key);
+                    }
+                    if (g_capture.empty() && rightClicked(box(edge - kSlotW, y, kSlotW, kRowH)))
+                        clearKey(key);
+                }
                 break;
+            }
             case settings::Type::Action:
                 text(kFontDisplay, 24, box(right - 420, y, 420, kRowH), selected ? ink : rgb(kPinkHi),
-                     upper(g_confirm == s.key ? tr("Tem certeza?", "Are you sure?") : !s.button.empty() ? s.button : tr("Aplicar", "Apply")),
+                     upper(confirming(s.key) ? tr("Tem certeza?", "Are you sure?") : !s.button.empty() ? s.button : tr("Aplicar", "Apply")),
                      ui::Align::Right);
                 if (clicked(r))
                     activate(s);
@@ -435,30 +554,37 @@ namespace menuscreen
             popOpacity();
         }
 
-        void settingsList(const std::string &page, const Nav &nav)
+        // ---- a scrolling list ----
+        struct Layout
         {
-            const Entering entering;
-            const std::vector<const settings::Spec *> rows = rowsOf(page);
-            const int n = int(rows.size());
-            if (n == 0)
+            std::vector<float> at;   // each row's place
+            std::vector<bool> heads; // it stands under a heading
+            float height = 0;
+            float most() const { return std::max(0.0f, height - kListH); }
+        };
+        template <class Section> Layout layoutOf(int n, Section section)
+        {
+            Layout l;
+            for (int i = 0; i < n; ++i)
             {
-                text(kFontBody, 28, box(kListX, kListTop, 900, kRowH), rgb(kDim), tr("Nada por aqui.", "Nothing here."));
-                return;
+                l.heads.push_back(!section(i).empty() && (i == 0 || section(i) != section(i - 1)));
+                if (l.heads.back())
+                    l.height += kHeadH + (i ? 10 : 0);
+                l.at.push_back(l.height);
+                l.height += kRowH;
             }
-            // each row's place, a heading before each section's first
-            std::vector<float> at(rows.size());
-            float y = 0;
-            for (size_t i = 0; i < rows.size(); ++i)
-            {
-                if (!rows[i]->section.empty() && (i == 0 || rows[i]->section != rows[i - 1]->section))
-                    y += kHeadH + (i ? 10 : 0);
-                at[i] = y;
-                y += kRowH;
-            }
-            const float most = std::max(0.0f, y - kListH);
+            return l;
+        }
 
-            g_row = std::clamp(g_row, 0, n - 1);
-            const int before = g_row;
+        void reveal(const Layout &l)
+        {
+            const size_t row = size_t(g_row);
+            g_scrollTo = std::clamp(g_scrollTo, l.at[row] + kRowH - kListH, l.at[row] - (l.heads[row] ? kHeadH : 0));
+        }
+
+        void moveIn(const Layout &l, const Nav &nav)
+        {
+            const int n = int(l.at.size()), before = g_row = std::clamp(g_row, 0, n - 1);
             if (nav.up)
                 g_row = g_row > 0 ? g_row - 1 : n - 1;
             if (nav.down)
@@ -466,56 +592,204 @@ namespace menuscreen
             if (g_row != before)
             {
                 g_confirm.clear();
-                const bool heads = g_row == 0 || rows[size_t(g_row)]->section != rows[size_t(g_row) - 1]->section;
-                g_scrollTo = std::clamp(g_scrollTo, at[size_t(g_row)] + kRowH - kListH, at[size_t(g_row)] - (heads ? kHeadH : 0));
+                g_refusal.clear();
+                reveal(l);
             }
-            if (nav.left)
-                step(*rows[size_t(g_row)], -1);
-            if (nav.right)
-                step(*rows[size_t(g_row)], 1);
-            if (nav.accept)
-                activate(*rows[size_t(g_row)]);
+        }
 
+        template <class Section, class Row> void drawList(const Layout &l, Section section, Row row)
+        {
+            const int n = int(l.at.size());
             const Rect view = box(kListX, kListTop, kListW, kListH);
-            if (hovered(view) && platform::input.wheel != 0)
+            if (hovered(view) && platform::input.wheel != 0 && g_capture.empty())
                 g_scrollTo -= platform::input.wheel * kRowH * 1.5f;
-            g_scrollTo = std::clamp(g_scrollTo, 0.0f, most);
+            g_scrollTo = std::clamp(g_scrollTo, 0.0f, l.most());
             ui::animate(g_scroll, g_scrollTo, 20.0f);
 
             pushClip(view);
-            if (platform::input.mouseMoved && hovered(view) && g_dragging.empty())
+            if (platform::input.mouseMoved && hovered(view) && g_dragging.empty() && g_capture.empty())
                 for (int i = 0; i < n; ++i)
-                    if (hovered(box(kListX, kListTop + at[size_t(i)] - g_scroll, kListW, kRowH)))
+                    if (i != g_row && hovered(box(kListX, kListTop + l.at[size_t(i)] - g_scroll, kListW, kRowH)))
+                    {
                         g_row = i;
-            selection(box(kListX, kListTop + glide(at[size_t(g_row)]) - g_scroll, kListW, kRowH));
+                        g_confirm.clear();
+                        g_refusal.clear();
+                    }
+            selection(box(kListX, kListTop + glide(l.at[size_t(g_row)]) - g_scroll, kListW, kRowH));
             for (int i = 0; i < n; ++i)
             {
-                const settings::Spec &s = *rows[size_t(i)];
-                const float ry = kListTop + at[size_t(i)] - g_scroll;
-                if (!s.section.empty() && (i == 0 || s.section != rows[size_t(i) - 1]->section) && ry > kListTop - 8 && ry - kHeadH < kListTop + kListH)
-                    text(kFontDisplay, 31, box(kListX, ry - kHeadH, kListW, kHeadH - 6), rgb(kWhite), upper(s.section));
+                const float ry = kListTop + l.at[size_t(i)] - g_scroll;
+                if (l.heads[size_t(i)] && ry > kListTop - 8 && ry - kHeadH < kListTop + kListH)
+                    text(kFontDisplay, 31, box(kListX, ry - kHeadH, kListW, kHeadH - 6), rgb(kWhite), upper(section(i)));
                 if (ry + kRowH <= kListTop || ry >= kListTop + kListH)
                     continue;
-                settingRow(s, ry, i == g_row);
+                row(i, ry, i == g_row);
                 if (i != g_row)
                     separator(kListX, ry + kRowH - 1, kListW);
             }
             popClip();
 
             rect(box(982, kListTop, 3, kListH), rgb(kWhite, 38));
-            if (most > 0)
-                rect(box(980, kListTop + (kListH - kListH * kListH / y) * g_scroll / most, 7, kListH * kListH / y), rgb(kPink), Corners(u(3.5f)));
+            if (l.most() > 0)
+                rect(box(980, kListTop + (kListH - kListH * kListH / l.height) * g_scroll / l.most(), 7, kListH * kListH / l.height), rgb(kPink), Corners(u(3.5f)));
             const std::string total = "  /  " + std::to_string(n), cur = std::to_string(g_row + 1);
             text(kFontBody, 27, box(kListX, 874, 80, 44), rgb(kWhite), cur);
             text(kFontBody, 27, box(kListX + width(kFontBody, 27, cur), 874, 200, 44), rgb(kMuted), total);
+        }
 
+        void nothingHere() { text(kFontBody, 28, box(kListX, kListTop, 900, kRowH), rgb(kDim), tr("Nada por aqui.", "Nothing here.")); }
+
+        void resetPage(const std::string &page)
+        {
+            for (const settings::Spec &s : settings::all()) // (partners too)
+                if (s.page == page && s.type != settings::Type::Action)
+                    settings::set(s.key, s.defaultValue);
+        }
+
+        void settingsList(const std::string &page, const Nav &pressed)
+        {
+            const Entering entering;
+            const std::vector<const settings::Spec *> rows = rowsOf(page);
+            if (rows.empty())
+                return nothingHere();
+            auto section = [&](int i) -> const std::string & { return rows[size_t(i)]->section; };
+            const Layout l = layoutOf(int(rows.size()), section);
+
+            Nav nav = pressed;
+            if (const settings::Spec *s = settings::find(g_capture))
+            {
+                captureStep(nav, [&](int key) {
+                    key = settings::bindableKey(*s, key);
+                    if (key)
+                        settings::bindKey(*s, key, g_refusal);
+                    return key != 0;
+                });
+                nav = {};
+            }
+            const int before = g_row;
+            moveIn(l, nav);
             const settings::Spec &s = *rows[size_t(g_row)];
-            std::string help = s.help;
-            if (locked(s) && !s.lockedNote.empty())
-                help += (help.empty() ? "" : " ") + s.lockedNote;
-            if (settings::changedSinceStart(s.key) && s.apply == settings::Apply::Restart)
-                help += tr(" Vale depois de reiniciar o jogo.", " Applies after the game restarts.");
-            helpColumn(s.label, help);
+            const bool keys = s.type == settings::Type::Key;
+            if (g_row != before || !keys || !second(s))
+                g_slot = 0;
+            if (keys)
+            {
+                if (second(s) && (nav.left || nav.right))
+                    g_slot = nav.right;
+                if (nav.accept && editable(slotSpec(s, g_slot)))
+                    capture(slotSpec(s, g_slot).key);
+                if (nav.clear)
+                    clearKey(slotSpec(s, g_slot));
+            }
+            else
+            {
+                const settings::Spec &sideways = hasSlider(s) && settings::value(s.key) ? *second(s) : s;
+                if (nav.left)
+                    step(sideways, -1);
+                if (nav.right)
+                    step(sideways, 1);
+                if (nav.accept)
+                    activate(s);
+            }
+
+            drawList(l, section, [&](int i, float y, bool selected) { settingRow(*rows[size_t(i)], y, selected); });
+
+            const settings::Spec &now = *rows[size_t(g_row)];
+            std::string help = now.help;
+            auto add = [&help](const std::string &more) { help += (help.empty() ? "" : " ") + more; };
+            if (now.apply == settings::Apply::Restart)
+                add(settings::changedSinceStart(now.key) ? tr("* Mudou: vale depois de reiniciar o jogo.", "* Changed: applies after the game restarts.")
+                                                         : tr("Vale depois de reiniciar o jogo.", "Applies after the game restarts."));
+            if (settings::overridden(now.key))
+                add(std::string(tr("Travado: a variável de ambiente ", "Locked: the environment variable ")) + now.env +
+                    tr(" decide nesta execução.", " sets it for this run."));
+            else if (locked(now) && !now.lockedNote.empty())
+                add(now.lockedNote);
+            if (now.type == settings::Type::Key)
+                add(now.optional ? tr("Escolha e aperte uma tecla, um botão do mouse ou gire a roda.", "Select it, then press a key or mouse button or turn the wheel.")
+                                 : tr("Escolha e aperte uma tecla.", "Select it, then press a key."));
+            helpColumn(now.label, help);
+        }
+
+        // ---- the game's own lists: the trainer, the mods' settings (list.h) ----
+        void listRow(const ListRow &row, int index, float y, bool selected, const std::string &page)
+        {
+            const float right = kListX + kListW - 18, cy = uy(y + kRowH * 0.5f);
+            const core::Color ink = rgb(selected ? kInk : kWhite);
+            pushOpacity(row.enabled ? 1.0f : 0.45f);
+            text(kFontBody, 29, box(kListX + 18, y, row.kind == ListRow::Action ? kListW - 60 : kListW * 0.58f, kRowH), ink, row.label);
+            switch (row.kind)
+            {
+            case ListRow::On:
+            case ListRow::Off: pill(right, y, row.kind == ListRow::On, selected, page + row.section + row.label, true); break;
+            case ListRow::Choice:
+                chevron(right - 4, cy, true, ink);
+                chevron(right - 34, cy, false, ink);
+                text(kFontBody, 27, box(right - 58 - 420, y, 420, kRowH), ink, row.value, ui::Align::Right);
+                break;
+            case ListRow::Opens: chevron(right - 4, cy, true, ink); break;
+            case ListRow::Key: keySlot(right, y, row.value, g_capture == "#" + std::to_string(index), selected, selected); break;
+            case ListRow::Action: break;
+            }
+            popOpacity();
+        }
+
+        bool gameList(vcs::menu::ListSource &source, const Nav &pressed) // false: back to the game
+        {
+            const Entering entering;
+            std::vector<ListRow> rows = source.rows();
+            if (rows.empty())
+            {
+                nothingHere();
+                return true;
+            }
+            auto section = [&](int i) -> const std::string & { return rows[size_t(i)].section; };
+            const Layout l = layoutOf(int(rows.size()), section);
+            Nav nav = pressed;
+            if (!g_capture.empty())
+            {
+                captureStep(nav, [&](int key) {
+                    source.bind(std::atoi(g_capture.c_str() + 1), key);
+                    return true;
+                });
+                nav = {};
+            }
+            if (std::exchange(g_revealRow, false)) // back from a page: where it was opened
+            {
+                g_row = std::clamp(g_row, 0, int(rows.size()) - 1);
+                reveal(l);
+                g_scroll = g_scrollTo = std::clamp(g_scrollTo, 0.0f, l.most());
+            }
+            moveIn(l, nav);
+            const std::string page = source.title();
+            int chosen = nav.accept ? g_row : -1, changed = nav.left || nav.right ? g_row : -1, way = nav.right ? 1 : -1;
+            drawList(l, section, [&](int i, float y, bool selected) {
+                listRow(rows[size_t(i)], i, y, selected, page);
+                if (!clicked(box(kListX, y, kListW, kRowH)) || !g_capture.empty())
+                    return;
+                const float right = kListX + kListW - 18, x = platform::input.mouseX;
+                if (rows[size_t(i)].kind == ListRow::Choice && x > ux(right - 48))
+                {
+                    changed = i;
+                    way = x > ux(right - 19) ? 1 : -1;
+                }
+                else
+                    chosen = i;
+            });
+            helpColumn(rows[size_t(g_row)].label, rows[size_t(g_row)].help);
+            if (changed >= 0 && rows[size_t(changed)].enabled)
+                source.change(changed, way);
+            if (chosen < 0 || !rows[size_t(chosen)].enabled)
+                return true;
+            if (rows[size_t(chosen)].kind == ListRow::Key)
+            {
+                capture("#" + std::to_string(chosen));
+                return true;
+            }
+            const bool leave = source.select(chosen);
+            if (source.title() != page)
+                turnPage(source.row());
+            return !leave;
         }
 
         // ---- the hub --------------------------------------------------------------------------------------------------
@@ -601,7 +875,14 @@ namespace menuscreen
                 }
                 go(page);
             }
-            return !nav.back && hit != 1;
+            return !nav.back && hit != 1 && !platform::input.pressed[platform::kMouseRight];
+        }
+
+        // the registry's page shown, if any
+        std::string settingsPage()
+        {
+            const std::vector<std::string> names = settingsTabs();
+            return g_page == kMods && g_tab == 0 ? "Mods" : g_page == kSettings && g_tab < int(names.size()) ? names[size_t(g_tab)] : "";
         }
 
         void soon(const char *what)
@@ -673,6 +954,12 @@ namespace menuscreen
         }
     }
 
+    void setLists(vcs::menu::ListSource *trainer, vcs::menu::ListSource *modSettings)
+    {
+        g_trainer = trainer;
+        g_modSettings = modSettings;
+    }
+    bool capturing() { return !g_capture.empty(); }
     std::string takeRequest() { return std::exchange(g_request, {}); }
 
     float blur() { return g_page == kHub || g_page == kGame || g_page == kQuit ? 1.0f : 0.0f; }
@@ -693,6 +980,7 @@ namespace menuscreen
 
         Nav keys = nav;
         const int shown = g_page;
+        const bool wasCapturing = capturing();
         const bool overGame = blur() > 0;
         if (!overGame)
             backdrop(window);
@@ -705,12 +993,12 @@ namespace menuscreen
                 break;
             const int n = int(names.size());
             g_tab = std::clamp(g_tab, 0, n - 1);
-            int to = nav.previous || nav.next ? (g_tab + (nav.next ? 1 : n - 1)) % n : -1;
+            int to = !wasCapturing && (nav.previous || nav.next) ? (g_tab + (nav.next ? 1 : n - 1)) % n : -1;
             title(nullptr, tr("CONFIGURAÇÕES", "SETTINGS"));
             std::vector<std::string> shownNames;
             for (const std::string &p : names)
                 shownNames.push_back(tabName(p));
-            if (const int hit = chips(shownNames, g_tab); hit >= 0)
+            if (const int hit = chips(shownNames, g_tab); hit >= 0 && !wasCapturing)
                 to = hit;
             if (to >= 0 && to != g_tab)
             {
@@ -722,13 +1010,37 @@ namespace menuscreen
             break;
         }
         case kMods:
+        {
             title(nullptr, "MODS");
-            settingsList("Mods", keys);
+            // the mods' own settings, when any has some, are its second tab
+            const bool own = g_modSettings && !g_modSettings->rows().empty();
+            g_tab = own ? std::clamp(g_tab, 0, 1) : 0;
+            int to = own && !wasCapturing && (nav.previous || nav.next) ? 1 - g_tab : -1;
+            if (own)
+                if (const int hit = chips({"MODS", tr("AJUSTES DOS MODS", "MOD SETTINGS")}, g_tab); hit >= 0 && !wasCapturing)
+                    to = hit;
+            if (to >= 0 && to != g_tab)
+            {
+                go(kMods);
+                g_tab = to;
+                keys = {};
+            }
+            if (g_tab)
+                gameList(*g_modSettings, keys);
+            else
+                settingsList("Mods", keys);
             break;
+        }
         case kTrainer:
-            title(nullptr, "TRAINER");
-            soon(tr("O trainer entra na fase 2 do menu. Por enquanto, F5.", "The trainer comes with the menu's phase 2. For now, F5."));
+        {
+            if (!g_trainer)
+                break;
+            const std::string page = g_trainer->title();
+            page.empty() ? title(nullptr, "TRAINER") : title("TRAINER", page.c_str());
+            if (!gameList(*g_trainer, keys))
+                return false;
             break;
+        }
         case kMap:
         case kBrief:
         case kStats:
@@ -745,9 +1057,57 @@ namespace menuscreen
             break;
         default: break;
         }
-        const int hit = footer({{tr("VOLTAR", "BACK"), "ESC", "B"}});
-        if (g_page == shown && (nav.back || hit == 0))
-            go(kHub);
+        if (g_page != shown)
+            return true;
+        const std::string page = settingsPage();
+        const std::vector<const settings::Spec *> rows = rowsOf(page);
+        const settings::Spec *row = g_row < int(rows.size()) ? rows[size_t(g_row)] : nullptr;
+        const bool capture = capturing(), key = row && row->type == settings::Type::Key;
+        enum { kBack, kReset, kClear, kBind };
+        std::vector<Prompt> prompts;
+        std::vector<int> does;
+        auto prompt = [&](int what, Prompt p) {
+            does.push_back(what);
+            prompts.push_back(p);
+        };
+        if (!capture && key)
+            prompt(kBind, {tr("TROCAR TECLA", "BIND"), "ENTER", "A"});
+        if (!capture && key && slotSpec(*row, g_slot).optional)
+            prompt(kClear, {tr("LIMPAR", "CLEAR"), "DEL", "X"});
+        if (!capture && !rows.empty())
+            prompt(kReset, {confirming("#reset") ? tr("RESTAURAR TUDO?", "RESET ALL OF IT?") : tr("RESTAURAR PÁGINA", "RESET PAGE"), "R", "Y"});
+        prompt(kBack, {capture ? tr("CANCELAR", "CANCEL") : tr("VOLTAR", "BACK"), "ESC", "B"});
+        const int hit = footer(prompts), what = hit >= 0 ? does[size_t(hit)] : -1;
+        if (wasCapturing) // that press was for the key
+        {
+            if (what == kBack && capture)
+                g_capture.clear();
+            return true;
+        }
+        if (capture)
+            return true;
+        if (what == kBind && editable(slotSpec(*row, g_slot)))
+            menuscreen::capture(slotSpec(*row, g_slot).key);
+        if (what == kClear)
+            clearKey(slotSpec(*row, g_slot));
+        if (!rows.empty() && (nav.reset || what == kReset))
+        {
+            if (confirming("#reset"))
+            {
+                resetPage(page);
+                g_confirm.clear();
+            }
+            else
+                confirm("#reset");
+        }
+        const bool overKey = key && hovered(box(kListX, kListTop, kListW, kListH)); // there the right button clears
+        if (nav.back || what == kBack || (platform::input.pressed[platform::kMouseRight] && !overKey))
+        {
+            if (g_page == kTrainer && g_trainer && g_trainer->back())
+                turnPage(g_trainer->row());
+            else
+                go(kHub);
+        }
         return true;
     }
 
@@ -756,8 +1116,15 @@ namespace menuscreen
         std::string out = std::string("page=") + kPageIds[g_page];
         if (g_page == kHub)
             return out + " row=" + std::to_string(g_hubRow);
-        const std::vector<std::string> names = settingsTabs();
-        const std::string page = g_page == kMods ? "Mods" : g_page == kSettings && g_tab < int(names.size()) ? names[size_t(g_tab)] : "";
+        const std::string page = settingsPage();
+        if (vcs::menu::ListSource *source = g_page == kTrainer ? g_trainer : g_page == kMods && g_tab ? g_modSettings : nullptr)
+        {
+            const std::vector<ListRow> rows = source->rows();
+            out += " tab=\"" + source->title() + "\" rows=" + std::to_string(rows.size()) + " row=" + std::to_string(g_row);
+            if (g_row < int(rows.size()))
+                out += " kind=" + std::to_string(rows[size_t(g_row)].kind) + " value=\"" + rows[size_t(g_row)].value + "\" label=\"" +
+                       rows[size_t(g_row)].label + "\"";
+        }
         if (!page.empty())
         {
             const auto rows = rowsOf(page);

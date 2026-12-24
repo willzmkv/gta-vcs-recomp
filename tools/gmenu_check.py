@@ -8,7 +8,8 @@ Hidden runs from the rig's card, side by side, one per renderer. Each checks wha
 press and that a setting changed in the menu is the setting changed ("setting KEY"); hidden runs never write vcs.ini.
 Pictures of every page go to OUT/<renderer>/ - two of the first page, seconds apart: contents the GPU loses after a frame
 show in the second one only. One more run ("pause", skipped with --boot) checks the menu in the pause menu's place: Escape,
-Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own pages through it. --boot: over the loading screens, without waiting for the card's game. Default OUT:
+Start and a key bound to Start, silence while it is open, a cutscene left alone, the game's own pages through it; and one ("pages") the keys bound and
+cleared, a page reset, the trainer's rows and a script mod's settings. --boot: over the loading screens, without waiting for the card's game. Default OUT:
 build/gmenu_check. Exit code 0 = pass.
 """
 import argparse
@@ -25,6 +26,7 @@ os.environ.setdefault("VCS_GAME_SLOTS", "4")
 import rig  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PED_VEHICLE = 0x480  # trainer_check.py
 SIZES = {"d3d11": "1280x960", "vulkan": "3840x2160"}  # one narrower than 16:9 (the layout is centred there), one 4K
 
 
@@ -261,6 +263,179 @@ def run_pause(out, port, results):
     results["pause"] = checks
 
 
+def run_pages(out, port, results):
+    checks = []
+    folder = os.path.join(out, "pages")
+    mod = os.path.join(folder, "modloader", "Menu test")
+    os.makedirs(os.path.join(mod, "scripts"), exist_ok=True)
+    with open(os.path.join(mod, "mod.ini"), "w") as f:
+        f.write("[settings]\nlights.default = 1\nlights.type = toggle\nlights.label = Lights\nlights.help = Test.\n"
+                "amount.default = 5\namount.type = number\namount.min = 0\namount.max = 10\namount.step = 1\namount.label = Amount\n"
+                "hotkey.default = F7\nhotkey.type = key\nhotkey.label = Hotkey\n")
+    with open(os.path.join(mod, "scripts", "main.lua"), "w") as f:
+        f.write("-- nothing: the menu's check\n")
+    ini = os.path.join(mod, "settings.ini")
+    if os.path.isfile(ini):
+        os.remove(ini)
+
+    def check(name, ok, detail=""):
+        checks.append((name, bool(ok), str(detail)))
+
+    g = None
+    try:
+        g = rig.Game.start(save=rig.default_save(), name="gmenu_pages", port=port,
+                           env={"VCS_NEW_PAUSE_MENU": "1", "VCS_PERF_OVERLAY": "0", "VCS_TEST_MODS": "1",
+                                "PS2X_HIDDEN_WINDOW": "1280x720", "PS2X_CAPTURE_SIZE": "1280x720",
+                                "VCS_MODLOADER_DIR": os.path.abspath(os.path.dirname(mod))})
+        g.wait_ingame()
+        value = lambda key: int(g.cmd("setting " + key).split()[-1])  # noqa: E731
+
+        def press(key, wait=0.3):
+            g.cmd("press " + key)
+            time.sleep(wait)
+            return state(g)
+
+        def shot(name):
+            time.sleep(0.4)
+            g.cmd("screenshot " + os.path.abspath(os.path.join(folder, name + ".png")))
+
+        def go(page):
+            g.cmd("gmenu " + page)
+            time.sleep(0.5)
+
+        def row(field, text):  # Down until the row's `field` is `text`
+            s = state(g)
+            for _ in range(int(s.get("rows", "0"))):
+                if s.get(field) == text:
+                    return True
+                s = press("down", 0.12)
+            return s.get(field) == text
+
+        # keys: two in a row, taken from another control, cleared, refused
+        s = press("f2")
+        check("F2 opens the settings", s["open"] and s.get("page") == "settings", s)
+        go("settings:Keyboard")
+        tab = state(g).get("tab")
+        check("the keys' page", tab == "Keyboard", tab)
+        check("a control's row", row("key", "keys.move_up"))
+        press("return")
+        shot("1_capture")
+        s = press("p", 0.5)
+        check("Enter, then P binds P", value("keys.move_up") == 80 and s["open"], (value("keys.move_up"), s))
+        press("right")
+        press("return")
+        press("o", 0.5)
+        check("Right: the second key", value("keys.move_up2") == 79 and value("keys.move_up") == 80)
+        shot("2_two_keys")
+        press("return")
+        s = press("escape", 0.5)
+        check("Escape cancels, the menu stays", s.get("page") == "settings" and value("keys.move_up2") == 79, s)
+        press("backspace")
+        check("Backspace clears it", value("keys.move_up2") == 0)
+        row("key", "keys.move_down")
+        press("return")
+        press("p", 0.5)
+        check("a key another control had moves here", value("keys.move_down") == 80 and value("keys.move_up") == 0)
+        menu = value("controls.menu_key")
+        press("return")
+        s = press("f2", 0.5)
+        check("the settings key is refused, and stays quiet", value("keys.move_down") == 80 and s["open"] and value("controls.menu_key") == menu, s)
+        shot("3_refused")
+        press("r")
+        check("R asks first", value("keys.move_down") == 80)
+        shot("4_reset")
+        press("r", 0.6)
+        check("R again resets the page", value("keys.move_down") == 83 and value("keys.move_up") == 87,
+              (value("keys.move_down"), value("keys.move_up")))
+        go("settings:Keyboard")
+        w, h = 1280, 720
+        unit = min(w / 1920, h / 1080)
+        g.cmd("gmenu mouse %d %d" % ((w - 1920 * unit) / 2 + 644 * unit, (h - 1080 * unit) / 2 + 303 * unit))  # its first key
+        time.sleep(0.3)
+        press("mouseleft", 0.6)
+        check("the click that starts it is not the key", value("keys.move_up") == 87)
+        s = press("mouse4", 0.6)
+        bound = value("keys.move_up")
+        check("a mouse button bound", bound not in (0, 87) and s["open"], bound)
+        s = press("mouseright", 0.5)
+        check("the right button clears, and stays on the page", value("keys.move_up") == 0 and s.get("page") == "settings", s)
+        g.cmd("gmenu mouse 5 5")
+        time.sleep(0.2)
+        s = press("mouseright", 0.5)
+        check("elsewhere it goes back", s.get("page") == "hub", s)
+        g.cmd("setting keys.move_up 87")
+        s = press("f2")
+        check("F2 closes it", not s["open"], s)
+        time.sleep(0.5)
+
+        # the trainer
+        s = press("f5")
+        check("F5 opens the trainer", s.get("page") == "trainer" and s.get("rows") == "7", s)
+        shot("5_trainer")
+        s = press("return")
+        check("Enter opens Player", s.get("tab") == "PLAYER" and s.get("label") == "God mode", s)
+        s = press("return")
+        check("God mode on", s.get("kind") == "1", s)
+        shot("6_player")
+        press("escape")
+        press("down")
+        press("down")
+        press("return")
+        s = press("return", 0.6)
+        check("the vehicles' list", s.get("tab") == "SPAWN VEHICLE" and int(s.get("rows", "0")) > 80, s)
+        shot("7_vehicles")
+        s = press("escape")
+        check("Escape: the page before, on its row", s.get("tab") == "VEHICLES" and s.get("row") == "0", s)
+        s = press("escape")
+        check("and the first, on its row", s.get("tab") == "" and s.get("label") == "Vehicles", s)
+        press("return")
+        press("return", 0.6)
+        press("down")
+        s = press("return", 1.0)
+        check("a vehicle chosen: the menu closes", not s["open"], s)
+        t0 = time.time()
+        while time.time() - t0 < 12 and not g.u32(g.u32(0x4E4910) + PED_VEHICLE):
+            time.sleep(0.5)
+        check("and the player sits in it", g.u32(g.u32(0x4E4910) + PED_VEHICLE) != 0)
+
+        # the mods: the switch and its priority, a script mod's settings
+        go("mods")
+        s = state(g)
+        key = s.get("key", "")
+        while key and not key.startswith("mods.") or key == "mods.enabled":
+            before, s = s, press("down", 0.12)
+            key = s.get("key", "")
+            if s.get("row") == "0":
+                break
+        shot("8_mods")
+        check("the mod's row", int(s.get("rows", "0")) > 0, s)
+        s = press("e", 0.5)
+        check("the mods' settings", s.get("rows") == "3" and s.get("label") == "Lights", s)
+        s = press("return")
+        check("Enter switches", s.get("kind") == "2", s)
+        press("down")
+        s = press("right")
+        check("Right steps", s.get("value") == "6", s)
+        press("down")
+        press("return")
+        s = press("f8", 0.5)
+        check("a key bound", s.get("value") == "F8" and s["open"], s)
+        shot("9_mod_settings")
+        text = open(ini).read() if os.path.isfile(ini) else ""
+        check("the mod's file has them", all(re.search(p, text) for p in (r"lights\s*=\s*0", r"amount\s*=\s*6", r"hotkey\s*=\s*F8")), text)
+        press("escape")
+        check("still running", g.alive() and not press("escape")["open"])
+        g.quit()
+    except Exception as e:  # noqa: BLE001
+        check("run", False, repr(e))
+        if g and g.alive():
+            try:
+                g.quit()
+            except Exception:  # noqa: BLE001
+                pass
+    results["pages"] = checks
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("out", nargs="?", default=os.path.join(ROOT, "build", "gmenu_check"))
@@ -275,9 +450,10 @@ def main():
         threads.append(t)
         time.sleep(1)
     if not a.boot:
-        t = threading.Thread(target=run_pause, args=(a.out, a.port + 9, results))
-        t.start()
-        threads.append(t)
+        for k, part in enumerate((run_pause, run_pages)):
+            t = threading.Thread(target=part, args=(a.out, a.port + 9 + k, results))
+            t.start()
+            threads.append(t)
     for t in threads:
         t.join()
     failed = 0

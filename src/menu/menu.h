@@ -5,6 +5,7 @@
 #pragma once
 
 #include "menu/kit_frame.h"
+#include "menu/list.h"
 
 #include <filesystem>
 #include <string>
@@ -19,7 +20,10 @@ namespace vcs::menu
         float wheel = 0;              // notches, positive away from the user
         // held; the kit finds the presses and repeats them
         bool up = false, down = false, left = false, right = false, accept = false, back = false, previous = false,
-             next = false;
+             next = false, clear = false, reset = false;
+        // while capturing(): the platform::Key pressed this frame (0: none), and whether anything at all is held
+        int pressedKey = 0;
+        bool anyHeld = false;
         bool gamepad = false; // the last device used: whose buttons the footer names
         const char *(*keyName)(int key) = nullptr; // a key binding's name (the kit has no platform layer of the game's)
     };
@@ -32,10 +36,12 @@ namespace vcs::menu
     };
     bool init(const Assets &assets, std::string &error); // at the first opening
     void shutdown();
+    void setLists(ListSource *trainer, ListSource *modSettings); // the Trainer page and the Mods page's second tab
 
     void open(const std::string &page = {}); // "" (the hub), "settings", "settings:Display", ...
     void close();
     bool isOpen();
+    bool capturing(); // a key is being bound: the next one pressed is for it
 
     // Lays the menu out for a window and handles its input; null while it is closed. The data stays valid until the
     // next call.

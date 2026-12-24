@@ -1914,6 +1914,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   paused; the setting `controls.new_pause_menu` gives the original back. The game's own menu stays for the pages the new one
   does not have yet, so every step can be released. The original silences all sound while it is up; the new one stops the sound
   driver's time instead (`vcs::holdSound`), so that the radio and speech go on where they were.
+- **F2 and F5 open it at its settings and its trainer** (2026-12-23), a step towards the user's plan, in which both panels
+  go: their own panels open only with `controls.new_pause_menu` off or over the game's own menu. Both menus share what they
+  show: the settings registry, the binding rules (`settings/keybind.h`) and the trainer's rows (`ui/trainer_pages.h`), so
+  they cannot drift apart. A trainer row whose effect is out in the world (a vehicle, a teleport, a mission) closes the menu.
 - **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
   `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
   enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in

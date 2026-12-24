@@ -10,6 +10,7 @@
 #include "game/vcs_modsettings.h"
 #include "platform/platform.h"
 #include "runtime/ps2_control.h"
+#include "settings/keybind.h"
 #include "settings/settings.h"
 #include "ui/global_menu.h"
 #include "ui/ui_theme.h"
@@ -46,64 +47,7 @@ namespace ui
 
         using platform::keyName;
 
-        // Keys the menu keys may not take: the menu's own (Escape, Enter, arrows, Q / E, Backspace, Space), the
-        // modifiers and the mouse. Clashes with control bindings are the group's business (settings::Spec::group).
-        bool bindable(int key)
-        {
-            using namespace platform;
-            static constexpr int kTaken[] = {KEY_ESCAPE, KEY_ENTER, KEY_KP_ENTER, KEY_BACKSPACE, KEY_SPACE, KEY_Q, KEY_E};
-            if (std::find(std::begin(kTaken), std::end(kTaken), key) != std::end(kTaken) || (key >= KEY_RIGHT && key <= KEY_UP) ||
-                key >= KEY_LEFT_SHIFT)
-                return false;
-            return std::string(keyName(key)) != "?";
-        }
-
-        // A control binding takes any key, mouse button or wheel notch with a name but Escape (which cancels). Either
-        // Shift / Ctrl / Alt is stored as the left one and Keypad Enter as Enter: the bindings take both sides
-        // (game/vcs_input.cpp).
-        int bindingKey(int key)
-        {
-            using namespace platform;
-            switch (key)
-            {
-            case KEY_RIGHT_SHIFT: return KEY_LEFT_SHIFT;
-            case KEY_RIGHT_CONTROL: return KEY_LEFT_CONTROL;
-            case KEY_RIGHT_ALT: return KEY_LEFT_ALT;
-            case KEY_KP_ENTER: return KEY_ENTER;
-            default: return key == KEY_ESCAPE || std::string(keyName(key)) == "?" ? 0 : key;
-            }
-        }
-
-        const settings::Spec *findSpec(const std::string &key)
-        {
-            for (const settings::Spec &s : settings::all())
-                if (s.key == key)
-                    return &s;
-            return nullptr;
-        }
-
-        // Binds `key` to `s`, keeping the keys of its group exclusive: an optional setting that had it loses it, a
-        // required one (the menu keys) refuses the change. A required key is exclusive across groups too (the driving
-        // keys, a group of their own, may share the on-foot keys but not the menu keys). False (with the reason in
-        // g_refusal) when refused.
-        std::string g_refusal;
-        bool bindKey(const settings::Spec &s, int key)
-        {
-            if (key != 0 && !s.group.empty())
-                for (const settings::Spec &o : settings::all())
-                    if (&o != &s && o.type == settings::Type::Key && !o.group.empty() &&
-                        (o.group == s.group || !o.optional || !s.optional) && settings::value(o.key) == key)
-                    {
-                        if (!o.optional || !s.optional) // a menu key never takes a control's key, nor gives its own
-                        {
-                            g_refusal = std::string(keyName(key)) + " is already \"" + o.label + "\" (" + o.page + ").";
-                            return false;
-                        }
-                        settings::set(o.key, 0);
-                    }
-            g_refusal.clear();
-            return settings::set(s.key, key);
-        }
+        std::string g_refusal; // why the last key was not bound
 
         bool gamepadDown(platform::GamepadButton b) { return platform::gamepadConnected() && platform::gamepadButton(b); }
 
@@ -494,10 +438,10 @@ namespace ui
                 {
                     if (!platform::keyPressed(k))
                         continue;
-                    const int key = s.optional ? bindingKey(k) : (bindable(k) ? k : 0);
+                    const int key = settings::bindableKey(s, k);
                     if (key == 0)
                         continue;
-                    bindKey(s, key);
+                    settings::bindKey(s, key, g_refusal);
                     g_capturing.clear();
                     g_mouseHold = s.optional;
                     break;
@@ -557,7 +501,7 @@ namespace ui
                 dl->AddRectFilled(ImVec2(left, rowTop), ImVec2(left + 4.5f * scale, rowBot), u32(kPinkSoft));
 
             // Check if this is a Mod toggle row (toggle + partner Integer slider): put toggle on the left like launcher vcModRow
-            const settings::Spec *partner = s.partner.empty() ? nullptr : findSpec(s.partner);
+            const settings::Spec *partner = s.partner.empty() ? nullptr : settings::find(s.partner);
             const bool isModRow = s.type == settings::Type::Toggle && partner && partner->type == settings::Type::Integer;
 
             float labelX = left + 18.0f * scale;
@@ -656,7 +600,7 @@ namespace ui
             }
             case settings::Type::Key:
             {
-                const settings::Spec *second = s.partner.empty() ? nullptr : findSpec(s.partner);
+                const settings::Spec *second = s.partner.empty() ? nullptr : settings::find(s.partner);
                 const float gap = style.ItemSpacing.x;
                 const float width = second ? (ctrlW - gap) * 0.5f : ctrlW;
                 keySlot(s, width, scale, noteItem);
@@ -759,6 +703,8 @@ namespace ui
         if (ps2control::hiddenMode() && !g_open) // a hidden run opens it only through openSettingsMenu
         {
             g_releaseWait = false; // no physical input to wait for
+            if (ps2control::keyPressed(settings::value("controls.menu_key")))
+                toggleGlobalMenu("settings");
             return;
         }
 
@@ -766,11 +712,14 @@ namespace ui
         const bool chordPressed = chord && !g_chordWasDown;
         g_chordWasDown = chord;
         const int key = settings::value("controls.menu_key");
-        if (globalMenuOpen()) // one menu at a time
-            return;
         const bool menuKey = g_capturing.empty() && (platform::keyPressed(key) || ps2control::keyPressed(key));
         if (menuKey || chordPressed)
-            g_open ? close() : open();
+        {
+            if (g_open)
+                close();
+            else if (!toggleGlobalMenu("settings")) // its page there
+                open();
+        }
         else if (g_open && g_capturing.empty() && !g_popupWasOpen &&
                  (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
             close();
@@ -779,7 +728,7 @@ namespace ui
             g_releaseWait = false;
         if (g_mouseHold && !anyInputHeld())
             g_mouseHold = false;
-        const settings::Spec *capturing = g_capturing.empty() ? nullptr : findSpec(g_capturing);
+        const settings::Spec *capturing = g_capturing.empty() ? nullptr : settings::find(g_capturing);
         ImGuiIO &io = ImGui::GetIO();
         if (g_open && ((capturing && capturing->optional) || g_mouseHold))
             io.ConfigFlags |= ImGuiConfigFlags_NoMouse;

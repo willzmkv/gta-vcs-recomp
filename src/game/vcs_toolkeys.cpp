@@ -5,6 +5,7 @@
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_perf.h"
 #include "settings/settings.h"
+#include "ui/global_menu.h"
 #include "ui/settings_menu.h"
 
 #include <atomic>
@@ -53,7 +54,7 @@ namespace vcs::toolkeys
             return true;
         }
         const int k = toolKey(t);
-        if (k <= 0 || ui::settingsMenuWaitingForKey())
+        if (k <= 0 || ui::settingsMenuWaitingForKey() || ui::globalMenuWaitingForKey())
             return false;
         const bool edge = platform::keyPressed(k) || ps2control::keyPressed(k);
         return fires(toolMode(), chord(), edge ? currentMods() : Mods{}, true, edge);
