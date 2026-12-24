@@ -89,6 +89,7 @@ namespace launcher
         // Audio & Enhancements
         int audioVolume = 100;          // 0..100
         int audioMovieVolume = 100;     // 0..100
+        int gameLanguage = 0;           // game.language: 0 automatic, 1 English, 2 Portuguese, 3 French, 4 German, 5 Italian, 6 Spanish
         int audioOutput = 0;            // 0 = Stereo, 1 = Mono, 2 = Pro Logic II
         int displaySkipIntro = 0;       // 0 = Off, 1 = On
         int gameBackground = 0;         // 0 = Pause, 1 = Mute, 2 = Play

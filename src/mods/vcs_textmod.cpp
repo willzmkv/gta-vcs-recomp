@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <shared_mutex>
 
@@ -27,14 +28,22 @@ namespace vcs::textmod
         // uint16_t *CText::Get(CText *this ($a0), const char *key ($a1)) -> UTF-16LE string in $v0.
         constexpr uint32_t kCTextGet = 0x003FB1A8u;
 
-        // Rotating guest scratch ring buffer in unused EE kernel space (disjoint from vcs_prompts 0x61000..0x64FFF).
-        constexpr uint32_t kScratchBase = 0x00066000u;
+        // Guest scratch in unused EE kernel space, clear of the others' (vcs_aim 0x60000, vcs_prompts 0x61000..0x6BFFF). The
+        // game keeps the pointers it gets (a message on screen, Brief), so a text stays in its slot while it is asked for,
+        // and the slot used longest ago is taken for a new one.
+        constexpr uint32_t kScratchBase = 0x00070000u;
         constexpr uint32_t kSlotBytes = 512u; // 256 UTF-16LE code units (255 + NUL)
-        constexpr uint32_t kSlotCount = 16u;  // 0x00066000..0x00067FFF
+        constexpr uint32_t kSlotCount = 32u;  // 0x00070000..0x00073FFF
 
         PS2Runtime::RecompiledFunction g_origGet = nullptr;
         bool g_installed = false;
-        std::atomic<uint32_t> g_ringSlot{0};
+        struct Slot
+        {
+            std::string text;
+            uint64_t used = 0;
+        };
+        Slot g_slots[kSlotCount]; // game thread
+        uint64_t g_asked = 0;
         std::atomic<uint64_t> g_hits{0};
         std::atomic<uint64_t> g_misses{0};
 
@@ -302,7 +311,20 @@ namespace vcs::textmod
                         if (!found.empty())
                         {
                             const std::vector<uint16_t> u16 = encodeVcsUtf16(found, kSlotBytes / 2u);
-                            const uint32_t slot = g_ringSlot.fetch_add(1u, std::memory_order_relaxed) % kSlotCount;
+                            Slot *slotOf = &g_slots[0];
+                            for (Slot &s : g_slots)
+                            {
+                                if (s.used && s.text == found)
+                                {
+                                    slotOf = &s;
+                                    break;
+                                }
+                                if (s.used < slotOf->used)
+                                    slotOf = &s;
+                            }
+                            slotOf->text = found;
+                            slotOf->used = ++g_asked;
+                            const uint32_t slot = static_cast<uint32_t>(slotOf - g_slots);
                             const uint32_t dst = kScratchBase + slot * kSlotBytes;
                             std::memcpy(rdram + (dst & PS2_RAM_MASK), u16.data(), u16.size() * 2u);
                             g_hits.fetch_add(1u, std::memory_order_relaxed);
@@ -500,9 +522,13 @@ namespace vcs::textmod
                             fxtFiles.push_back(it->path());
                         else if (ext == ".gxt")
                         {
-                            // Loose VCS disc GXT replacements (e.g. AMERICAN.GXT) may be whole-file overrides;
-                            // only parse PC-layout GXTs here (parseGxt returns 0 on VCS native GXT headers).
-                            gxtFiles.push_back(it->path());
+                            // the game reads a whole language itself, in place of the disc's file of its name
+                            // (vcs::setStreamFiles): taken in here too, its texts lay in the slots above and changed
+                            // under the game
+                            static constexpr const char *kDiscs[] = {"english", "french", "german", "italian", "spanish"};
+                            const std::string stem = lowerAscii(it->path().stem().string());
+                            if (std::none_of(std::begin(kDiscs), std::end(kDiscs), [&](const char *d) { return stem == d; }))
+                                gxtFiles.push_back(it->path());
                         }
                     }
                 }

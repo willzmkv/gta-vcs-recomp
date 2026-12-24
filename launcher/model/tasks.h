@@ -140,8 +140,9 @@ namespace launcher
         void saveSettings();
 
         static constexpr const char *kPtBrModKey = "mods.pt_br__vcs_rec_";
-        bool isGameLanguagePt() const;
-        void setGameLanguagePt(bool ptBr, bool save = true);
+        // the game's own setting (vcs.ini, game.language), which also decides the PT-BR translation's mod
+        void setGameLanguage(int language, bool save = true);
+        void setGameLanguagePt(bool ptBr, bool save = true) { setGameLanguage(ptBr ? 2 : 1, save); }
 
         GameConfig gameConfig;
         void saveGameConfig();

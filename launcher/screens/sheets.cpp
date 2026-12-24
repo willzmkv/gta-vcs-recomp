@@ -2162,14 +2162,14 @@ namespace screens
                                               std::any_of(cfg.mods.begin(), cfg.mods.end(),
                                                           [](const launcher::ModEntry &m) { return m.key == launcher::App::kPtBrModKey; });
                 const bool extGxt = cfg.hasExternalGxtMod();
-                int gameLangIdx = app.isGameLanguagePt() ? 1 : 0;
+                int gameLangIdx = cfg.gameLanguage == 0 && cfg.modEnabledByKey(launcher::App::kPtBrModKey, false) ? 2 : cfg.gameLanguage;
                 bool hov = false;
                 if (ui::vcCycleRow("#vc-aud-gamelang", {tableR.x, y, tableR.w, rowH}, rowIdx++,
                                    tr("Idioma do Jogo", "Game Language"),
-                                   {tr("English (Original)", "English (Original)"), "Português (Brasil — PT-BR)"},
+                                   {tr("Automático (o do disco)", "Automatic (the disc's)"), "English", "Português (Brasil)", "Français", "Deutsch", "Italiano", "Español"},
                                    gameLangIdx, &hov))
                 {
-                    app.setGameLanguagePt(gameLangIdx == 1);
+                    app.setGameLanguage(gameLangIdx);
                 }
                 if (hov)
                 {
@@ -2181,9 +2181,9 @@ namespace screens
                         inspector.desc = tr("Pasta 'PT-BR (VCS.rec)' não encontrada em modloader/. Sem ela o jogo iniciará em Inglês.",
                                             "Folder 'PT-BR (VCS.rec)' was not found in modloader/. Without it, the game starts in English.");
                     else
-                        inspector.desc = tr("Ativa ou desativa automaticamente o pacote de tradução PT-BR (VCS.rec) antes de iniciar o jogo.",
-                                            "Automatically enables or disables the PT-BR (VCS.rec) translation mod in vcs.ini before launch.");
-                    inspector.badge = extGxt ? tr("MOD EXTERNO (.GXT)", "EXTERNAL MOD (.GXT)") : (gameLangIdx == 1 ? "PT-BR MOD" : "ENGLISH");
+                        inspector.desc = tr("Legendas, missões e menus. O português é a tradução de WanntedReneggade; os outros são os do disco. Também muda dentro do jogo, em Tela > Idioma.",
+                                            "Subtitles, missions and menus. Portuguese is WanntedReneggade's translation; the others are the disc's. It can be changed in the game too, under Display > Language.");
+                    inspector.badge = extGxt ? tr("MOD EXTERNO (.GXT)", "EXTERNAL MOD (.GXT)") : (gameLangIdx == 2 ? "PT-BR" : tr("IDIOMA", "LANGUAGE"));
                 }
                 y += rowH;
             }

@@ -1130,7 +1130,7 @@ namespace menuscreen
             if (s.type == settings::Type::Choice)
                 for (const settings::Choice &c : s.choices)
                 {
-                    if (s.label != "Graphics card") // (their own names)
+                    if (s.label != "Graphics card" && s.label != "Game language") // (their own names)
                         known(c.label);
                     fits(s.label, kLabel, c.label, 400, kListW - 150 - width(kFontBody, 27, "00 / 00"), false);
                 }

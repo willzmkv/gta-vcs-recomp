@@ -21,6 +21,7 @@
 #include "game/vcs_movie.h"
 #include "game/vcs_splash.h"
 #include "game/vcs_stream.h"
+#include "game/vcs_text_language.h"
 #include "game/vcs_trainer.h"
 #include "platform/platform.h"
 #include "render/texture_replacements.h"
@@ -294,6 +295,13 @@ namespace vcs::mods
             return n;
         }
 
+        // read at all: its switch, but for the translation the language chosen decides (Display > Language)
+        bool switchedOn(const Mod &m)
+        {
+            const bool on = settings::value(m.key) != 0;
+            return m.key == vcs::textlanguage::kPortugueseMod ? vcs::textlanguage::usesMod(on) : on;
+        }
+
         // Game files (vcs::setStreamFiles): GTA3PS2.IMG entries - `<model name>.mdl`, `<texture dictionary>.xtx`, or
         // `#<streaming index>.<any>` as tools/img.py extracts the entries it has no name for; loose disc files (.gxt,
         // .scm, SPLASH/*.xtx); PC VC cars - `<model name>.dff`, and the `.txd` of the same name (only beside a .dff: a PC mod's other
@@ -390,14 +398,14 @@ namespace vcs::mods
                 }
                 if (mods)
                     for (const Mod &m : g_mods)
-                        if (settings::value(m.key))
+                        if (switchedOn(m))
                             sources.push_back({m.path, m.priority, m.name});
             }
             std::vector<vcs::StreamFile> files; // game files: Load mods alone governs them (VCS_MOD_FILES=0: none)
             const char *filesOff = std::getenv("VCS_MOD_FILES");
             if (mods && !(filesOff && *filesOff == '0'))
                 for (const Mod &m : g_mods)
-                    if (settings::value(m.key))
+                    if (switchedOn(m))
                     {
                         const std::vector<fs::path> list = gameFilesIn(m.path);
                         for (const fs::path &file : list)
@@ -421,18 +429,29 @@ namespace vcs::mods
                             files.push_back(std::move(f));
                         }
                     }
+            if (std::vector<uint8_t> text = vcs::textlanguage::english(); !text.empty())
+            {
+                vcs::StreamFile f{"ENGLISH.GXT", "AMERICAN.GXT", "Display > Language", 1, false}; // (a mod's text goes before it)
+                f.inlineBytes = std::move(text);
+                files.push_back(std::move(f));
+            }
+            std::string texts; // the game's text comes from these: read again when they are others
+            for (const vcs::StreamFile &f : files)
+                if (lower(f.name).size() > 4 && lower(f.name).substr(f.name.size() - 4) == ".gxt")
+                    texts += f.path + "|" + std::to_string(f.priority) + "|";
             vcs::setStreamFiles(files);
+            vcs::textlanguage::filesReady(texts);
             std::vector<vcs::splash::PictureFile> splashes; // SPLASH/LOADSC0.png ...: wide loading pictures
             if (mods && !(filesOff && *filesOff == '0'))
                 for (const Mod &m : g_mods)
-                    if (settings::value(m.key))
+                    if (switchedOn(m))
                         for (const fs::path &file : wideFilesIn(m.path, "splash", ".png"))
                             splashes.push_back({utf8(file.stem()), utf8(file), m.priority});
             vcs::splash::setPictures(std::move(splashes));
             std::map<std::string, std::pair<int, std::string>> best; // MOVIES/INTRO.PSS ...: by name, the highest priority's
             if (mods && !(filesOff && *filesOff == '0'))
                 for (const Mod &m : g_mods)
-                    if (settings::value(m.key))
+                    if (switchedOn(m))
                         for (const fs::path &file : wideFilesIn(m.path, "movies", ".pss"))
                         {
                             std::string name = utf8(file.filename());
@@ -452,7 +471,7 @@ namespace vcs::mods
                 std::vector<vcs::texmod::ModSource> texSources;
                 if (mods)
                     for (const Mod &m : g_mods)
-                        if (settings::value(m.key))
+                        if (switchedOn(m))
                         {
                             activeMods.emplace_back(m.name, m.path);
                             textSources.push_back({m.name, m.path, m.priority});
@@ -556,8 +575,14 @@ namespace vcs::mods
                 std::snprintf(what, sizeof(what), "Nothing in it this version reads (texture packs, GTA3PS2.IMG entries). ");
             s.help = what + utf8(m.path);
             s.type = Type::Toggle;
-            // Language packs stay opt-in (selected in Launcher) so fresh English installs never launch in PT-BR.
+            // Off by itself: Display > Language (or the launcher) asks for it, so an English install stays English.
             s.defaultValue = (m.key == "mods.pt_br__vcs_rec_") ? 0 : 1;
+            if (m.key == vcs::textlanguage::kPortugueseMod)
+            {
+                s.locked = [] { return vcs::textlanguage::decidesMod(); };
+                s.lockedText = [] { return std::string(vcs::textlanguage::usesMod(false) ? "On" : "Off"); };
+                s.lockedNote = "Display > Language decides it.";
+            }
             s.partner = m.key + ".priority";
             s.onChange = [](int) { g_dirty = true; };
             settings::add(s);
@@ -739,6 +764,8 @@ namespace vcs::mods
             reply(res.ok ? ("ok " + res.message) : ("error " + res.message));
         });
     }
+
+    void changed() { g_dirty = true; }
 
     void onHostFrame()
     {

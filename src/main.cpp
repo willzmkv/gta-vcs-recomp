@@ -38,6 +38,7 @@
 #include "game/vcs_photo.h"
 #include "game/vcs_record.h"
 #include "game/vcs_sfxmod.h"
+#include "game/vcs_text_language.h"
 #include "game/vcs_toolkeys.h"
 #include "game/vcs_dualsense.h"
 #include "game/vcs_prompts.h"
@@ -444,6 +445,8 @@ namespace
         using settings::Apply;
         using settings::Type;
         settings::Spec s;
+
+        vcs::textlanguage::registerSettings(&vcs::mods::changed); // Display > Language, first of all (game/vcs_text_language.h)
 
         s = {};
         s.key = "presets.authentic";
@@ -1279,6 +1282,7 @@ int main(int argc, char *argv[])
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)
         vcs::input::install(runtime);   // the player's bindings feed the pad (game/vcs_input.h)
+        vcs::textlanguage::install(runtime); // Display > Language, changed while the game runs (game/vcs_text_language.h)
         vcs::toolkeys::install();       // unified tool-key dispatcher (F8 / F3 / F4 / F12, game/vcs_toolkeys.h)
         vcs::photo::install(runtime);   // camera photo PNG saver (game/vcs_photo.h)
         vcs::record::install(data);     // native MP4 recorder (game/vcs_record.h)

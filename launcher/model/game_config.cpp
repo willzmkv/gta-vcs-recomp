@@ -143,6 +143,7 @@ namespace launcher
             else if (key == "world.fps_target") worldFpsTarget = parseInt(val, worldFpsTarget);
             else if (key == "world.distant_traffic") worldDistantTraffic = std::clamp(parseInt(val, worldDistantTraffic), 0, 100);
             else if (key == "world.distant_crowds") worldDistantCrowds = std::clamp(parseInt(val, worldDistantCrowds), 0, 100);
+            else if (key == "game.language") gameLanguage = std::clamp(parseInt(val, gameLanguage), 0, 6);
             else if (key == "audio.volume") audioVolume = std::clamp(parseInt(val, audioVolume), 0, 100);
             else if (key == "audio.movie_volume") audioMovieVolume = std::clamp(parseInt(val, audioMovieVolume), 0, 100);
             else if (key == "audio.output") audioOutput = std::clamp(parseInt(val, audioOutput), 0, 2);
@@ -238,6 +239,7 @@ namespace launcher
             {"world.fps_target", std::to_string(worldFpsTarget)},
             {"world.distant_traffic", std::to_string(worldDistantTraffic)},
             {"world.distant_crowds", std::to_string(worldDistantCrowds)},
+            {"game.language", std::to_string(gameLanguage)},
             {"audio.volume", std::to_string(audioVolume)},
             {"audio.movie_volume", std::to_string(audioMovieVolume)},
             {"audio.output", std::to_string(audioOutput)},
@@ -768,6 +770,8 @@ namespace launcher
     {
         modStates[key] = enabled ? 1 : 0;
         explicitModKeys.insert(key);
+        if (key == "mods.pt_br__vcs_rec_") // the game's language decides that mod (src/game/vcs_text_language.cpp): the two agree
+            gameLanguage = enabled ? 2 : gameLanguage == 2 ? 1 : gameLanguage;
         for (ModEntry &m : mods)
             if (m.key == key)
                 m.enabled = enabled;

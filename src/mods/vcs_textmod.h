@@ -2,7 +2,7 @@
 //
 // Hooks VCS's CText::Get (`FUN_003FB1A8`, docs/game-internals.md) with a Rule 2 before-only override:
 //   - If an active mod supplies a string for the requested GXT key (via `.fxt` or PC `.gxt`), writes
-//     UTF-16LE into a rotating guest scratch ring buffer (`0x00066000..0x00067FFF`, 16 x 512 B) and
+//     UTF-16LE into guest scratch (`0x00070000..0x00073FFF`, 32 x 512 B) and
 //     returns its guest address immediately without calling the original function.
 //   - Otherwise tail-calls the original `CText::Get`.
 //

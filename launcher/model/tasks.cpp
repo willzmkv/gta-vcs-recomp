@@ -1060,11 +1060,10 @@ namespace launcher
         writeIniFile(root / "launcher.ini", false);
     }
 
-    bool App::isGameLanguagePt() const { return gameConfig.modEnabledByKey(kPtBrModKey, false); }
-
-    void App::setGameLanguagePt(bool ptBr, bool save)
+    void App::setGameLanguage(int language, bool save)
     {
-        gameConfig.setModEnabledByKey(kPtBrModKey, ptBr);
+        gameConfig.setModEnabledByKey(kPtBrModKey, language == 2);
+        gameConfig.gameLanguage = language;
         if (save)
             saveGameConfig();
     }
