@@ -66,6 +66,7 @@ namespace ps2directarena
         std::atomic<uint64_t> g_scratchWrites{0};
         std::atomic<uint64_t> g_watchHits{0};
         std::atomic<uint64_t> g_rwatchHits{0};
+        std::atomic<uint32_t> g_lastTrapMxcsr{0}; // the MXCSR the last trapped access was carried out in (the self-test)
 
         thread_local R5900Context *t_guestCtx = nullptr;
 
@@ -620,6 +621,7 @@ namespace ps2directarena
             R5900Context fallbackCtx{};
             R5900Context *guestCtx = resolveGuestContext(rt, guestPc, fallbackCtx);
             recordTrapTelemetry(guestAddr, dm.isWrite);
+            g_lastTrapMxcsr.store(_mm_getcsr(), std::memory_order_relaxed);
             if (logTelemetryEnabled())
             {
                 static std::atomic<uint32_t> s_trapLogs{0};
@@ -861,6 +863,16 @@ namespace ps2directarena
             raise(sig);
         }
 
+        // [gta-recomp] The kernel starts a signal handler with the default MXCSR (0x1F80), where Windows' vectored handler
+        // keeps the thread's. A trapped access can run a DMA kick - VU1, the GS's work, items queued with this MXCSR - so
+        // the handler takes the interrupted code's (rounding toward zero, FTZ / DAZ); the kernel restores the thread's own
+        // at the return.
+        void adoptInterruptedMxcsr(const ucontext_t *uc)
+        {
+            if (uc && uc->uc_mcontext.fpregs)
+                _mm_setcsr(uc->uc_mcontext.fpregs->mxcsr);
+        }
+
         void onSigTrap(int sig, siginfo_t *info, void *context)
         {
             ucontext_t *uc = static_cast<ucontext_t *>(context);
@@ -893,6 +905,7 @@ namespace ps2directarena
                 chainSignal(sig, info, context, g_prevSegv);
                 return;
             }
+            adoptInterruptedMxcsr(uc);
 
             const uint64_t faultOff = static_cast<uint64_t>(faultAddr - reinterpret_cast<uintptr_t>(slot->base));
             const uint8_t watchMask = watchMaskForGuestOffset(faultOff);
@@ -1206,6 +1219,11 @@ namespace ps2directarena
     bool isScratchpadInArena(const uint8_t *rdram, const uint8_t *scratchpad)
     {
         return rdram && scratchpad && scratchpad == (rdram + kArenaScratchpadOffset);
+    }
+
+    uint32_t lastTrapMxcsr()
+    {
+        return g_lastTrapMxcsr.load(std::memory_order_relaxed);
     }
 
     bool verifyOutOfArenaChaining()

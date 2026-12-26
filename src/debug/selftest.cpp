@@ -4839,6 +4839,17 @@ namespace vcs
             const bool mmioOk = (read32(0x1000F240u) == 0xF0000002u) && (read32(0x10008010u) == 0x1357u);
             write32(0x10008010u, origMadr);
 
+            // 4b. A trapped access runs in the thread's own MXCSR (rounding toward zero, FTZ / DAZ), and leaves it as it was:
+            // Linux starts a signal handler with the default one
+            constexpr unsigned kGuestCsr = 0xFFC0u, kCsrControl = 0xFFC0u; // all but the sticky flags
+            const unsigned savedCsr = _mm_getcsr();
+            _mm_setcsr(kGuestCsr);
+            const uint32_t csrRead = read32(0x1000F240u);
+            const unsigned csrAfter = _mm_getcsr();
+            _mm_setcsr(savedCsr);
+            const bool csrOk = csrRead == 0xF0000002u && (csrAfter & kCsrControl) == kGuestCsr &&
+                               (!ps2directarena::active() || (ps2directarena::lastTrapMxcsr() & kCsrControl) == kGuestCsr);
+
             // 5. Watchpoints armed / disarmed (page-protected when direct arena is active)
             constexpr uint32_t kWatchW = 0x01F81000u;
             constexpr uint32_t kWatchR = 0x01F82000u;
@@ -4868,11 +4879,11 @@ namespace vcs
             // 6. Real crash chaining outside arena
             const bool chainOk = ps2directarena::verifyOutOfArenaChaining();
 
-            const bool ok = ramAndMirrorOk && mirrorWriteOk && scratchOk && wrapOk && mmioOk && watchOk && chainOk;
+            const bool ok = ramAndMirrorOk && mirrorWriteOk && scratchOk && wrapOk && mmioOk && csrOk && watchOk && chainOk;
             std::fprintf(stderr,
-                         "[selftest] %s direct-arena (active=%d ram=%d mir=%d spr=%d wrap=%d mmio=%d watch=%d chain=%d)\n",
+                         "[selftest] %s direct-arena (active=%d ram=%d mir=%d spr=%d wrap=%d mmio=%d csr=%d watch=%d chain=%d)\n",
                          ok ? "ok  " : "FAIL", int(ps2directarena::active()), int(ramAndMirrorOk), int(mirrorWriteOk),
-                         int(scratchOk), int(wrapOk), int(mmioOk), int(watchOk), int(chainOk));
+                         int(scratchOk), int(wrapOk), int(mmioOk), int(csrOk), int(watchOk), int(chainOk));
             return ok ? 0 : 1;
         }
     }

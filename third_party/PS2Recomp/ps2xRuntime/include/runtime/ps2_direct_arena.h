@@ -41,6 +41,7 @@ namespace ps2directarena
     bool isArenaAddress(const void *ptr);
     bool isScratchpadInArena(const uint8_t *rdram, const uint8_t *scratchpad);
     bool verifyOutOfArenaChaining();
+    uint32_t lastTrapMxcsr(); // the MXCSR the last trapped access was carried out in
 
     void setWriteWatch(uint8_t *rdram, uint32_t lo, uint32_t hi);
     void setReadWatch(uint8_t *rdram, uint32_t lo, uint32_t hi);
