@@ -3,6 +3,7 @@
 //
 // Switches (Rule 1):
 //   VCS_SPAWNGUARD=0  disable spawn/world-add validation guards (default: on)
+//   VCS_BUOYANCY_GUARD=0  sweep an empty collision box in water as the original does: it never ends (default: on)
 #pragma once
 
 #include "game/vcs_guest.h"
@@ -10,6 +11,26 @@
 #include <cstdint>
 
 class PS2Runtime;
+
+namespace vcs
+{
+    // The cop type (0 street, 1 .. 6: CCopPed's constructor FUN_00324D08, its table at 0x4B7700) whose policeman wears a
+    // model; -1: no policeman's model.
+    constexpr int copTypeOfModel(uint32_t model) noexcept
+    {
+        switch (model)
+        {
+        case 8u: return 0;
+        case 10u: return 1;
+        case 9u: return 2;
+        case 11u: return 4;
+        case 0x75u:
+        case 0x76u: return 5;
+        case 0x77u: return 6;
+        default: return -1;
+        }
+    }
+}
 
 namespace vcs::spawnguard
 {

@@ -28,6 +28,8 @@ Steps (each a tool of its own, run in turn; the game window shows):
             PHI_A2's heat bar as fast per game second at 1/144 as at 1/30
   controls  tools/controls_check.py: every default key binding, rebinding, walk, wheel, presets, Reset all settings,
             the game's vibration reaching the host
+  limits    tools/limits_check.py: 20 vehicle models in use, a full main heap, a policeman handed in from the distant
+            crowd, a ped without a model in the sea - what leaked, corrupted or hung the game (2026-12-26)
   fire      tools/fire_check.py: a burning car, the flame-thrower and a molotov - fire on screen (the GS fire sprites
             lost to the D3D11 shader depth, game-internals.md 6u)
 
@@ -308,6 +310,21 @@ def step_fire(out, quick):
     return {"pass": res.get("pass") is True, "best": res.get("best")}
 
 
+def step_limits(out, quick):
+    """What could leak, corrupt or hang the game (game-internals.md 9e, 9h): tools/limits_check.py, a game per check."""
+    runs = {}
+    for i, what in enumerate(("vehicles", "heap", "police", "sea")):
+        d = os.path.abspath(os.path.join(out, "limits", what))
+        runs[what] = subprocess.Popen([sys.executable, os.path.join(TOOLS, "limits_check.py"), d, "--only", what, "--port",
+                                       str(47790 + i)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    failed = {}
+    for what, p in runs.items():
+        text = p.communicate(timeout=900)[0]
+        if p.returncode:
+            failed[what] = text[-300:]
+    return {"pass": not failed, "failed": failed}
+
+
 def step_distance(out, quick):
     """Object distance (game-internals.md 9h): tools/distance_check.py - 100 % is the game's, 300 % draws more."""
     d = os.path.abspath(os.path.join(out, "distance"))
@@ -409,6 +426,8 @@ def compare(base, new):
         notes.append("controls: failed checks %s (tools/controls_check.py)" % new["controls"].get("failed"))
     if "fire" in new and new["fire"].get("pass") is not True:
         notes.append("fire: no fire on screen %s (tools/fire_check.py, game-internals.md 6u)" % json.dumps(new["fire"]))
+    if "limits" in new and new["limits"].get("pass") is not True:
+        notes.append("limits: %s (tools/limits_check.py, game-internals.md 9e / 9h)" % json.dumps(new["limits"]))
     if "meters" in new and new["meters"].get("pass") is not True:
         notes.append("meters: per-frame mission meters off the time step %s (PHI_A2's heat at 144 vs 30)" % json.dumps(new["meters"]))
     wp = new.get("widepref", {})
@@ -443,7 +462,8 @@ def main():
                      ("haze", step_haze),
                      ("widecull", step_widecull), ("widepref", step_widepref), ("scopemask", step_scopemask),
                      ("menushape", step_menushape),
-                     ("meters", step_meters), ("controls", step_controls), ("fire", step_fire), ("distance", step_distance)):
+                     ("meters", step_meters), ("controls", step_controls), ("fire", step_fire), ("distance", step_distance),
+                     ("limits", step_limits)):
         print("[regress] %s" % name)
         t0 = time.time()
         try:

@@ -43,6 +43,7 @@
 #include "game/vcs_distant.h"
 
 #include "game/vcs_memory.h"
+#include "game/vcs_spawnguard.h"
 #include "game/vcs_world_hd.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -521,6 +522,13 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             }
             return n;
         }
+        // Only the crowd's own class goes out as a walker (a walker is drawn on a live ped of this class: a policeman had
+        // none, and came back through AddPed with his model for his cop type - game-internals.md 9h). VCS_HANDOVER_TYPES=0:
+        // any ped, and AddPed given every model as it is (A / B)
+        constexpr uint32_t kCivilianVtable = 0x00490840u;
+        const bool g_handTypes = !(std::getenv("VCS_HANDOVER_TYPES") && std::getenv("VCS_HANDOVER_TYPES")[0] == '0');
+        // "handin <model>": the walkers come in as this model (tests; 0: their own); "handin": the last ped made of one
+        std::atomic<uint32_t> g_handForced{0}, g_handLast{0};
         std::atomic<uint32_t> g_handIns{0}, g_handOuts{0}; // popview's handovers: walkers made real, real peds made walkers
         // VCS_CROWD_BANDS_LOG: each handover logged, and a ped handed in looked at again a second later (still there, its
         // height and heading)
@@ -589,7 +597,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     // walking away (forward (-sin, cos) of +0x8E0 from the camera): one coming back stays real
                     const uint32_t model = rd16(ped + 0x56u);
                     const float heading = rdf(ped + 0x8E0u), away = -std::sin(heading) * dx + std::cos(heading) * dy;
-                    if (adopted < 4 && away > 0.0f && ++adoptTries <= 8 && pedsOfModel(model) >= 2 &&
+                    if (adopted < 4 && away > 0.0f && (!g_handTypes || static_cast<uint32_t>(rd32(ped + 0x5Cu)) == kCivilianVtable) &&
+                        ++adoptTries <= 8 && pedsOfModel(model) >= 2 &&
                         vcs::distant::adoptPed(rdf(ped + 0x30u), rdf(ped + 0x34u), rdf(ped + 0x8E0u), model))
                     {
                         if (g_bandsLog)
@@ -2148,9 +2157,14 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     g_bandFill = ra >= kFill && ra < kFillEnd;
                     bandRings(ctx);
                     if (!g_bandFill && bandCounts().midCount < bandMid() &&
-                        bandCounts().nearCount + bandCounts().midCount < bandNear() + bandMid() && vcs::distant::pendingHandover(g_handIn.h) &&
-                        modelInfo(g_handIn.h.model) && pedsOfModel(g_handIn.h.model) > 0)
-                        g_handIn.active = true;
+                        bandCounts().nearCount + bandCounts().midCount < bandNear() + bandMid() && vcs::distant::pendingHandover(g_handIn.h))
+                    {
+                        const uint32_t forced = g_handForced.load(std::memory_order_relaxed);
+                        if (forced)
+                            g_handIn.h.model = forced;
+                        if (modelInfo(g_handIn.h.model) && (forced || pedsOfModel(g_handIn.h.model) > 0))
+                            g_handIn.active = true;
+                    }
                     return g_addToPopulation(rdram, ctx, runtime);
                 }
                 if (ra >= kFill && ra < kFillEnd)
@@ -2166,6 +2180,22 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             g_addToPopulation(rdram, ctx, runtime);
         }
 
+        // AddPed's second argument is the model only for the types whose class takes one (its switch at 0x2B2968): for a
+        // policeman (type 6) it is the cop type 0..6, from which CCopPed's constructor (FUN_00324D08) picks the model, and
+        // the medic and the fireman (16, 17) ignore it. A cop type past 6 makes a ped without a model (-1), whose empty
+        // collision box hangs the buoyancy's loop when he touches water. False: AddPed cannot make this one.
+        bool addPedArgument(uint32_t type, uint32_t model, uint32_t &argument)
+        {
+            argument = model;
+            if (type == 6u)
+            {
+                const int cop = vcs::copTypeOfModel(model);
+                argument = static_cast<uint32_t>(cop);
+                return cop >= 0;
+            }
+            return type == 4u || type == 5u || (type >= 7u && type <= 15u) || type == 18u || type == 20u;
+        }
+
         // the handover's AddPed (AddToPopulation's call): the walker's model, its ped type (model info +0x34, as
         // AddToPopulation reads it) and its place (x, y: the game has spread the spot across the pavement since)
         PS2Runtime::RecompiledFunction g_addPed = nullptr, g_setWanderPath = nullptr;
@@ -2178,8 +2208,17 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const vcs::distant::Handover &h = g_handIn.h;
                 if (const uint32_t info = modelInfo(h.model))
                 {
-                    SET_GPR_U32(ctx, 4, static_cast<uint32_t>(rd32(info + 0x34u)));
-                    SET_GPR_U32(ctx, 5, h.model);
+                    const uint32_t type = static_cast<uint32_t>(rd32(info + 0x34u));
+                    uint32_t argument = h.model;
+                    if (g_handTypes && !addPedArgument(type, h.model, argument))
+                    {
+                        vcs::distant::handoverTaken(h.slot); // the walker goes; the ped made here is the game's own choice
+                        return g_addPed(rdram, ctx, runtime);
+                    }
+                    SET_GPR_U32(ctx, 4, type);
+                    SET_GPR_U32(ctx, 5, argument);
+                    if (type == 6u && g_handTypes)
+                        SET_GPR_U32(ctx, 7, h.model == 0x76u ? 4u : 0u); // cop type 5: model 0x75 for 0..3, else 0x76
                     const uint32_t pos = GPR_U32(ctx, 6);
                     wrf(pos, h.x);
                     wrf(pos + 4u, h.y);
@@ -2201,6 +2240,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const uint32_t ped = GPR_U32(ctx, 4);
                 if (ped < 0x00100000u) // (no ped)
                     return g_setWanderPath(rdram, ctx, runtime);
+                g_handLast.store(ped, std::memory_order_relaxed);
                 const float h = g_handIn.h.heading, sn = std::sin(h), cs = std::cos(h);
                 wrf(ped + 0x8E0u, h);
                 wrf(ped + 0x8E4u, h);
@@ -2519,6 +2559,16 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                           static_cast<unsigned long long>(g_carValidHigh.load(std::memory_order_relaxed)),
                           static_cast<unsigned long long>(g_carScriptCalls.load(std::memory_order_relaxed)),
                           static_cast<unsigned long long>(g_carScriptHigh.load(std::memory_order_relaxed)));
+            reply(text);
+        });
+        ps2control::addCommand("handin", [](const std::string &args, ps2control::Reply reply) {
+            if (!args.empty())
+            {
+                g_handForced.store(static_cast<uint32_t>(std::strtoul(args.c_str(), nullptr, 0)), std::memory_order_relaxed);
+                g_handLast.store(0, std::memory_order_relaxed);
+            }
+            char text[32];
+            std::snprintf(text, sizeof(text), "ok 0x%x", g_handLast.load(std::memory_order_relaxed));
             reply(text);
         });
         if ((g_spotFinder = runtime.lookupFunction(kSpotFinder)))

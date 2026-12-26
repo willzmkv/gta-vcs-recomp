@@ -2832,6 +2832,23 @@ its lists; `pokef` of the scale below with screenshots).
   police station 138 peds, in view within 100 m 4.8 (the PS2 13); Little Havana 11 (the PS2 8-12). The car counters at
   `0x48A96C`: `+0xC` held 10 throughout (parked cars?).
 
+- **A policeman without a model hung the game (2026-12-26, a soak's freeze after 15 minutes).** CPopulation::AddPed
+  (FUN_002B2908) switches on the ped type (table at 0x4B2270) and gives its second argument to the class it makes: a
+  model for civilians and gangs, but for type 6 the cop type, 0..6. CCopPed's constructor (FUN_00324D08, vtable 0x490CE0)
+  sets the model from it by a table of 7 (0x4B7700): 0 model 8, 1 model 10, 2 and 3 model 9, 4 model 11, 5 model 0x75 or
+  0x76 (its third argument below 4 or not), 6 model 0x77; the cop type is kept at ped + 0x928. The crowd bands' handover
+  gave AddPed the walker's model for every type, so a policeman who had walked out into the distant crowd came back as cop
+  type 8: no case, model -1 (ped + 0x56), no clump. AddToPopulation deletes most such peds again at once; one that stays
+  and touches water never lets go: the buoyancy (FUN_00369450; its state at 0x6F3F20) takes the collision box of model
+  -1 - what lies before the model table, zeros - and sweeps it in steps of half its size (FUN_00369DB0: min + 0xB0, max
+  + 0xA0, steps + 0xC8 / + 0xCC), a step of 0 that never passes the end. How it was found: the hung game's guest stack read
+  through the control channel (`peek` does not need the game thread), saved return addresses 0x1936D0 (CWorld::Process),
+  0x1F34C8 (CPed's buoyancy), 0x369598, 0x369E34. Fixed four times over: only peds of the crowd's own class (vtable
+  0x490840, the one walkers are drawn on) go out as walkers; the handover gives AddPed a policeman's cop type and leaves
+  types it cannot make to the game (`VCS_HANDOVER_TYPES=0`: neither); the constructor turns a cop type past 6 into one
+  that exists (`VCS_SPAWNGUARD=0`: not); the buoyancy leaves out a box of no size (`VCS_BUOYANCY_GUARD=0`: swept).
+  Check: `tools/limits_check.py --only police` and `--only sea`, each fails with its switches off.
+
 ### 9i. HD world further - streaming issues and Phase 1 fix (2026-11-09)
 
 Per docs/HD_WORLD_STREAMING_HANDOFF.md and FORK.md T2: the attempt to extend the detailed city radius beyond
@@ -4514,7 +4531,7 @@ measured with `tools/melee_check.py`.
   - `*0x0048646C` -> `CWorld::ms_bigBuildingsList[4]` (**4** level lists, verified in `FUN_00243350` at `0x24347C: slti $v0, $a0, 0x4` — NOT 8).
   - `0x004E4AA0`: `CWorld::ms_listMovingEntityPtrs` (direct `CPtrList` head).
   - Key entry points: `0x0018F8F8` (`CWorld::Add`), `0x0018FA50` (`CWorld::Remove`), `0x001933C0` (`CWorld::Process`), `0x00347348` (`CPhysical::Add`), `0x00347660` (`CPhysical::Remove`), `0x00347740` (`CPhysical::Move`), `0x0034A220` (`CPhysical::CheckCollision`), `0x0034A2B8` (`CPhysical::CheckCollision_SimpleCar`).
-- **`CPopulation::AddPed` (`0x002B2908`, `pedType $a0, modelId $a1, CVector *pos $a2, bool $a3`):** switch covers `pedType in [4, 20]` (default returns `0` cleanly via `0x2B2FD8`); `modelId == 0` is **valid** (`FUN_002D85C8` substitutes the player model), while `modelId < 0` or `>= *(0x004CD10C)` or invalid `pos` pointer (`$a2`) would fault.
+- **`CPopulation::AddPed` (`0x002B2908`, `pedType $a0, modelId $a1, CVector *pos $a2, bool $a3`):** `$a1` is the model only for the types whose class takes one (4, 5, 7-15, 18, 20); for a policeman (6) it is the **cop type 0-6** and types 16 / 17 ignore it (9h, "A policeman without a model"). The switch covers `pedType in [4, 20]` (default returns `0` cleanly via `0x2B2FD8`); `modelId == 0` is **valid** (`FUN_002D85C8` substitutes the player model), while `modelId < 0` or `>= *(0x004CD10C)` or invalid `pos` pointer (`$a2`) would fault.
 - **RSL `RslNode` & `RslObject` lifecycle (no global `_rwFrameSyncDirty` list or `ms_rwObjectInstances` LRU in VCS):**
   - `RslNode` (`0x9C` bytes): `+0x03` dirty flags (`bit 0` root subtree dirty, `bit 1` LTM dirty), `+0x04 parent`, `+0x10..+0x4F modelling`, `+0x50..+0x8F ltm`, `+0x90 child`, `+0x94 sibling`, `+0x98 root`. Sync entries: `0x001B50B0` (`RslNodeGetLtm`) -> `0x001B5040` (`RslNodeSyncRoot`) -> `0x001B4FB8` (`RslNodeSyncRecursive`, natively accelerated by `rwFrameUpdateNative` unless `VCS_NATIVE_RWFRAME=0`).
   - `RslObject` (`entity + 0x50`) handoff (`CObject::CObject(CDummyObject*)` `0x00102BA8`): `0x003C2B88` (`AttachToRwObject`), `0x003C2CA8` (`DetachFromRwObject`), `0x003C2D98` (`CEntity::DeleteRwObject`), `0x0022C8C8` (`CObject::DeleteRwObject`), `0x0039FAE8` (`RslElementDestroy`), `0x002C0178` (`RslElementGroupDestroy`). Guarded by `src/game/vcs_physguard.{h,cpp}`, `src/game/vcs_spawnguard.{h,cpp}`, and `src/game/vcs_rwcheck.{h,cpp}` (all strictly Rule 2 before-only).

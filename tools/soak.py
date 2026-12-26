@@ -132,6 +132,12 @@ def main():
             if cls != "ok":
                 events.append((round(now), cls))
             time.sleep(max(0.0, 30.0 - (time.time() - t0 - now)))
+        try:  # peds without a model, or an empty collision box in the water: made good, but something made them
+            for name, n in re.findall(r"(cop_fixed|sweeps_skipped)=(\d+)", g.cmd("spawnguard")):
+                if int(n):
+                    events.append((round(time.time() - t0), "spawnguard %s=%s" % (name, n)))
+        except Exception:
+            pass
     finally:
         g.quit()
         f.close()

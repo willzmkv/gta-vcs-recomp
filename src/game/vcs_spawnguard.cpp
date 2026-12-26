@@ -14,6 +14,7 @@
 #include "runtime/ps2_control.h"
 #include "util/env.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -165,6 +166,55 @@ namespace vcs::spawnguard
             }
             g_origAddPed(rdram, ctx, runtime);
         }
+
+        // CCopPed's constructor FUN_00324D08(this, cop type, n) sets the model from the cop type by a table of 7 (0x4B7700).
+        // Past it no model is set: a ped with model -1, an empty collision box and, in water, a hang (game-internals.md 9h).
+        // A model given for the type becomes that model's cop type, anything else a street policeman.
+        constexpr uint32_t kFnCopPed = 0x00324D08u, kCopTypes = 7u;
+        std::atomic<uint64_t> g_copFixed{0};
+        PS2Runtime::RecompiledFunction g_origCopPed = nullptr;
+        PS2_GUEST_CC void hookCopPed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t type = GPR_U32(ctx, 5);
+            if (ctx->pc == kFnCopPed && type >= kCopTypes)
+            {
+                const uint32_t good = static_cast<uint32_t>(std::max(0, vcs::copTypeOfModel(type)));
+                SET_GPR_U32(ctx, 5, good);
+                if (g_copFixed.fetch_add(1, std::memory_order_relaxed) < static_cast<uint64_t>(kMaxLogs))
+                    std::fprintf(stderr, "[spawnguard] CCopPed: cop type %u does not exist, made type %u (from 0x%08x)\n", type, good,
+                                 GPR_U32(ctx, 31));
+            }
+            g_origCopPed(rdram, ctx, runtime);
+        }
+
+        // The buoyancy (FUN_00369450: cars, bikes, boats, peds) sweeps the collision box in steps of half its size
+        // (FUN_00369DB0(this): this + 0xC8 / + 0xCC; from min + 0xB0 to max + 0xA0). A box of no size, or not a number,
+        // makes a step that never gets to the end: the game thread hangs. Nothing of such a box is under water: the sweep
+        // is left out, as the original does for a box with its max below its min. VCS_BUOYANCY_GUARD=0: always swept.
+        constexpr uint32_t kFnBuoyancySweep = 0x00369DB0u;
+        std::atomic<uint64_t> g_sweepsSkipped{0};
+        PS2Runtime::RecompiledFunction g_origBuoyancySweep = nullptr;
+        PS2_GUEST_CC void hookBuoyancySweep(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t self = GPR_U32(ctx, 4) & PS2_RAM_MASK;
+            float step[2], lo[2], hi[2];
+            std::memcpy(step, rdram + self + 0xC8u, 8);
+            std::memcpy(lo, rdram + self + 0xB0u, 8);
+            std::memcpy(hi, rdram + self + 0xA0u, 8);
+            bool sound = true;
+            for (int i = 0; i < 2; ++i) // (three steps each way: from min over the middle to max)
+                sound &= step[i] > 0.0f && std::isfinite(lo[i]) && std::isfinite(hi[i]) && (hi[i] - lo[i]) / step[i] < 64.0f &&
+                         hi[i] + step[i] > hi[i];
+            if (ctx->pc == kFnBuoyancySweep && !sound)
+            {
+                if (g_sweepsSkipped.fetch_add(1, std::memory_order_relaxed) == 0)
+                    std::fprintf(stderr, "[spawnguard] buoyancy: an entity (0x%08x) with an empty collision box left out\n",
+                                 GPR_U32(ctx, 16));
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
+            g_origBuoyancySweep(rdram, ctx, runtime);
+        }
     } // namespace
 
     RejectReason validateEntityVtableCall(const uint8_t *ram, uint32_t entityAddr, uint32_t entityMinSize,
@@ -228,17 +278,23 @@ namespace vcs::spawnguard
             vcs_hook::replace(runtime, kFnWorldAdd, &hookWorldAdd, g_origWorldAdd, "spawnguard");
             vcs_hook::replace(runtime, kFnPhysicalAdd, &hookPhysicalAdd, g_origPhysicalAdd, "spawnguard");
             vcs_hook::replace(runtime, kFnPopulationAddPed, &hookAddPed, g_origAddPed, "spawnguard");
+            vcs_hook::replace(runtime, kFnCopPed, &hookCopPed, g_origCopPed, "spawnguard");
         }
+        if (!vcs_env::off("VCS_BUOYANCY_GUARD"))
+            vcs_hook::replace(runtime, kFnBuoyancySweep, &hookBuoyancySweep, g_origBuoyancySweep, "spawnguard");
 
         std::fprintf(stderr, "[spawnguard] %s (VCS_SPAWNGUARD=0 disables)\n", enabled() ? "active" : "disabled");
 
         ps2control::addCommand("spawnguard", [](const std::string &, ps2control::Reply reply) {
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "ok on=%d world_add_blocked=%llu phys_add_blocked=%llu add_ped_blocked=%llu",
+            char buf[224];
+            std::snprintf(buf, sizeof(buf), "ok on=%d world_add_blocked=%llu phys_add_blocked=%llu add_ped_blocked=%llu cop_fixed=%llu "
+                          "sweeps_skipped=%llu",
                           enabled() ? 1 : 0,
                           static_cast<unsigned long long>(g_worldAddBlocked.load(std::memory_order_relaxed)),
                           static_cast<unsigned long long>(g_physAddBlocked.load(std::memory_order_relaxed)),
-                          static_cast<unsigned long long>(g_addPedBlocked.load(std::memory_order_relaxed)));
+                          static_cast<unsigned long long>(g_addPedBlocked.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_copFixed.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_sweepsSkipped.load(std::memory_order_relaxed)));
             reply(buf);
         });
     }

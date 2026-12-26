@@ -150,7 +150,7 @@ python tools/menu_map.py [ISO] [--force]                      # its map and icon
 python tools/gps_check.py [OUT] [--rhi vulkan]                # the GPS route: to a destination, to a mission's mark, off the way
 python tools/gmenu_check.py [OUT] [--boot]                    # the global menu (src/menu): every page, keys, a setting changed,
                                                               # on D3D12, Vulkan and D3D11 side by side
-python tools/limits_check.py [OUT]                            # more than 20 vehicle models in use, and a full main heap (~80 s)
+python tools/limits_check.py [OUT]                            # what leaked, corrupted or hung the game: 20 vehicle models, a full heap, model-less peds
 python tools/fsr_check.py [OUT] [--rhi d3d12] [--fsr 4]        # FSR 3.1 / 4.1's motion vectors, checked on a drive (needs numpy)
 python tools/prompts_check.py [OUT]                           # button prompts: each glyph set in help text and the menu, the
                                                               # device switch, Original unchanged
