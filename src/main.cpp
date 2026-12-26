@@ -662,8 +662,21 @@ namespace
             s.help = "The graphics card the game draws with, on a PC with more than one (most gaming laptops). The first "
                      "is the fastest, and the default.";
             s.type = Type::Choice;
+            // Mesa adds its driver and the chip ("... (RADV NAVI32)"), too long for the menu's row: left out there, unless
+            // two cards would then read the same
+            auto shortName = [](const std::string &name) {
+                for (const char *driver : {" (RADV ", " (NVK "})
+                    if (const size_t at = name.find(driver); at != std::string::npos)
+                        if (const size_t end = name.find(')', at); end != std::string::npos)
+                            return name.substr(0, at) + name.substr(end + 1);
+                return name;
+            };
             for (const rhi::Gpu &g : gpus)
-                s.choices.push_back({g.name + (g.integrated ? " (integrated)" : ""), g.id});
+            {
+                const std::string label = shortName(g.name);
+                const bool twice = std::count_if(gpus.begin(), gpus.end(), [&](const rhi::Gpu &o) { return shortName(o.name) == label; }) > 1;
+                s.choices.push_back({(twice ? g.name : label) + (g.integrated ? " (integrated)" : ""), g.id});
+            }
             s.defaultValue = gpus[0].id;
             s.apply = Apply::Restart;
             s.env = "VCS_GPU";
