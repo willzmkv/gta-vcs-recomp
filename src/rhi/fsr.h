@@ -5,7 +5,15 @@
 
 #include "rhi/rhi.h"
 
+// AMD's header marks its functions __declspec(dllexport) on every system; off Windows clang refuses the word. Nothing is
+// linked against them (fsr.cpp takes them from the DLL), so it is left out there and the header stays AMD's own.
+#ifndef _WIN32
+#define __declspec(attribute)
+#endif
 #include "fidelityfx/api/include/ffx_api.h"
+#ifndef _WIN32
+#undef __declspec
+#endif
 #include "fidelityfx/api/include/ffx_api_types.h"
 
 #include <functional>
