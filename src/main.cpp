@@ -400,7 +400,7 @@ namespace
         if (!v || gsHwTemporalAvailable(v))
             return;
         applyUpscaler(v);
-        std::fprintf(stderr, "[settings] FSR %s is not available here (Windows with Vulkan or Direct3D 12, AMD's DLLs beside the game%s): "
+        std::fprintf(stderr, "[settings] FSR %s is not available here (Vulkan or Direct3D 12, AMD's DLL beside the game%s): "
                              "FSR 1 instead\n", v == 4 ? "4.1" : "3.1", v == 4 ? ", a card it supports" : "");
         vcs::trainer::notify(v == 4 ? "FSR 4.1 is not available on this PC: using FSR 1" : "FSR 3.1 is not available on this PC: using FSR 1");
     }

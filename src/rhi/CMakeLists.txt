@@ -7,7 +7,7 @@ option(VCS_RHI_VULKAN "Build the Vulkan RHI backend" ON)
 set(VCS_RHI_D3D11 ${WIN32} CACHE INTERNAL "")
 option(VCS_RHI_D3D12 "Build the D3D12 RHI backend (Windows)" ${WIN32})
 
-add_library(vcs_rhi STATIC rhi.cpp fsr.cpp null/rhi_null.cpp)
+add_library(vcs_rhi STATIC rhi.cpp fsr.cpp pe_loader.cpp null/rhi_null.cpp)
 target_include_directories(vcs_rhi PUBLIC "${CMAKE_SOURCE_DIR}/src" PRIVATE "${VCS_IMGUI_BACKENDS_DIR}" "${CMAKE_SOURCE_DIR}/third_party")
 target_link_libraries(vcs_rhi PUBLIC imgui)
 
@@ -49,7 +49,7 @@ if(VCS_RHI_VULKAN)
 
     # Dear ImGui is drawn through the RHI (render/ui_renderer.cpp); the window's surface comes from the platform layer
     # (rhi::VulkanWindow)
-    target_sources(vcs_rhi PRIVATE vulkan/rhi_vulkan.cpp "${volk_SOURCE_DIR}/volk.c")
+    target_sources(vcs_rhi PRIVATE vulkan/rhi_vulkan.cpp vulkan/fsr_vulkan.cpp "${volk_SOURCE_DIR}/volk.c")
     target_include_directories(vcs_rhi PRIVATE "${volk_SOURCE_DIR}" "${vulkanmemoryallocator_SOURCE_DIR}/include")
     target_compile_definitions(vcs_rhi PUBLIC VCS_HAVE_VULKAN=1 PRIVATE VK_NO_PROTOTYPES)
     target_link_libraries(vcs_rhi PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})

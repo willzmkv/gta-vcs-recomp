@@ -80,14 +80,15 @@ def declared(platform=None):
 
 
 def fidelityfx(platform=None):
-    """{url, files: {name: sha256}} of AMD's signed FSR DLLs, or None (Linux: AMD has none)."""
-    if (platform or this_platform()) != "windows":
-        return None
+    """{url, files: {name: sha256}} of AMD's signed FSR DLLs. Linux: only the Vulkan upscaler (src/rhi/pe_loader.cpp loads it)."""
     with open(os.path.join(tc.ROOT, FIDELITYFX_CMAKE), encoding="utf-8") as f:
         text = f.read()
     tag = re.search(r'set\(FIDELITYFX_TAG "([^"]+)"\)', text).group(1)
     url = re.search(r'set\(FIDELITYFX_URL "([^"]+)"\)', text).group(1).replace("${FIDELITYFX_TAG}", tag)
-    return {"url": url, "files": dict(re.findall(r'"(\w+\.dll)=([0-9a-f]{64})"', text))}
+    files = dict(re.findall(r'"(\w+\.dll)=([0-9a-f]{64})"', text))
+    if (platform or this_platform()) != "windows":
+        files = {name: sha for name, sha in files.items() if "upscaler_vk" in name}
+    return {"url": url, "files": files}
 
 
 def _remove_tree(path):

@@ -1,6 +1,7 @@
 # AMD's signed FSR DLLs (FSR 3.1 and 4.1 upscaling, src/rhi/fsr.cpp), beside vcs.exe. Loaded at run time: without them the
 # game runs and only those two upscalers are missing, so a failed download is a warning. tools/deps.py reads the pins here;
-# -DVCS_FSR_DLL_DIR=<folder> uses a bundled copy (a release's deps/fidelityfx), no download.
+# -DVCS_FSR_DLL_DIR=<folder> uses a bundled copy (a release's deps/fidelityfx), no download. Linux takes only the Vulkan
+# upscaler, which the game loads itself (src/rhi/pe_loader.cpp).
 set(FIDELITYFX_TAG "v2.4.0")
 set(FIDELITYFX_URL "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/${FIDELITYFX_TAG}/Kits/FidelityFX/signedbin")
 set(FIDELITYFX_DLLS
@@ -13,7 +14,11 @@ set(FIDELITYFX_DLLS
 function(vcs_stage_fsr target)
     set(dir "${CMAKE_BINARY_DIR}/ThirdParty/fidelityfx")
     set(ready "")
-    foreach(pin IN LISTS FIDELITYFX_DLLS)
+    set(pins ${FIDELITYFX_DLLS})
+    if(NOT WIN32)
+        list(FILTER pins INCLUDE REGEX "upscaler_vk")
+    endif()
+    foreach(pin IN LISTS pins)
         string(REPLACE "=" ";" pin "${pin}")
         list(GET pin 0 name)
         list(GET pin 1 sha)

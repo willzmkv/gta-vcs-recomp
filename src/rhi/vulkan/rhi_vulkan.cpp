@@ -19,6 +19,7 @@
 #include "rhi/rhi.h"
 #include "rhi/fsr.h"
 #include "rhi/vulkan/vk_pipeline_cache.h"
+#include "rhi/vulkan/fsr_vulkan.h"
 
 #include <volk.h>
 
@@ -2440,7 +2441,7 @@ namespace rhi
                 }
                 VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
                 f13.pNext = &f12;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(RHI_HAVE_PE_LOADER)
                 // What AMD's sample enables for FSR 3.1 / 4.1's shaders (rhi/fsr.h), where the card has it: half floats,
                 // 8 and 16 bit integers, subgroup sizes, the integer dot product, cooperative matrices
                 VkPhysicalDeviceCooperativeMatrixFeaturesKHR haveMatrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
@@ -2482,7 +2483,7 @@ namespace rhi
                 f2.features.samplerAnisotropy = supported.samplerAnisotropy;
                 f2.features.textureCompressionBC = supported.textureCompressionBC;
                 std::vector<const char *> extensions;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(RHI_HAVE_PE_LOADER)
                 f2.features.shaderInt16 = supported.shaderInt16;
                 f2.features.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
                 f2.features.shaderStorageImageReadWithoutFormat = supported.shaderStorageImageReadWithoutFormat;
@@ -2559,7 +2560,7 @@ namespace rhi
                     return false;
                 }
                 volkLoadDevice(m_core->device);
-                m_fsrDevice = {m_core->device, m_core->physical, vkGetDeviceProcAddr};
+                m_fsrDevice = {m_core->device, m_core->physical, fsrvk::deviceProcAddr()};
                 m_fsrBackend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
                 m_fsrBackend.deviceContext = m_fsrDevice;
                 if (!vkCmdPushDescriptorSetKHR && vkCmdPushDescriptorSet)
@@ -4703,7 +4704,11 @@ namespace rhi
             VkCommandBuffer m_cmd = VK_NULL_HANDLE, m_init = VK_NULL_HANDLE;
             VkDeviceContext m_fsrDevice{};
             ffxCreateBackendVKDesc m_fsrBackend{};
+#ifdef RHI_HAVE_PE_LOADER // AMD's loader only finds the upscaler among the DLLs beside it: here there is one
+            fsr::Upscaler m_fsr{L"amd_fidelityfx_upscaler_vk.dll", &m_fsrDevice, &m_fsrBackend.header, &fsrvk::import};
+#else
             fsr::Upscaler m_fsr{L"amd_fidelityfx_loader_vk.dll", &m_fsrDevice, &m_fsrBackend.header};
+#endif
             bool m_recording = false, m_rendering = false;
             int m_markerDepth = 0;
 

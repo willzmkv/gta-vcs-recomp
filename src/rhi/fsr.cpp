@@ -16,6 +16,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(RHI_HAVE_PE_LOADER)
+#include <unistd.h>
 #endif
 
 namespace rhi::fsr
@@ -31,10 +33,44 @@ namespace rhi::fsr
             return on;
         }
 
+#ifdef RHI_HAVE_PE_LOADER
+        RHI_MS_ABI void message(uint32_t type, const char16_t *text)
+        {
+            std::string s;
+            for (; text && *text; ++text)
+                s += *text < 0x80 ? static_cast<char>(*text) : '?';
+            std::fprintf(stderr, "[fsr] %s: %s\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", s.c_str());
+        }
+
+        // A call into the DLL. One it could not finish (rhi/pe_loader.h) is the last: what it held is lost with it.
+        template <class F, class... A>
+        uint32_t call(F function, A... a)
+        {
+            static bool lost = false;
+            uint32_t r = FFX_API_RETURN_ERROR;
+            if (lost)
+                return r;
+            std::string why;
+            if (!pe::guarded([&] { r = function(a...); }, why))
+            {
+                std::fprintf(stderr, "[fsr] AMD's DLL gave up (%s): FSR 3.1 / 4.1 off until the game starts again\n", why.c_str());
+                lost = true;
+                return FFX_API_RETURN_ERROR;
+            }
+            return r;
+        }
+#else
         void message(uint32_t type, const wchar_t *text)
         {
             std::fprintf(stderr, "[fsr] %s: %ls\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", text ? text : L"");
         }
+
+        template <class F, class... A>
+        uint32_t call(F function, A... a)
+        {
+            return function(a...);
+        }
+#endif
     }
 
     void Upscaler::load()
@@ -63,6 +99,30 @@ namespace rhi::fsr
         m_destroy = reinterpret_cast<PfnFfxDestroyContext>(get("ffxDestroyContext"));
         m_query = reinterpret_cast<PfnFfxQuery>(get("ffxQuery"));
         m_dispatch = reinterpret_cast<PfnFfxDispatch>(get("ffxDispatch"));
+#elif defined(RHI_HAVE_PE_LOADER)
+        char exe[4096];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe);
+        if (n <= 0 || n >= static_cast<ssize_t>(sizeof exe))
+            return;
+        std::string path(exe, static_cast<size_t>(n));
+        path.resize(path.rfind('/') + 1); // from the game's own folder only
+        for (const wchar_t *c = m_loader; *c; ++c)
+            path += static_cast<char>(*c);
+        static bool tried = false, loaded = false; // the image outlives a device
+        if (!tried)
+        {
+            tried = true;
+            std::string error;
+            loaded = pe::load(path.c_str(), m_imports, error);
+            if (!loaded)
+                std::fprintf(stderr, "[fsr] FSR 3.1 / 4.1 not available: %s: %s\n", path.c_str(), error.c_str());
+        }
+        if (!loaded)
+            return;
+        m_create = reinterpret_cast<CreateContext>(pe::symbol("ffxCreateContext"));
+        m_destroy = reinterpret_cast<DestroyContext>(pe::symbol("ffxDestroyContext"));
+        m_query = reinterpret_cast<Query>(pe::symbol("ffxQuery"));
+        m_dispatch = reinterpret_cast<Dispatch>(pe::symbol("ffxDispatch"));
 #endif
         if (!m_create || !m_destroy || !m_query || !m_dispatch)
             return;
@@ -72,13 +132,13 @@ namespace rhi::fsr
         q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         q.device = m_device;
         q.outputCount = &count;
-        if (m_query(nullptr, &q.header) != FFX_API_RETURN_OK || !count)
+        if (call(m_query, nullptr, &q.header) != FFX_API_RETURN_OK || !count)
             return;
         std::vector<uint64_t> ids(count);
         std::vector<const char *> names(count, nullptr);
         q.versionIds = ids.data();
         q.versionNames = names.data();
-        if (m_query(nullptr, &q.header) != FFX_API_RETURN_OK)
+        if (call(m_query, nullptr, &q.header) != FFX_API_RETURN_OK)
             return;
         std::string all;
         for (size_t i = 0; i < count && i < ids.size(); ++i) // newest first; the card's driver may add its own
@@ -134,8 +194,8 @@ namespace rhi::fsr
                   (d.debugView ? FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION : 0) | (debugOn() ? FFX_UPSCALE_ENABLE_DEBUG_CHECKING : 0);
         c.maxRenderSize = {d.renderWidth, d.renderHeight};
         c.maxUpscaleSize = {ow, oh};
-        c.fpMessage = debugOn() ? message : nullptr;
-        const uint32_t r = m_create(&m_context, &c.header, nullptr);
+        c.fpMessage = debugOn() ? reinterpret_cast<decltype(c.fpMessage)>(&message) : nullptr;
+        const uint32_t r = call(m_create, &m_context, &c.header, nullptr);
         m_failed = r != FFX_API_RETURN_OK;
         m_first = !m_failed;
         if (m_failed)
@@ -174,7 +234,7 @@ namespace rhi::fsr
         u.viewSpaceToMetersFactor = 1.0f;
         u.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB | (d.debugView ? FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW : 0);
         const auto start = std::chrono::steady_clock::now();
-        const uint32_t r = m_dispatch(&m_context, &u.header);
+        const uint32_t r = call(m_dispatch, &m_context, &u.header);
         if (m_first) // FSR 4's shaders are compiled at its first use on a card: seconds, once (the driver keeps them)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -193,7 +253,7 @@ namespace rhi::fsr
     void Upscaler::destroy()
     {
         if (m_context && m_destroy)
-            m_destroy(&m_context, nullptr);
+            call(m_destroy, &m_context, nullptr);
         m_context = nullptr;
         m_renderW = m_renderH = m_outputW = m_outputH = 0;
         m_failed = false;

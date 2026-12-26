@@ -820,7 +820,7 @@ Follows `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` (commi
 
 F2 > Graphics > Upscaler: Off, FSR 1, **FSR 3.1**, **FSR 4.1**. The last two are AMD's own libraries (FidelityFX SDK 2.4.0,
 MIT; `third_party/fidelityfx/README.md`), called through `rhi::Device::temporalUpscale` (`src/rhi/fsr.cpp`) on Vulkan and
-D3D12, Windows only. They need more than a picture: the frames before it, a sub-pixel jitter, a depth buffer and, for every
+D3D12 on Windows, and on Vulkan on x86-64 Linux (below). They need more than a picture: the frames before it, a sub-pixel jitter, a depth buffer and, for every
 pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temporal...`) and `gs_temporal.h` make it:
 
 - **Jitter:** a Halton offset added to the picture's 3D in `gs_draw.hlsl` (`jitter`), not to what covers the screen or copies
@@ -838,6 +838,15 @@ pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temp
 - What has no vectors of its own: particles, shadows and other draws without depth (they get those of what is behind them),
   distant decorative peds and cars (the camera's), models cut by the picture's edge while the VU1 draws them.
 
+- **Linux (2026-12-26):** AMD ships only a Windows DLL. `src/rhi/pe_loader.cpp` maps `amd_fidelityfx_upscaler_vk.dll` into the
+  process, binds its ~110 imports to host functions and gives each call a Windows thread block through GS;
+  `src/rhi/vulkan/fsr_vulkan.cpp` hands it Vulkan. What it needed beyond that: descriptor pools capped at 32 sets, the
+  second memory type of a resizable-BAR card hidden, and for 4.1 on RX 6000 / 7000 a LUID and the card's family through
+  `gdi32.dll`'s `D3DKMT` calls (read from the amdgpu driver; without them only 3.1 is offered). An exception or abort in the
+  DLL leaves the call and turns the upscaler off. RX 7700 XT, RADV 26.3.3: versions 4.1.2, 3.1.6, 2.3.4; `fsr_check.py`
+  passes with both; 4.1's first use compiles its shaders (2.6 s, once). With Vulkan validation what remains are messages
+  about AMD's own shaders (three components written to a four-component image, `OpImageWrite-08795`; image format
+  warnings). Not checked: other cards and drivers (NVK, ANV, NVIDIA's), 4.1 on RX 9000.
 - **Quality modes** (`display.upscale_quality`): AMD's five, by their names and ratios, 1.0, 1.5, 1.7, 2.0 and 3.0 each way; the
   native frame is the window's picture over the ratio (rounded down as AMD's library does), from any Internal resolution.
   Until 2026-12-24 (the player's report) there were none: choosing FSR alone left Render resolution at 100 %, which is

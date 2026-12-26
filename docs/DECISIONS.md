@@ -1952,8 +1952,8 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 
 - The user wants FSR 3.1 and 4.1 in the game, shipped with it. The libraries are MIT; the headers are in the repository, the
   four DLLs are downloaded by the build from AMD's tag v2.4.0 and checked against pinned SHA-256 sums, not committed.
-- FSR 4.1's shaders come only as those libraries, for Vulkan and D3D12 on Windows. D3D11 and Linux keep FSR 1; a choice
-  that is not available stays listed, falls back to FSR 1 and says so.
+- FSR 4.1's shaders come only as those libraries, for Vulkan and D3D12 on Windows. D3D11 keeps FSR 1; a choice
+  that is not available stays listed, falls back to FSR 1 and says so. (Linux kept FSR 1 until 2026-12-26, below.)
 - A failed download is a warning: the game builds and runs without them.
 - The upscaler stays Off by default ("authentic by default").
 - **FSR 3.1 and 4.1 have AMD's quality modes, Quality by default** (the user, 2026-12-24): the upscaler decides the drawn size;
@@ -1995,3 +1995,14 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - **Brief is laid out like LCS's** (the user): Everything, Dialogue, Help text, Mission objective; who speaks above the lines. The game
   does not say who speaks, so the names come from a table by text key; a line without a known name shows none rather than a guess.
 - **The global menu plays the game's own menu sounds**, at the effects volume.
+
+## 2026-12-26 - Linux runs AMD's Windows DLL for FSR 3.1 and 4.1
+
+- The user pointed out that both work on Linux: PengVIn does it. AMD ships the upscaler only as a Windows DLL, but
+  `amd_fidelityfx_upscaler_vk.dll` computes and calls Vulkan and needs little else of Windows. So the game maps that one DLL itself
+  (`src/rhi/pe_loader.cpp`) and gives it the few Windows functions it imports, instead of asking for Wine or shipping shaders taken
+  out of the DLL. Same signed file, same SHA-256 pin, as on Windows.
+- The loader is not a general one: a DLL that imports anything not listed is refused, and the game falls back to FSR 1 and says so.
+- The approach and the list of what FSR needs (memory types, descriptor pools, the LUID, `gdi32.dll`'s card family) come from PengVIn
+  (GPL-3.0), written anew in C++ here and credited in the source.
+- The Vulkan device features that FSR's shaders declare are now asked for on Linux as on Windows, where the card has them.
