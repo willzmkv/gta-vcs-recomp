@@ -7,7 +7,9 @@
 #include "game/vcs_trainer.h"
 
 #include "platform/large_code.h"
+#include "platform/platform.h"
 #include "platform/thread_role.h"
+#include "render/presenter.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_control.h"
 #include "runtime/gs/gs_hw.h" // gsdraws
@@ -720,6 +722,17 @@ namespace vcs::rig
             runOnGameThread([spec, reply](uint8_t *, R5900Context *, PS2Runtime *) {
                 reply(vcs::armWatch(spec.c_str()) ? "ok" : "error usage: watch <lo>,<hi>[,<value>[,<mask>]] (hex)");
             });
+        });
+        // display [follow 0|1 | antilag 0|1] -> what the display told of the frames since the last switch
+        // (platform/display_pace.h); main thread
+        ps2control::addCommand("display", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "follow 0" || args == "follow 1")
+                platform::setFollowDisplay(args.back() == '1');
+            else if (args == "antilag 0" || args == "antilag 1")
+                present::setAntiLag(args.back() == '1');
+            else if (!args.empty())
+                return reply("error usage: display [follow 0|1 | antilag 0|1]");
+            reply("ok " + platform::displayPaceReport() + " antilag=" + (present::antiLag() ? "1" : "0"));
         });
         // largecode 0|1 -> ok: the program's code in 4 KB / 2 MB pages from now on (platform/large_code.h; Linux)
         ps2control::addCommand("largecode", [](const std::string &args, ps2control::Reply reply) {

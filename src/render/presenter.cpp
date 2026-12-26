@@ -401,7 +401,32 @@ namespace present
     void setPresentMode(int mode) { g_presentMode = static_cast<rhi::Device::PresentMode>(mode); }
     int presentMode() { return static_cast<int>(g_presentMode); }
 
-    void present() { g_device->present(g_presentMode); }
+    void present()
+    {
+        g_device->present(g_presentMode);
+        static std::vector<rhi::Device::ShownFrame> shown;
+        g_device->takeShownFrames(shown);
+        if (g_presentMode == rhi::Device::PresentMode::Tearing)
+            return; // shown at once, mid-refresh: nothing to be in step with
+        for (const rhi::Device::ShownFrame &f : shown)
+            platform::displayShown(f.queued, f.shown, f.refresh, f.variable);
+    }
+
+    namespace
+    {
+        bool g_antiLag = false;
+    }
+    void setAntiLag(bool on) { g_antiLag = on; }
+    bool antiLag() { return g_antiLag && g_device && g_device->antiLagOffered(); }
+    void frameStart()
+    {
+        if (!g_device)
+            return;
+        static bool told = false; // the choice reaches the device here: settings are read before there is one
+        if (told != antiLag())
+            g_device->setAntiLag(told = antiLag());
+        g_device->frameStart();
+    }
 
     void setFrameInputTime(int64_t steadyNs) { g_device->setFrameInputTime(steadyNs); }
 

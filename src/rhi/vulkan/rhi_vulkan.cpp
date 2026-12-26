@@ -48,6 +48,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2047,9 +2048,29 @@ namespace rhi
                     pi.swapchainCount = 1;
                     pi.pSwapchains = &m_swapchain;
                     pi.pImageIndices = &m_imageIndex;
+                    VkPresentTimingInfoEXT ask{VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
+                    VkPresentTimingsInfoEXT asks{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT};
+                    const bool timed = m_timing.on && m_timing.open.size() < kTimingQueue;
+                    if (timed)
+                    {
+                        ask.timeDomainId = m_timing.domain;
+                        ask.presentStageQueries = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+                        asks.swapchainCount = 1;
+                        asks.pTimingInfos = &ask;
+                        pi.pNext = &asks;
+                    }
+                    if (m_antiLagInput)
+                        antiLagStage(VK_ANTI_LAG_STAGE_PRESENT_AMD);
+                    m_antiLagInput = false;
                     const auto t0 = std::chrono::steady_clock::now();
                     const VkResult r = vkQueuePresentKHR(m_queue, &pi);
                     m_stats.presentMs += msSince(t0);
+                    if (timed && r == VK_SUCCESS)
+                        m_timing.open.push_back(
+                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t0.time_since_epoch()).count()));
+                    else if (timed)
+                        m_timing.on = false; // no telling whether it has a record, so whose the next ones are
+                    readTiming();
                     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
                         m_swapchainDirty = true;
                     else if (r != VK_SUCCESS)
@@ -2149,6 +2170,7 @@ namespace rhi
                     for (uint32_t i = 0; names && i < n; ++i)
                         extensions.push_back(names[i]);
                 }
+                const bool window = !m_offscreen;
                 uint32_t count = 0;
                 vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
                 std::vector<VkExtensionProperties> available(count);
@@ -2156,6 +2178,12 @@ namespace rhi
                 for (const VkExtensionProperties &e : available)
                     if (std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0)
                         m_debugUtils = true;
+                    else if (window && std::strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0)
+                        m_surfaceCaps2 = true; // (VK_EXT_present_timing's)
+                if (m_surfaceCaps2 && std::none_of(extensions.begin(), extensions.end(), [](const char *e) {
+                        return std::strcmp(e, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
+                    }))
+                    extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
                 if (m_debugUtils)
                     extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
                 std::vector<const char *> layers;
@@ -2551,6 +2579,11 @@ namespace rhi
                 if (!m_offscreen)
                     extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
                 // GPU time on the CPU's clock (the input delay, PS2X_RHI_STATS): CLOCK_MONOTONIC is steady_clock on Linux
+                VkPhysicalDevicePresentTimingFeaturesEXT timing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
+                VkPhysicalDevicePresentId2FeaturesKHR presentId{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
+                VkPhysicalDeviceAntiLagFeaturesAMD antiLag{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+                if (!m_offscreen)
+                    enableDisplayExtensions(timing, presentId, antiLag, f2, extensions);
                 if (statsOn() && deviceHas(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
                 {
                     uint32_t n = 0;
@@ -2561,7 +2594,8 @@ namespace rhi
                     const bool mono = std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) != domains.end();
                     if (dev && mono)
                     {
-                        extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+                        if (!m_presentTiming) // (it has asked for it already)
+                            extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
                         m_calibration = true;
                     }
                 }
@@ -2639,6 +2673,216 @@ namespace rhi
                 std::fprintf(stderr, "[rhi] Vulkan %u.%u on %s\n", VK_VERSION_MAJOR(m_apiVersion),
                              VK_VERSION_MINOR(m_apiVersion), m_adapterName.c_str());
                 return true;
+            }
+
+            // When frames reach the screen (VK_EXT_present_timing and what it needs) and AMD Anti-Lag 2, where the card
+            // offers them: put before `f2`'s features.
+            void enableDisplayExtensions(VkPhysicalDevicePresentTimingFeaturesEXT &timing, VkPhysicalDevicePresentId2FeaturesKHR &presentId,
+                                         VkPhysicalDeviceAntiLagFeaturesAMD &antiLag, VkPhysicalDeviceFeatures2 &f2,
+                                         std::vector<const char *> &extensions)
+            {
+                const auto query = [&](void *features) {
+                    VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    q.pNext = features;
+                    vkGetPhysicalDeviceFeatures2(m_core->physical, &q);
+                };
+                if (m_surfaceCaps2 && deviceHas(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && deviceHas(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+                    deviceHas(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+                {
+                    timing.pNext = &presentId;
+                    query(&timing);
+                    if (timing.presentTiming && presentId.presentId2)
+                    {
+                        timing.presentAtAbsoluteTime = timing.presentAtRelativeTime = VK_FALSE; // frames are timed here
+                        presentId.pNext = const_cast<void *>(f2.pNext);
+                        f2.pNext = &timing;
+                        extensions.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+                        extensions.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+                        extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+                        m_presentTiming = true;
+                    }
+                }
+                if (deviceHas(VK_AMD_ANTI_LAG_EXTENSION_NAME))
+                {
+                    query(&antiLag);
+                    if (antiLag.antiLag)
+                    {
+                        antiLag.pNext = f2.pNext;
+                        f2.pNext = &antiLag;
+                        extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+                        m_antiLagOffered = true;
+                    }
+                }
+            }
+
+            // Whether the window system tells when a frame's first pixel goes out
+            const char *surfaceLacksTiming() const
+            {
+                if (!m_presentTiming)
+                    return "the driver has no VK_EXT_present_timing";
+                VkPresentTimingSurfaceCapabilitiesEXT timing{VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
+                VkSurfaceCapabilities2KHR caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+                caps.pNext = &timing;
+                VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+                info.surface = m_surface;
+                if (vkGetPhysicalDeviceSurfaceCapabilities2KHR(m_core->physical, &info, &caps) != VK_SUCCESS || !timing.presentTimingSupported ||
+                    !(timing.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT))
+                    return "the window system does not tell";
+                return nullptr;
+            }
+
+            // A swapchain just made with present timing: room for its records, on the clock steady_clock reads or on one of
+            // its own (Mesa's), which is read beside that
+            const char *startTiming()
+            {
+                if (vkSetSwapchainPresentTimingQueueSizeEXT(m_core->device, m_swapchain, kTimingQueue) != VK_SUCCESS)
+                    return "no room for its records";
+                VkTimeDomainKHR domains[8]{};
+                uint64_t ids[8]{};
+                VkSwapchainTimeDomainPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT};
+                props.timeDomainCount = 8;
+                props.pTimeDomains = domains;
+                props.pTimeDomainIds = ids;
+                const VkResult r = vkGetSwapchainTimeDomainPropertiesEXT(m_core->device, m_swapchain, &props, nullptr);
+                uint32_t n = 0;
+                vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(m_core->physical, &n, nullptr);
+                std::vector<VkTimeDomainKHR> readable(n);
+                vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(m_core->physical, &n, readable.data());
+                const bool beside = std::find(readable.begin(), readable.end(), VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) != readable.end();
+                if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+                    for (VkTimeDomainKHR want : {VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR, VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
+                                                 VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT})
+                        for (uint32_t i = 0; i < std::min(props.timeDomainCount, 8u); ++i)
+                            if (domains[i] == want && (beside || want == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR))
+                            {
+                                m_timing.clock = want;
+                                m_timing.domain = ids[i];
+                                m_timing.on = true;
+                                return nullptr;
+                            }
+                return "its clock cannot be read beside the game's";
+            }
+
+            // How far steady_clock (CLOCK_MONOTONIC) is ahead of the clock the swapchain's records are on
+            bool clockAhead(int64_t &ahead)
+            {
+                ahead = 0;
+                if (m_timing.clock == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR)
+                    return true;
+                VkSwapchainCalibratedTimestampInfoEXT stage{VK_STRUCTURE_TYPE_SWAPCHAIN_CALIBRATED_TIMESTAMP_INFO_EXT};
+                stage.swapchain = m_swapchain;
+                stage.presentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+                stage.timeDomainId = m_timing.domain;
+                VkCalibratedTimestampInfoKHR infos[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR},
+                                                      {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
+                infos[0].pNext = &stage;
+                infos[0].timeDomain = m_timing.clock;
+                infos[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+                uint64_t now[2]{}, deviation = 0;
+                if (vkGetCalibratedTimestampsKHR(m_core->device, 2, infos, now, &deviation) != VK_SUCCESS || deviation > 250'000u)
+                    return false;
+                ahead = static_cast<int64_t>(now[1] - now[0]);
+                return true;
+            }
+
+            // The records that came back since the last present. They come in the order of the presents and with no id of
+            // ours, so each is the oldest still open.
+            void readTiming()
+            {
+                if (!m_timing.on || m_timing.open.empty())
+                    return;
+                VkSwapchainTimingPropertiesEXT screen{VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT};
+                if (vkGetSwapchainTimingPropertiesEXT(m_core->device, m_swapchain, &screen, nullptr) == VK_SUCCESS)
+                {
+                    const bool known = screen.refreshDuration >= 2'000'000u && screen.refreshDuration <= 100'000'000u; // 10-500 Hz
+                    m_timing.refresh = known ? screen.refreshDuration : 0u;
+                    m_timing.variable = known && screen.refreshInterval == UINT64_MAX;
+                }
+                int64_t ahead = 0;
+                if (!clockAhead(ahead))
+                    return; // (the records wait: the next present reads them)
+                constexpr uint32_t kBatch = 8, kStages = 4;
+                for (;;)
+                {
+                    VkPresentStageTimeEXT stages[kBatch][kStages]{};
+                    VkPastPresentationTimingEXT records[kBatch]{};
+                    for (uint32_t i = 0; i < kBatch; ++i)
+                    {
+                        records[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+                        records[i].presentStageCount = kStages;
+                        records[i].pPresentStages = stages[i];
+                    }
+                    VkPastPresentationTimingInfoEXT info{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT};
+                    info.swapchain = m_swapchain;
+                    VkPastPresentationTimingPropertiesEXT props{VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT};
+                    props.presentationTimingCount = kBatch;
+                    props.pPresentationTimings = records;
+                    const VkResult r = vkGetPastPresentationTimingEXT(m_core->device, &info, &props);
+                    if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+                        return;
+                    for (uint32_t i = 0; i < std::min(props.presentationTimingCount, kBatch) && !m_timing.open.empty(); ++i)
+                    {
+                        uint64_t shown = 0;
+                        for (uint32_t s = 0; s < std::min(records[i].presentStageCount, kStages); ++s)
+                            if (stages[i][s].stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT)
+                                shown = stages[i][s].time;
+                        if (records[i].timeDomain != m_timing.clock || records[i].timeDomainId != m_timing.domain)
+                        {
+                            m_timing.on = false; // another clock than the one asked for: no more until the next swapchain
+                            return;
+                        }
+                        if (shown)
+                            shown = static_cast<uint64_t>(static_cast<int64_t>(shown) + ahead);
+                        if (m_shown.size() < 256u)
+                            m_shown.push_back({m_timing.open.front(), shown, m_timing.refresh, m_timing.variable});
+                        m_timing.open.pop_front();
+                    }
+                    if (props.presentationTimingCount < kBatch)
+                        return;
+                }
+            }
+
+            void takeShownFrames(std::vector<ShownFrame> &out) override
+            {
+                out.clear();
+                out.swap(m_shown);
+            }
+
+            bool antiLagOffered() const override { return m_antiLagOffered && vkAntiLagUpdateAMD; }
+
+            void setAntiLag(bool on) override
+            {
+                on = on && antiLagOffered();
+                if (m_antiLag && !on)
+                {
+                    VkAntiLagDataAMD data{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD};
+                    data.mode = VK_ANTI_LAG_MODE_OFF_AMD;
+                    vkAntiLagUpdateAMD(m_core->device, &data);
+                    m_antiLagInput = false;
+                }
+                if (m_antiLag != on)
+                    std::fprintf(stderr, "[rhi] AMD Anti-Lag 2 %s\n", on ? "on" : "off");
+                m_antiLag = on;
+            }
+
+            void frameStart() override
+            {
+                if (!m_antiLag || !m_swapchain)
+                    return;
+                ++m_antiLagFrame;
+                antiLagStage(VK_ANTI_LAG_STAGE_INPUT_AMD);
+                m_antiLagInput = true;
+            }
+
+            void antiLagStage(VkAntiLagStageAMD stage)
+            {
+                VkAntiLagPresentationInfoAMD info{VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD};
+                info.stage = stage;
+                info.frameIndex = m_antiLagFrame;
+                VkAntiLagDataAMD data{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD};
+                data.mode = VK_ANTI_LAG_MODE_ON_AMD;
+                data.pPresentationInfo = &info;
+                vkAntiLagUpdateAMD(m_core->device, &data);
             }
 
             bool createLayout(std::string &error)
@@ -2940,6 +3184,9 @@ namespace rhi
                     }
                 ci.presentMode = mode;
                 ci.clipped = VK_TRUE;
+                const char *untimed = surfaceLacksTiming();
+                if (!untimed)
+                    ci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
                 ci.oldSwapchain = m_swapchain;
                 VkSwapchainKHR made = VK_NULL_HANDLE;
                 const VkResult r = vkCreateSwapchainKHR(m_core->device, &ci, nullptr, &made);
@@ -2950,6 +3197,9 @@ namespace rhi
                     return false;
                 }
                 m_swapchain = made;
+                m_timing = {};
+                if (!untimed)
+                    untimed = startTiming();
                 m_swapFormat = chosen.format;
                 m_swapExtent = extent;
                 vkGetSwapchainImagesKHR(m_core->device, m_swapchain, &count, nullptr);
@@ -2972,8 +3222,9 @@ namespace rhi
                     m_renderDone.push_back(done);
                 }
                 static const char *const names[] = {"immediate", "mailbox", "fifo", "fifo relaxed"};
-                std::fprintf(stderr, "[rhi] Vulkan swapchain %ux%u, %u images, %s\n", extent.width, extent.height, count,
-                             mode <= VK_PRESENT_MODE_FIFO_RELAXED_KHR ? names[mode] : "?");
+                std::fprintf(stderr, "[rhi] Vulkan swapchain %ux%u, %u images, %s; when frames reach the screen: %s\n", extent.width,
+                             extent.height, count, mode <= VK_PRESENT_MODE_FIFO_RELAXED_KHR ? names[mode] : "?",
+                             untimed ? untimed : "told");
                 return true;
             }
 
@@ -4922,6 +5173,23 @@ namespace rhi
             std::vector<VkImageLayout> m_swapLayouts;
             std::vector<VkSemaphore> m_renderDone; // per image
             uint32_t m_imageIndex = kNoImage;
+            // When frames reach the screen (VK_EXT_present_timing): the swapchain's records asked for and not back yet
+            static constexpr uint32_t kTimingQueue = 64;
+            struct Timing
+            {
+                bool on = false;
+                VkTimeDomainKHR clock = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR; // the records', and the swapchain's id of it
+                uint64_t domain = 0;
+                std::deque<uint64_t> open; // when each was handed over, oldest first
+                uint64_t refresh = 0;
+                bool variable = false;
+            } m_timing;
+            std::vector<ShownFrame> m_shown; // for takeShownFrames
+            bool m_surfaceCaps2 = false;     // VK_KHR_get_surface_capabilities2 on
+            bool m_presentTiming = false;    // VK_EXT_present_timing on
+            // AMD Anti-Lag 2: offered, chosen, and whether the frame being made has told of its input
+            bool m_antiLagOffered = false, m_antiLag = false, m_antiLagInput = false;
+            uint64_t m_antiLagFrame = 0;
             bool m_waitAcquire = false, m_swapchainDirty = false;
             PresentMode m_presentMode = PresentMode::Immediate;
             uint32_t m_width = 0, m_height = 0;

@@ -599,6 +599,23 @@ namespace rhi
         // GPU finished it reports the input-to-screen delay (Vulkan: PS2X_RHI_STATS). Before present.
         virtual void setFrameInputTime(int64_t) {}
 
+        // What the display told of the frames presented since the last call, oldest first (Vulkan with
+        // VK_EXT_present_timing, where the window system tells; else never any). steady_clock nanoseconds.
+        struct ShownFrame
+        {
+            uint64_t queued = 0;   // when present handed it over
+            uint64_t shown = 0;    // when its first pixel went out; 0: a newer one took its place
+            uint64_t refresh = 0;  // the display's refresh period, 0 when not known
+            bool variable = false; // the display refreshes when a frame comes (VRR)
+        };
+        virtual void takeShownFrames(std::vector<ShownFrame> &out) { out.clear(); }
+
+        // AMD Anti-Lag 2 (Vulkan, VK_AMD_anti_lag): on, frameStart() waits until the GPU can take the frame about to
+        // start, so its input is read as late as possible. frameStart: before a frame's input is read, every host frame.
+        virtual bool antiLagOffered() const { return false; }
+        virtual void setAntiLag(bool) {}
+        virtual void frameStart() {}
+
         // ---- Dear ImGui renderer (the ImGui context belongs to the platform layer) ---------------------------------
         virtual bool uiInit() = 0;
         virtual void uiNewFrame() = 0;               // before ImGui::NewFrame

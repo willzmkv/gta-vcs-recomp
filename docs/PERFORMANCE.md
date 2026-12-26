@@ -1567,3 +1567,20 @@ A B B A, 2.3 s each (control commands `threads`, `largecode`), and the medians c
 - **Code in 2 MB pages** (`src/platform/large_code.h`, `VCS_LARGE_CODE=1`, off; Linux). 48 of the 49 MB of code moved to 2 MB pages
   (the file's own cannot be: the disc is NTFS), but the game thread's time went from 4.21 to 4.18 ms on average over six pairs, and
   the frame rate by -1.7 % and +1.6 %: no gain, for 48 MB more memory.
+
+**Frames in step with the display** (`src/platform/display_pace.h`, Display > Follow the display, on). The main loop's timer
+runs at the rate SDL gives for the monitor; the monitor runs on its own clock. Each time the two drift past each other a frame is
+replaced before it is shown and the one before it stays for two refreshes. With `VK_EXT_present_timing` the driver tells when each
+frame's first pixel went out: the timer now keeps a whole number of refreshes between frames, at a fixed point between two, and
+leaves a point that shows frames unevenly for another. Measured on an invisible KWin (`kwin_wayland --virtual`, 60 Hz) with the
+timer 1 % off (`VCS_DISPLAY_HZ=60.6`), 12 s each: 16 of 729 frames uneven without it, 0 of 1443 with it. A drift of 1 % is far more
+than a real monitor's; how often it happens there was not measured, as it needs a window on the desktop. Not used: at a cap that is
+not a whole number of refreshes, on a variable refresh, with "allow tearing", on D3D11 / D3D12, and where the driver or desktop does
+not tell. The self-test runs it against a made-up display (six compositor deadlines, four drifts, jitter).
+
+**AMD Anti-Lag 2** (`VK_AMD_anti_lag`, Display > AMD Anti-Lag 2, off). The driver holds the main loop just before it reads the
+input until the card can take the frame. It only helps where the card is the limit. 3840x2160 with FSR 4.1 Quality, uncapped,
+83 fps: from input to the GPU being done 48.3 ms -> 42.8 ms (-11 %), at 82 fps; off, on, off, on in one run, 9 s each, settling
+some seconds after each switch. With it on, the tick before the present (`PS2X_PRE_PRESENT_TICK`) is skipped: it would read
+the input before the wait. The brightness probe of the control channel waits for the GPU every frame and hides all of this:
+measure with `PS2X_FRAME_STATS=0`.

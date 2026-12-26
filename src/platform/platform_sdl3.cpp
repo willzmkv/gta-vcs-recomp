@@ -1,5 +1,6 @@
 // SDL3 implementation of platform.h.
 #include "platform/platform.h"
+#include "platform/display_pace.h"
 #include "platform/wheel_decode.h"
 #include "util/env.h"
 
@@ -32,6 +33,7 @@ namespace platform
         bool g_quit = false;
         bool g_imgui = false;
         uint64_t g_nextFrameNs = 0;
+        DisplayPace g_displayPace; // main thread
         std::atomic<uint64_t> g_framePeriodNs{1000000000ull / 60u}; // setFrameRate
 
         std::array<std::atomic<bool>, KEY_COUNT> g_keys{};
@@ -768,6 +770,10 @@ namespace platform
 
     double displayRefreshHz()
     {
+        // VCS_DISPLAY_HZ=<rate>: what the display is taken for - a timer that drifts against the real one (display_pace.h)
+        static const double told = std::getenv("VCS_DISPLAY_HZ") ? std::atof(std::getenv("VCS_DISPLAY_HZ")) : 0.0;
+        if (told > 1.0)
+            return told;
         const SDL_DisplayID display = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
         const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
         return mode && mode->refresh_rate > 1.0f ? mode->refresh_rate : 60.0;
@@ -780,7 +786,16 @@ namespace platform
         // 60 host frames per second by default, as raylib's SetTargetFPS(60) did; setFrameRate changes it
         const uint64_t kPeriodNs = g_framePeriodNs.load(std::memory_order_relaxed);
         const uint64_t now = SDL_GetTicksNS();
-        g_nextFrameNs = g_nextFrameNs ? g_nextFrameNs + kPeriodNs : now + kPeriodNs;
+        // SDL's ticks and steady_clock (the display's times) are different clocks: apart by this much now
+        const int64_t apart = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() -
+                              static_cast<int64_t>(SDL_GetTicksNS());
+        const uint64_t onDisplay =
+            g_nextFrameNs ? g_displayPace.next(static_cast<uint64_t>(static_cast<int64_t>(g_nextFrameNs) + apart), kPeriodNs,
+                                               static_cast<uint64_t>(static_cast<int64_t>(now) + apart))
+                          : 0u;
+        g_nextFrameNs = onDisplay ? static_cast<uint64_t>(static_cast<int64_t>(onDisplay) - apart)
+                        : g_nextFrameNs ? g_nextFrameNs + kPeriodNs
+                                        : now + kPeriodNs;
         // Guard against runaway future target after sleep/clock jump (preserves g_atLead bool return).
         if (g_nextFrameNs > now + kPeriodNs * 4u)
             g_nextFrameNs = now + kPeriodNs;
@@ -803,6 +818,25 @@ namespace platform
             return;
         }
         SDL_DelayPrecise(g_nextFrameNs - now);
+    }
+
+    void setFollowDisplay(bool on) { g_displayPace.setOn(on); }
+
+    void displayShown(uint64_t queued, uint64_t shown, uint64_t refresh, bool variable)
+    {
+        g_displayPace.frameShown(queued, shown, refresh, variable);
+    }
+
+    std::string displayPaceReport()
+    {
+        const DisplayPace::Counts &c = g_displayPace.counts();
+        char line[200];
+        std::snprintf(line, sizeof(line), "on=%d refresh_ns=%llu variable=%d locked=%llu frames=%llu uneven=%llu moves=%llu point=%d",
+                      g_displayPace.on() ? 1 : 0, static_cast<unsigned long long>(g_displayPace.refresh()), g_displayPace.variable() ? 1 : 0,
+                      static_cast<unsigned long long>(g_displayPace.lockedRefreshes(g_framePeriodNs.load(std::memory_order_relaxed))),
+                      static_cast<unsigned long long>(c.frames), static_cast<unsigned long long>(c.uneven),
+                      static_cast<unsigned long long>(c.moves), g_displayPace.point());
+        return line;
     }
 
     void setFrameLead(uint64_t leadNs, FrameLead atLead)

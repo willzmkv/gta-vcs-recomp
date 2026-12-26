@@ -182,6 +182,11 @@ namespace platform
     void beginFrame();
     void endUiFrame();
     void waitNextFrame();
+    // Host frames in step with the display's refreshes instead of the timer alone (platform/display_pace.h; main thread).
+    // displayShown: what the display told of a frame (rhi::Device::ShownFrame), steady_clock ns.
+    void setFollowDisplay(bool on);
+    void displayShown(uint64_t queued, uint64_t shown, uint64_t refresh, bool variable);
+    std::string displayPaceReport(); // for the control channel
     // Frame lead (main thread): waitNextFrame wakes `leadNs` before the next host frame and calls `atLead` (an input
     // refresh and the start of the game's next frame, so it is ready by then: docs/PERFORMANCE.md 19); 0 = none.
     // frameLeadRan(): whether the last waitNextFrame released a lead tick (then the frame start need not start the game's frame).

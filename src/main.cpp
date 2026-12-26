@@ -906,6 +906,34 @@ namespace
         settings::add(s);
 
         s = {};
+        s.key = "display.follow";
+        s.page = "Display";
+        s.section = "Frame rate";
+        s.label = "Follow the display";
+        s.help = "Times frames by when the monitor really shows them, so that with a cap of Display refresh none is shown "
+                 "twice or skipped as the two clocks drift apart. Needs Vulkan and a driver and desktop that tell when "
+                 "frames are shown (Mesa's drivers on Linux); no effect elsewhere, nor with G-Sync / FreeSync active.";
+        s.type = Type::Toggle;
+        s.defaultValue = 1;
+        s.env = "VCS_FOLLOW_DISPLAY";
+        s.onChange = [](int v) { platform::setFollowDisplay(v != 0); };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.anti_lag";
+        s.page = "Display";
+        s.section = "Frame rate";
+        s.label = "AMD Anti-Lag 2";
+        s.help = "Reads the controls as late as the graphics card allows, for less input delay when the card is the limit "
+                 "(a high resolution, no frame rate cap); the frame rate can drop a little. Needs an AMD Radeon card, "
+                 "Vulkan and a driver that offers it; no effect elsewhere.";
+        s.type = Type::Toggle;
+        s.defaultValue = 0;
+        s.env = "VCS_ANTI_LAG";
+        s.onChange = [](int v) { present::setAntiLag(v != 0); };
+        settings::add(s);
+
+        s = {};
         s.key = "display.fps_counter";
         s.page = "Display";
         s.section = "Frame rate";

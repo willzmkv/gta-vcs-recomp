@@ -2012,3 +2012,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - A 21st vehicle model in use, and a full main heap, hung the game or destroyed the ped pool (game-internals.md 9e). Fixed where the
   game decides, not by making traffic smaller: the model stays loaded beside the 20, and the heap's rescue looks no further than on
   the PS2. `VCS_STREAM_LIMITS=0` gives the original behaviour back; `tools/limits_check.py` forces both cases.
+
+## 2026-12-26 - Which of PengVIn's performance ideas are on by default
+
+- On: thread priorities, pipelines made ahead, frames in step with the display. Each measured a gain and no loss, none changes the
+  picture, and each has a switch (PROGRESS.md).
+- Off: AMD Anti-Lag 2 (it trades a little frame rate for less delay: the player's choice), threads on fixed cores (3-5 % slower)
+  and code in 2 MB pages (no gain). The last two stay as switches for other processors.

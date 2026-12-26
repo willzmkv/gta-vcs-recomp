@@ -79,6 +79,7 @@ namespace ps2_stubs
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <limits>
 #include <string>
@@ -95,6 +96,7 @@ namespace ps2_stubs
 #if defined(VCS_HAVE_VULKAN)
 #include "rhi/vulkan/vk_pipeline_cache.h"
 #include "rhi/vulkan/vk_used_pipelines.h"
+#include "platform/display_pace.h"
 #endif
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
@@ -2566,6 +2568,70 @@ namespace vcs
             }
             if (!usedOk)
                 ++fails;
+
+            // host frames in step with the display (platform/display_pace.h), against a display made up here: a frame is
+            // taken `takes` before a refresh, a newer one replaces one not taken yet, and what was shown is told 2 frames late
+            {
+                struct Result
+                {
+                    uint64_t uneven, moves;
+                    int64_t apart; // the frames' mean distance, ns
+                    bool variable;
+                };
+                const auto run = [](bool on, uint64_t refresh, double timerRate, uint64_t takes, uint64_t jitter, bool variable,
+                                    bool secretly = false) { // variable, and not said to be
+                    platform::DisplayPace pace;
+                    pace.setOn(on);
+                    const uint64_t period = static_cast<uint64_t>(1e9 / timerRate), start = 5'000'000'000u;
+                    std::deque<std::pair<uint64_t, uint64_t>> told; // queued, shown
+                    uint64_t next = start, random = 12345, lastSlot = 0, evenAt = 0, measured = 0;
+                    for (int frame = 0; frame < 6000; ++frame)
+                    {
+                        random = random * 6364136223846793005u + 1442695040888963407u;
+                        const uint64_t queued = next + 3'000'000u + (jitter ? (random >> 33) % jitter : 0u);
+                        const uint64_t slot = (queued + takes + refresh - 1u) / refresh;
+                        if (lastSlot && slot == lastSlot && !secretly)
+                            told.back().second = 0; // replaced before it was taken
+                        told.push_back({queued, secretly ? queued + takes : slot * refresh});
+                        lastSlot = slot;
+                        if (told.size() > 2u)
+                        {
+                            pace.frameShown(told.front().first, told.front().second, refresh, variable);
+                            told.pop_front();
+                        }
+                        if (frame == 3000) // the first half finds the point
+                            evenAt = pace.counts().uneven, measured = next;
+                        const uint64_t display = pace.next(next, period, queued);
+                        next = display ? display : next + period;
+                    }
+                    return Result{pace.counts().uneven - evenAt, pace.counts().moves, static_cast<int64_t>((next - measured) / 3000u), pace.variable()};
+                };
+                bool even = true, drifts = false;
+                for (const uint64_t takes : {500'000u, 3'000'000u, 5'000'000u, 7'000'000u, 9'000'000u, 12'000'000u})
+                    for (const double rate : {74.9, 75.0, 75.1, 75.6})
+                    {
+                        const Result r = run(true, 13'337'000u, rate, takes, 1'500'000u, false);
+                        even = even && r.uneven == 0u && std::abs(r.apart - 13'337'000) < 2'000;
+                        drifts = drifts || run(false, 13'337'000u, rate, takes, 1'500'000u, false).uneven > 10u;
+                    }
+                const Result half = run(true, 8'333'333u, 60.0, 4'000'000u, 1'000'000u, false); // 60 fps on 120 Hz: every second one
+                const Result other = run(true, 13'337'000u, 60.0, 4'000'000u, 0u, false);       // 60 fps on 75 Hz: the timer
+                const Result varies = run(true, 6'944'444u, 144.0, 0u, 0u, true);               // a variable refresh: the timer
+                const Result under = run(true, 13'337'000u, 72.0, 1'000'000u, 0u, false);        // a cap a little under the display's
+                const Result secret = run(true, 13'337'000u, 75.0, 1'000'000u, 8'000'000u, false, true); // variable, not said
+                const bool rates = std::abs(under.apart - 13'888'888) < 100 && secret.variable && !under.variable && !half.variable && half.uneven == 0u && std::abs(half.apart - 16'666'666) < 2'000 && std::abs(other.apart - 16'666'666) < 100 &&
+                                   std::abs(varies.apart - 6'944'444) < 100;
+                platform::DisplayPace quiet;
+                quiet.setOn(true);
+                quiet.frameShown(1'000'000'000u, 1'010'000'000u, 16'666'666u, false);
+                const bool stale = quiet.next(1'020'000'000u, 16'666'666u, 1'030'000'000u) != 0u &&
+                                   quiet.next(2'020'000'000u, 16'666'666u, 2'030'000'000u) == 0u;
+                const bool paceOk = even && drifts && rates && stale;
+                if (!paceOk)
+                    ++fails;
+                std::fprintf(stderr, "[selftest] %s display-pace (even=%d timer-drifts=%d rates=%d stale=%d)\n", paceOk ? "ok  " : "FAIL", even ? 1 : 0,
+                             drifts ? 1 : 0, rates ? 1 : 0, stale ? 1 : 0);
+            }
 
             const bool vkOk = pathOk && hdrValid && hdrRejectVendor && hdrRejectUuid && hdrRejectSmall &&
                               hdrRejectOversize && roundTripOk;

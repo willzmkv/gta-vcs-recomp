@@ -3407,6 +3407,7 @@ void PS2Runtime::run()
         static uint32_t unpacedStreak = 0u;
         bool hostTickedThisFrame = false;
         SpikeClock::time_point topTickAt{};
+        present::frameStart();  // [gta-recomp] AMD Anti-Lag 2 waits here, before the input is read
         platform::pumpEvents(); // [gta-recomp]
         const bool leadRan = platform::frameLeadRan();
         const bool frameSlept = platform::frameSlept();
@@ -3647,7 +3648,8 @@ void PS2Runtime::run()
         prevPresentThisTick = presentThisTick;
         const bool canOverlapBottom = !prePresentGuardOn || !hostTickedThisFrame ||
             (unpacedStreak >= 4u && std::chrono::duration<double, std::milli>(SpikeClock::now() - topTickAt).count() >= 4.0);
-        if (prePresentTickOn && g_hostPaced.load(std::memory_order_relaxed) && !leadRan && canOverlapBottom)
+        // (not with Anti-Lag 2: it would read the next frame's input before the wait that makes it recent)
+        if (prePresentTickOn && !present::antiLag() && g_hostPaced.load(std::memory_order_relaxed) && !leadRan && canOverlapBottom)
         {
             platform::pumpEvents(false);
             ps2HostTick(false, false);
