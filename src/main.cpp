@@ -912,8 +912,9 @@ namespace
         s.section = "Frame rate";
         s.label = "Follow the display";
         s.help = "Times frames by when the monitor really shows them, so that with a cap of Display refresh none is shown "
-                 "twice or skipped as the two clocks drift apart. Needs Vulkan and a driver and desktop that tell when "
-                 "frames are shown (Mesa's drivers on Linux); no effect elsewhere, nor with G-Sync / FreeSync active.";
+                 "twice or skipped as the two clocks drift apart; adds about 2 ms of input delay. Needs Vulkan and a driver "
+                 "and desktop that tell when frames are shown (Mesa's drivers on Linux); no effect elsewhere, nor with "
+                 "G-Sync / FreeSync active.";
         s.type = Type::Toggle;
         s.defaultValue = 1;
         s.env = "VCS_FOLLOW_DISPLAY";
