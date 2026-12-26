@@ -2006,3 +2006,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The approach and the list of what FSR needs (memory types, descriptor pools, the LUID, `gdi32.dll`'s card family) come from PengVIn
   (GPL-3.0), written anew in C++ here and credited in the source.
 - The Vulkan device features that FSR's shaders declare are now asked for on Linux as on Windows, where the card has them.
+
+## 2026-12-26 - Two of the game's limits give way to the port's larger traffic
+
+- A 21st vehicle model in use, and a full main heap, hung the game or destroyed the ped pool (game-internals.md 9e). Fixed where the
+  game decides, not by making traffic smaller: the model stays loaded beside the 20, and the heap's rescue looks no further than on
+  the PS2. `VCS_STREAM_LIMITS=0` gives the original behaviour back; `tools/limits_check.py` forces both cases.

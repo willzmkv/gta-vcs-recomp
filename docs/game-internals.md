@@ -2532,6 +2532,23 @@ game's own cars do that after 28); read with headless Ghidra (`tools/eedecomp.py
   Measured with `rig.py memstate` (Vice Point, 30 MB): the main heap's use drops from 24.2 to 18.6 MB (the 5.4 MB it
   no longer gives), the streaming heap holds ~6 MB (5.5 MB at the PS2's size); the game only keeps what it asks for, so
   more room shows as more car models in traffic (fewer repeats), not as more world detail - that is the areas (9f).
+- **The 20 vehicle models (2026-12-26).** CStreaming lists the loaded vehicle models in 20 slots: `streaming + 0x20` (-1:
+  free), the count at `+0x18`, how many it wants at `+0x1C` (12 in game), the next slot at `+0x70`. `FUN_003c8cd8(streaming,
+  id)` adds a model that has just been read: with the wanted number reached it first unloads one that no car uses
+  (`modelInfo + 0x1C` = 0) and no script keeps (entry flags `+0xD & 0x83`), else takes a free slot, else returns 0. Then
+  `FUN_003c7048` unloads the model and requests it again: inside `LOAD_ALL_MODELS_NOW` / `LOAD_SCENE` for ever (the "after 28
+  cars" above, 11e), otherwise every frame. Each turn also leaves the model's four wheels (`FUN_00395948`, 0x40-byte elements
+  with the callback `0x36DB80`) in the main heap, since `FUN_003c8618` frees them only for a model marked as loaded: a
+  soak's dump had ~9,500 of them and a full heap. The port has 140 cars, so 20 models in use happen. Now such a model
+  goes on the list of all other loaded models (`streaming + 0xCC`, where `FUN_003c9f10` unloads it when unused)
+  (`vehicleModelLoaded`, src/game/vcs_memory.cpp).
+- **The main heap's rescue frees the ped pool (2026-12-26).** `FUN_0021c468` calls `FUN_00471788(pool, i)` (peds, return
+  `0x21C4D8`) and `FUN_004717d0(pool, i)` (cars, return `0x21C548`) with its counter `i` where a handle (slot << 8 | flag byte)
+  belongs: only slot 0 can match, when its flag byte is `i`. A free slot's byte has bit 7. The PS2's 70 peds and 40 cars never
+  count to 128, the port's 240 and 140 do: the dead ped of slot 0 was deleted again, and its destructor (by then the base
+  class's, vtable `0x491680`) gave the pool's own address back to the heap. The crash comes later, as a call through 0 (`$ra`
+  `0x1935C8`, `0x124754`). In the port both return 0 there for a counter from 128 on. The log says `[memory] the main heap is
+  full` (8 times at most). Check: `tools/limits_check.py`.
 
 ### 9f. The world's streamed areas (2026-11-03)
 
