@@ -61,6 +61,7 @@
 #include "mods/vcs_textmod.h"
 #include "game/vcs_world_detail.h"
 #include "platform/env_file.h"
+#include "platform/large_code.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
 #include "render/upscaler.h"
@@ -1185,6 +1186,7 @@ int main(int argc, char *argv[])
                 std::fprintf(stderr, "%s\n", l.c_str());
         }
         vcs::diag::applySafeMode(exeDirectory());
+        platform::useLargeCodePages(); // (before the threads)
         // the hardware (D3D11) renderer unless PS2X_GS says otherwise: the runtime's own default is the software GS
         // (~5 fps), which only tools/run.py and the test tools used to override - vcs.exe started on its own got it
         if (const char *gs = std::getenv("PS2X_GS"); !gs || !*gs)

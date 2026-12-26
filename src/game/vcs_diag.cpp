@@ -12,6 +12,8 @@
 #include "runtime/ps2_control.h"
 #include "util/env.h"
 
+#include "platform/thread_role.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -103,6 +105,7 @@ namespace vcs::diag
 
         void logWriterMain()
         {
+            platform::setThreadRole(platform::ThreadRole::Background);
             std::ofstream out(g_logFile, std::ios::binary | std::ios::app);
             if (!out)
                 return;

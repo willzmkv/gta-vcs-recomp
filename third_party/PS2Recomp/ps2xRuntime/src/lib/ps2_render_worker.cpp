@@ -1,6 +1,7 @@
 // [gta-recomp] The render submission worker: see runtime/ps2_render_worker.h.
 #include "runtime/ps2_render_worker.h"
 #include "runtime/ps2_perf.h"
+#include "platform/thread_role.h" // [gta-recomp]
 #include "ThreadNaming.h"
 
 #include <atomic>
@@ -153,6 +154,7 @@ namespace ps2_render_worker
         void gsRun()
         {
             ThreadNaming::SetCurrentThreadName("GsStage");
+            platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp]
             t_onWorker = true;
             t_onGsStage = true;
             GsStage &g = gsState();
@@ -269,6 +271,7 @@ namespace ps2_render_worker
         void run()
         {
             ThreadNaming::SetCurrentThreadName("RenderWorker");
+            platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp]
             t_onWorker = true;
             State &s = state();
             std::unique_lock<std::mutex> lock(s.mutex);

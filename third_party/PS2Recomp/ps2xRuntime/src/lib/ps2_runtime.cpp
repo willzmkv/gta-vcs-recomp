@@ -19,6 +19,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "render/presenter.h"
+#include "platform/thread_role.h" // [gta-recomp]
 #include "rhi/rhi.h" // [gta-recomp] backendName
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -3321,6 +3322,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp]
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -3339,6 +3341,7 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp] (last: threads made by this one start with its nice value)
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {

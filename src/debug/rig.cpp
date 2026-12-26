@@ -6,6 +6,8 @@
 #include "game/vcs_stream.h"
 #include "game/vcs_trainer.h"
 
+#include "platform/large_code.h"
+#include "platform/thread_role.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_control.h"
 #include "runtime/gs/gs_hw.h" // gsdraws
@@ -718,6 +720,21 @@ namespace vcs::rig
             runOnGameThread([spec, reply](uint8_t *, R5900Context *, PS2Runtime *) {
                 reply(vcs::armWatch(spec.c_str()) ? "ok" : "error usage: watch <lo>,<hi>[,<value>[,<mask>]] (hex)");
             });
+        });
+        // largecode 0|1 -> ok: the program's code in 4 KB / 2 MB pages from now on (platform/large_code.h; Linux)
+        ps2control::addCommand("largecode", [](const std::string &args, ps2control::Reply reply) {
+            if (args != "0" && args != "1")
+                return reply("error usage: largecode 0|1");
+            platform::setLargeCodePages(args == "1");
+            reply("ok");
+        });
+        // threads usual|priority|pin -> ok: the frame's threads as the system has them, before other programs, or also
+        // each on a core of its own from now on (platform/thread_role.h)
+        ps2control::addCommand("threads", [](const std::string &args, ps2control::Reply reply) {
+            if (args != "usual" && args != "priority" && args != "pin")
+                return reply("error usage: threads usual|priority|pin");
+            platform::applyThreadRoles(args != "usual", args == "pin");
+            reply("ok");
         });
         // gsdraws [reset] -> ok <the draws still made from GS primitives, by kind, per frame since the last reset>
         // (gsHwDrawSourceReport; lines joined by " ;; "). The first call starts the table.
