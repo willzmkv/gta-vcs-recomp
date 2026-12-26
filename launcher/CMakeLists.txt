@@ -167,11 +167,11 @@ else()
             VERBATIM)
     endforeach()
 
-    # the X11 window icon, drawn by make_icon.py (Wayland's comes from the .desktop entry: the app id)
+    # the window's icon on X11 and Wayland: launcher.ico's, as the Windows launcher shows (make_icon.py --header)
     add_custom_command(
         OUTPUT "${VCS_LAUNCHER_SHADERS}/launcher_icon.h"
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" --header "${VCS_LAUNCHER_SHADERS}/launcher_icon.h"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" "${CMAKE_CURRENT_SOURCE_DIR}/launcher.ico"
         COMMENT "make_icon.py --header"
         VERBATIM)
 

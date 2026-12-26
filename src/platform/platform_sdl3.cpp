@@ -25,10 +25,44 @@
 #include <thread>
 #include <vector>
 
+#ifdef VCS_HAVE_WINDOW_ICON
+#include "vcs_icon.h" // launcher/make_icon.py --header of src/vcs.ico
+#endif
+
 namespace platform
 {
     namespace
     {
+#ifdef VCS_HAVE_WINDOW_ICON
+        // The window's icon where the program file has none to give it (Linux): vcs.ico's, as Windows shows vcs.exe's.
+        // X11 takes it as _NET_WM_ICON, Wayland through xdg-toplevel-icon (KDE, GNOME 49 on); elsewhere it stays generic.
+        void setWindowIcon(SDL_Window *window)
+        {
+            SDL_Surface *icon = nullptr; // the largest, the smaller ones its alternates
+            for (size_t at = 0; at + 2 < std::size(g_vcs_icon);)
+            {
+                const int w = static_cast<int>(g_vcs_icon[at]), h = static_cast<int>(g_vcs_icon[at + 1]);
+                SDL_Surface *s = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
+                if (!s)
+                    break;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(s->pixels) + y * s->pitch)[x] =
+                            static_cast<uint32_t>(g_vcs_icon[at + 2 + static_cast<size_t>(y) * w + x]);
+                if (icon)
+                {
+                    SDL_AddSurfaceAlternateImage(s, icon);
+                    SDL_DestroySurface(icon); // (the alternate holds its own reference)
+                }
+                icon = s;
+                at += 2 + static_cast<size_t>(w) * h;
+            }
+            if (icon && !SDL_SetWindowIcon(window, icon))
+                std::fprintf(stderr, "[platform] no window icon: %s\n", SDL_GetError());
+            SDL_DestroySurface(icon);
+        }
+#endif
+
         SDL_Window *g_window = nullptr;
         bool g_quit = false;
         bool g_imgui = false;
@@ -435,6 +469,9 @@ namespace platform
             std::fprintf(stderr, "[platform] SDL_CreateWindow: %s\n", SDL_GetError());
             return false;
         }
+#ifdef VCS_HAVE_WINDOW_ICON
+        setWindowIcon(g_window);
+#endif
         g_hiddenWindow = desc.hidden;
         if (!desc.hidden)
         {

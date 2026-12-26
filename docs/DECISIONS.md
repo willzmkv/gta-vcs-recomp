@@ -2019,3 +2019,12 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   picture, and each has a switch (PROGRESS.md).
 - Off: AMD Anti-Lag 2 (it trades a little frame rate for less delay: the player's choice), threads on fixed cores (3-5 % slower)
   and code in 2 MB pages (no gain). The last two stay as switches for other processors.
+
+## 2026-12-26 - The Linux windows show the Windows programs' icon
+
+- The user asked for it, which settles what the 0.2.5 entry left open. The game's window had no icon on Linux, and the launcher's
+  showed `make_icon.py`'s drawing (the sun behind the towers) while the .ico files have held the cover artwork since the launcher's
+  1.0.0. `make_icon.py --header` now reads the .ico the Windows program carries, so the two cannot drift apart again.
+- X11 takes the pixels as `_NET_WM_ICON`, Wayland through xdg-toplevel-icon where the compositor has it (KDE does). A Linux program
+  file cannot carry an icon of its own: the file manager shows one only for the shortcut the launcher makes.
+- `make_icon.py` without `--header` still draws the old icons and would replace the artwork; its help says so.

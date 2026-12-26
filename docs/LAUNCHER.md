@@ -146,7 +146,8 @@ motion is (2026-11-01, the user's "rethink everything"; before, a sidebar of pag
   drawn for itself: 16 and 20 px only the sun, its stripes and the sea; towers from 24 px; up to 64 px every edge and
   stripe on whole pixels; lit windows and stars only at 256. The same script draws vcs.exe's icon (`src/vcs.ico`): the
   scene by day - a white sky, an orange-to-pink sun, rose towers, no stars - so the game and the launcher don't look
-  alike in Explorer or on the taskbar.
+  alike in Explorer or on the taskbar. Since 1.0.0 both .ico files hold the cover artwork instead of these drawings, and
+  the Linux windows (the game's too) take their icon from the .ico files (`make_icon.py --header`).
 - The first frame: the last doctor answer (`build/launcher_state.json`) gives the right mode at once; while this run's
   check is out, only "fine" is believed (anything else shows as checking) and the big button waits.
 
