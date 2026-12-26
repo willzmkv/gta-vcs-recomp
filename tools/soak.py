@@ -16,31 +16,25 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import memcheck  # noqa: E402
 import rig  # noqa: E402
+import spots  # noqa: E402
 
 ROOT = rig.ROOT
 SPOTS = [(-600.0, 600.0), (325.0, 425.0), (75.0, 175.0), (-1175.0, -325.0), (575.0, -75.0), (-1425.0, -825.0)]
 
 
-def game_pid(runner_pid):
-    """vcs.exe started by run.py (the rig's process)."""
-    out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                          "(Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | Where-Object Name -eq 'vcs.exe')"
-                          ".ProcessId" % runner_pid], capture_output=True, text=True).stdout.strip()
-    return int(out.split()[0]) if out else None
-
-
 def memory_mb(pid):
-    """(private bytes, working set) in MB"""
-    out = subprocess.run(["powershell", "-NoProfile", "-Command",
-                          "$p = Get-Process -Id %d -ErrorAction SilentlyContinue; if ($p) { \"$($p.PrivateMemorySize64) "
-                          "$($p.WorkingSet64)\" }" % pid], capture_output=True, text=True).stdout.split()
-    return (int(out[0]) / 2**20, int(out[1]) / 2**20) if len(out) == 2 else (None, None)
+    """(private, working set) in MB: private bytes on Windows, RssAnon on Linux (VmData counts the guest arena's whole
+    reservation)"""
+    m = memcheck.memory(pid)
+    if not m:
+        return None, None
+    return (m[0] if os.name == "nt" else m[2]), m[1]
 
 
 def main():
@@ -54,7 +48,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     g = rig.Game.start(save=rig.default_save(), name="soak",
                        seconds=a.hours * 3600 + 600, data_dir=os.path.join(out, "data"), port=a.port)
-    pid = game_pid(g.proc.pid)
+    pid = memcheck.game_pid(g.proc.pid)
     rows, events = [], []
     t0 = time.time()
     f = open(os.path.join(out, "soak.csv"), "w", newline="")
@@ -62,6 +56,7 @@ def main():
     w.writerow(["t_s", "frames", "frame_ms", "private_mb", "working_mb", "x", "y", "z", "spot", "class"])
     try:
         g.wait_ingame()
+        spots.wait_after_load()  # the save house's warp took the player out of the first leg's car
         g.invincible(True)
         g.prime()
         leg, last_frames, next_leg = -1, None, 0.0
@@ -105,7 +100,10 @@ def main():
             moved = abs(px - prev[0]) + abs(py - prev[1]) if cls == "ok" else 99.0
             prev = (px, py)
             still = still + 1 if moved < 5.0 else 0
-            if still >= 2 and retries < 2 and cls == "ok":
+            if still >= 2 and retries >= 2 and cls == "ok":  # nothing drives off here: on to the next spot
+                events.append((round(now), "leg %d: no car got going, next spot" % leg))
+                next_leg = now
+            elif still >= 2 and cls == "ok":
                 retries += 1
                 still = 0
                 try:  # a few metres on: the spawn spot (4 m beside the player) may be against a pole or a parked car
@@ -127,8 +125,8 @@ def main():
     finally:
         g.quit()
         f.close()
-        # the next soak reuses build/run/soak.log: keep this run's next to its numbers
-        log = os.path.join(ROOT, "build", "run", "soak.log")
+        # the next soak reuses the build folder's run/soak.log: keep this run's next to its numbers
+        log = g.log_path
         if os.path.exists(log):
             shutil.copyfile(log, os.path.join(out, "soak.log"))
     # memory trend after warm-up (20 min): least squares MB/h on private bytes

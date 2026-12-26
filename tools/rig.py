@@ -134,7 +134,7 @@ class Game:
     def start(cls, save=None, name="rig", seconds=3600, env=None, data_dir=None, port=None):
         """port: a control port of its own, so several games can run side by side (each with its own card)."""
         port = port or gamectl.DEFAULT_PORT
-        data = data_dir or os.path.join(ROOT, "build", "rig", "data" if port == gamectl.DEFAULT_PORT else "data%d" % port)
+        data = data_dir or os.path.join(ROOT, "build", "rig", "data" if port == 47615 else "data%d" % port)
         slot = slots.acquire("game", quiet=True)
         try:
             if save:
