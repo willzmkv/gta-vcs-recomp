@@ -1754,6 +1754,14 @@ namespace rhi
                         vkDeviceWaitIdle(m_core->device);
                     }))
                     return false;
+                // AMD's library keeps the views of its last three upscales and destroys older ones. With two frames in
+                // flight that is enough for one upscale a frame; a second one in the same frame (several game frames
+                // drawn before a present) waits for the first.
+                if (m_upscales++)
+                {
+                    flushAndWait();
+                    m_upscales = 1;
+                }
                 VkTexture *in[3] = {static_cast<VkTexture *>(d.color), static_cast<VkTexture *>(d.depth), static_cast<VkTexture *>(d.motion)};
                 auto &out = *static_cast<VkTexture *>(d.output);
                 auto native = [](const VkTexture &t, uint32_t state) {
@@ -3088,6 +3096,7 @@ namespace rhi
             {
                 m_core->owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
                 m_core->frame = (m_core->frame + 1) % kFrames;
+                m_upscales = 0;
                 FrameSlot &f = frame();
                 if (f.submitted)
                 {
@@ -4703,6 +4712,7 @@ namespace rhi
             uint64_t m_frameSerial = 0;
             VkCommandBuffer m_cmd = VK_NULL_HANDLE, m_init = VK_NULL_HANDLE;
             VkDeviceContext m_fsrDevice{};
+            uint32_t m_upscales = 0; // recorded in this frame (temporalUpscale)
             ffxCreateBackendVKDesc m_fsrBackend{};
 #ifdef RHI_HAVE_PE_LOADER // AMD's loader only finds the upscaler among the DLLs beside it: here there is one
             fsr::Upscaler m_fsr{L"amd_fidelityfx_upscaler_vk.dll", &m_fsrDevice, &m_fsrBackend.header, &fsrvk::import};

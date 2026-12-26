@@ -843,7 +843,8 @@ pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temp
   `src/rhi/vulkan/fsr_vulkan.cpp` hands it Vulkan. What it needed beyond that: descriptor pools capped at 32 sets, the
   second memory type of a resizable-BAR card hidden, and for 4.1 on RX 6000 / 7000 a LUID and the card's family through
   `gdi32.dll`'s `D3DKMT` calls (read from the amdgpu driver; without them only 3.1 is offered). An exception or abort in the
-  DLL leaves the call and turns the upscaler off. RX 7700 XT, RADV 26.3.3: versions 4.1.2, 3.1.6, 2.3.4; `fsr_check.py`
+  DLL leaves the call and turns the upscaler off. The library destroys the views of an upscale three upscales later: a second one in
+  the same frame waits for the first (`temporalUpscale` in `rhi_vulkan.cpp`, Windows too). RX 7700 XT, RADV 26.3.3: versions 4.1.2, 3.1.6, 2.3.4; `fsr_check.py`
   passes with both; 4.1's first use compiles its shaders (2.6 s, once). With Vulkan validation what remains are messages
   about AMD's own shaders (three components written to a four-component image, `OpImageWrite-08795`; image format
   warnings). Not checked: other cards and drivers (NVK, ANV, NVIDIA's), 4.1 on RX 9000.
