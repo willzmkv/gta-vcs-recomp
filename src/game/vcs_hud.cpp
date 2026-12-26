@@ -54,6 +54,7 @@ namespace vcs
         constexpr uint32_t kHudDraw = 0x0031C628u;           // CHud::Draw
         constexpr uint32_t kHudAfterFade = 0x0031CA80u;      // CHud::DrawAfterFade (subtitles, mission titles over fades)
         constexpr uint32_t kHudZ = 0x00FFFFFEu;              // the HUD's Im2D z (the far plane)
+        constexpr uint32_t kPacketEnd = 0x00520FA8u;         // the display list's write pointer (FUN_002FB690)
         constexpr uint32_t kRenderStateSet = 0x00175198u;    // RwRenderStateSet(state, value); 6 = rwRENDERSTATEZTESTENABLE
 
         PS2Runtime::RecompiledFunction g_origRender = nullptr, g_origRenderIndexed = nullptr, g_origHudDraw = nullptr,
@@ -453,11 +454,120 @@ namespace vcs
             }
         }
 
+        // The radar's map and blips in sixteenths of a pixel (docs/game-internals.md 6f). The game works out where they go
+        // in floats (FUN_00114758) and Im2D keeps whole pixels of 640x448, each corner cut on its own: while the map turned
+        // and slid under the player its tiles stepped a PS2 pixel at a time (four or more screen pixels) and changed shape.
+        // The corners' floats are known where the vertices are written; the packet Im2D has just written gets them.
+        // VCS_RADAR_EXACT=0: whole pixels, as the PS2.
+        bool g_radarExact = false;
+        PS2Runtime::RecompiledFunction g_origSpriteRect = nullptr, g_origSpriteQuad = nullptr;
+        constexpr uint32_t kSpriteRect = 0x003E0198u; // (float rect[4], four colours, scale to 640x448): the four vertices
+        constexpr uint32_t kSpriteQuad = 0x003E0368u; // the same from four corners in f12..f19, scaled already
+        constexpr uint32_t kTileReturn = 0x00117620u; // FUN_001171A8, a map tile: its corners at sp + 0x80
+        constexpr uint32_t kSpriteReturns[] = {0x003E0018u, 0x003DFF64u, 0x003E0094u, 0x003E0164u}; // CSprite2d's draws
+        constexpr uint32_t kRadarCode = 0x00110000u, kRadarCodeEnd = 0x00118000u; // CRadar: the blips' callers (not the disc's)
+        struct SpriteCorners
+        {
+            bool set = false;
+            float xy[8];
+        } g_sprite; // game thread: of the last sprite written on the radar
+
+        PS2_GUEST_CC void spriteRect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_sprite.set = false;
+            const uint32_t at = GPR_U32(ctx, 4) & PS2_RAM_MASK;
+            if (g_inRadar && at + 16u <= PS2_RAM_SIZE)
+            {
+                float r[4], scale[2] = {1.0f, 1.0f};
+                std::memcpy(r, rdram + at, sizeof(r));
+                if (GPR_U32(ctx, 9))
+                    std::memcpy(scale, rdram + 0x0048A0D8u, sizeof(scale));
+                const float x0 = r[0] * scale[0], x1 = r[2] * scale[0], top = r[3] * scale[1], low = r[1] * scale[1];
+                g_sprite = {true, {x0, top, x1, top, x1, low, x0, low}};
+            }
+            g_origSpriteRect(rdram, ctx, runtime);
+        }
+
+        PS2_GUEST_CC void spriteQuad(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_sprite.set = g_inRadar;
+            if (g_inRadar)
+            {
+                constexpr int kFirst[4] = {16, 18, 14, 12}; // the vertices' order
+                for (int i = 0; i < 4; ++i)
+                {
+                    g_sprite.xy[2 * i] = ctx->f[kFirst[i]];
+                    g_sprite.xy[2 * i + 1] = ctx->f[kFirst[i] + 1];
+                }
+            }
+            g_origSpriteQuad(rdram, ctx, runtime);
+        }
+
+        // The corners of the primitive about to be drawn, when it is the radar's and they are the vertices' own
+        bool radarCorners(const uint8_t *rdram, R5900Context *ctx, float *xy)
+        {
+            const uint32_t ra = GPR_U32(ctx, 31), verts = GPR_U32(ctx, 5) & PS2_RAM_MASK;
+            if (GPR_U32(ctx, 4) != 5u || GPR_U32(ctx, 6) != 4u || verts + 64u > PS2_RAM_SIZE)
+                return false;
+            const bool sprite = g_sprite.set;
+            g_sprite.set = false;
+            const char *what = "tile";
+            if (ra == kTileReturn)
+            {
+                const uint32_t at = (GPR_U32(ctx, 29) & PS2_RAM_MASK) + 0x80u;
+                if (at + 32u > PS2_RAM_SIZE)
+                    return false;
+                std::memcpy(xy, rdram + at, 32);
+            }
+            else
+            {
+                const uint32_t caller = guestCaller(rdram, ctx, 8u);
+                if (!sprite || caller < kRadarCode || caller >= kRadarCodeEnd ||
+                    std::find(std::begin(kSpriteReturns), std::end(kSpriteReturns), ra) == std::end(kSpriteReturns))
+                    return false;
+                std::memcpy(xy, g_sprite.xy, 32);
+                what = "blip";
+            }
+            int16_t whole[8];
+            bool same = true;
+            for (int i = 0; i < 4; ++i)
+                std::memcpy(whole + 2 * i, rdram + verts + i * 16u + 8u, 4);
+            for (int i = 0; i < 8; ++i)
+                same = same && std::fabs(xy[i]) < 1500.0f && std::fabs(xy[i] - static_cast<float>(whole[i])) < 1.01f;
+            static int traceLeft = std::getenv("VCS_TRACE_RADAR") ? std::atoi(std::getenv("VCS_TRACE_RADAR")) : 0;
+            if (traceLeft > 0)
+            {
+                --traceLeft;
+                std::fprintf(stderr, "[radar] %u %s %06x whole %d,%d %d,%d %d,%d %d,%d exact %.4f,%.4f %.4f,%.4f %.4f,%.4f %.4f,%.4f%s\n",
+                             g_hudDraws.load(std::memory_order_relaxed), what, ra, whole[0], whole[1], whole[2], whole[3], whole[4],
+                             whole[5], whole[6], whole[7], xy[0], xy[1], xy[2], xy[3], xy[4], xy[5], xy[6], xy[7],
+                             same ? "" : " DIFFERENT");
+            }
+            return same;
+        }
+
         PS2_GUEST_CC void im2dRender(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             trace(rdram, ctx, false);
             capture(rdram, ctx);
             toHudPlane(rdram, ctx);
+            float xy[8];
+            if (g_radarExact && g_inRadar && radarCorners(rdram, ctx, xy))
+            {
+                // a leaf that writes one packet (as drawHudStrips calls it), returning where it would: cut short, it goes on
+                // without us and the primitive keeps its whole pixels
+                vcs_hook::CheckpointDefer defer;
+                const uint32_t ra = GPR_U32(ctx, 31);
+                if (vcs_hook::callGuest(g_origRender, kIm2DRender, ra, rdram, ctx, runtime))
+                {
+                    uint32_t end;
+                    std::memcpy(&end, rdram + kPacketEnd, 4);
+                    if (!placeExact(rdram, end & PS2_RAM_MASK, xy, 4u, g_edges.load(std::memory_order_relaxed) ? GSHwAnchorLeft : GSHwAnchorCentre) &&
+                        std::getenv("VCS_TRACE_RADAR"))
+                        std::fprintf(stderr, "[radar] a packet not placed\n");
+                }
+                return;
+            }
             g_origRender(rdram, ctx, runtime);
         }
 
@@ -619,10 +729,35 @@ namespace vcs
             resolveAnchors(); // the display list goes to the GS from here on
     }
 
+    // The Im2D packet that ends at `end` (FUN_002FB690: CNT + DIRECT, a GIFtag, then ST + Q, RGBAQ, XYZ2 a vertex): its
+    // vertices at `xy`, kept to sixteenths, and in Q the mark that keeps them so in the HUD layer and names their anchor
+    bool placeExact(uint8_t *rdram, uint32_t end, const float *xy, uint32_t n, uint8_t anchor)
+    {
+        const uint32_t bytes = (2u + 3u * n) * 16u, at = end - bytes;
+        uint32_t tag[5];
+        if (end < bytes || end > PS2_RAM_SIZE)
+            return false;
+        std::memcpy(tag, rdram + at, sizeof(tag));
+        if (tag[0] != (0x10000000u | (3u * n + 1u)) || tag[3] != (0x50000000u | (3u * n + 1u)) || tag[4] != (0x8000u | n))
+            return false;
+        const float mark = kGSHwExactMark + static_cast<float>(anchor);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            float stq[3];
+            std::memcpy(stq, rdram + at + 32u + i * 48u, sizeof(stq));
+            const float marked[3] = {stq[0] * mark, stq[1] * mark, mark};
+            const int32_t at16[2] = {static_cast<int32_t>(std::lround(xy[2 * i] * 16.0f)) + 0x6C0 * 16 - 8,
+                                     static_cast<int32_t>(std::lround(xy[2 * i + 1] * 16.0f)) + 0x720 * 16 - 8};
+            std::memcpy(rdram + at + 32u + i * 48u, marked, sizeof(marked));
+            std::memcpy(rdram + at + 64u + i * 48u, at16, sizeof(at16));
+        }
+        return true;
+    }
+
     void drawHudStrips(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const std::vector<std::vector<HudVertex>> &strips, bool menu)
     {
         constexpr uint32_t kVertices = 0x00062000u, kMost = 240u; // guest scratch (0x60000.. aim, prompts; 0x64000.. fonts)
-        constexpr uint32_t kReturn = 0x0000FFF0u, kPacketEnd = 0x00520FA8u;
+        constexpr uint32_t kReturn = 0x0000FFF0u;
         if (!g_origRender || !g_origRenderStateSet)
             return;
         vcs_hook::CheckpointDefer defer;
@@ -744,6 +879,10 @@ namespace vcs
             {
                 runtime.replaceFunction(kRadarDraw, &radarDraw);
                 runtime.replaceFunction(kFontRender, &fontRender);
+                const char *exact = std::getenv("VCS_RADAR_EXACT");
+                g_radarExact = !(exact && exact[0] == '0') &&
+                               vcs_hook::replace(runtime, kSpriteRect, &spriteRect, g_origSpriteRect, "hud") &&
+                               vcs_hook::replace(runtime, kSpriteQuad, &spriteQuad, g_origSpriteQuad, "hud");
                 for (int i = 0; i < 3; ++i)
                     runtime.replaceFunction(kAfterRadar[i], after[i]);
             }

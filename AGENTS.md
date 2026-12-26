@@ -147,6 +147,7 @@ python tools/menu_art.py [ISO] [--dump DIR]                   # the global menu'
                                                               # (tools/vectorise.py; the build runs it, never committed)
 python tools/menu_map.py [ISO] [--force]                      # its map and icons: a pack's among the mods, else assets/map (the
                                                               # owner's HD HUD), else the disc's, into menu_art/ (the build runs it)
+python tools/radar_check.py [OUT]                             # the radar's map and blips move as the game asks, not by whole PS2 pixels
 python tools/gps_check.py [OUT] [--rhi vulkan]                # the GPS route: to a destination, to a mission's mark, off the way
 python tools/gmenu_check.py [OUT] [--boot]                    # the global menu (src/menu): every page, keys, a setting changed,
                                                               # on D3D12, Vulkan and D3D11 side by side

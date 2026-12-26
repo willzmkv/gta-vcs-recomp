@@ -7253,6 +7253,21 @@ namespace
         void recordPrimitive(HwState s, HwVertex *out, uint32_t n, const GSPrimitiveBatch *batch, float ofx, float ofy,
                              uint32_t source, bool bookkeeping)
         {
+            // [gta-recomp] kGSHwExactMark in Q (the radar's map and blips): the anchor, then the coordinates as they were
+            bool exactQ = false;
+            uint8_t exactAnchor = GSHwAnchorNone;
+            if (n && out[0].q >= kGSHwExactMark && !s.fst && gsDrawSourcePath(source) == 2u &&
+                std::all_of(out, out + n, [&](const HwVertex &v) { return v.q == out[0].q; }) && out[0].q < kGSHwExactMark + 256.0f)
+            {
+                exactQ = true;
+                exactAnchor = static_cast<uint8_t>(out[0].q - kGSHwExactMark);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    out[i].s /= out[i].q;
+                    out[i].t /= out[i].q;
+                    out[i].q = 1.0f;
+                }
+            }
             // [gta-recomp] Sub-pixel 2D: RenderWare's Im2D takes whole PS2 pixels, so a small sprite steps a PS2 pixel at a
             // time - several screen pixels at a higher internal resolution (the far lamp coronas wandering as the camera
             // moved; src/game/vcs_world_hd_coronas.cpp). A vertex that carries its fraction (1/16 pixel) in the low bits
@@ -7326,8 +7341,8 @@ namespace
             const float squeeze = g_hudSqueeze.load(std::memory_order_relaxed);
             const GSHwAnchorFn classify = g_hudClassifier.load(std::memory_order_relaxed);
             bool hud = false; // a HUD primitive for the native layer
-            const bool exact = !s.tme && n && gsDrawSourcePath(source) == 2u && // [gta-recomp] kGSHwExactMark
-                               std::all_of(out, out + n, [](const HwVertex &v) { return v.s == kGSHwExactMark; });
+            const bool exact = exactQ || (!s.tme && n && gsDrawSourcePath(source) == 2u && // [gta-recomp] kGSHwExactMark
+                                          std::all_of(out, out + n, [](const HwVertex &v) { return v.s == kGSHwExactMark; }));
             float hudPivot = 0.0f, hudSqueeze = 1.0f; // its squeeze, applied in the layer (DrawCmd::hudSqueeze)
             // the classifier also names menus in frames without 3D (the pause menu); the squeeze is for 3D frames only.
             // [gta-recomp] A HUD layer draw records its squeeze in any widescreen frame and the layer applies it when the
@@ -7348,7 +7363,7 @@ namespace
                         xy[2 * i] = batch->vertices[i].x - ofx;
                         xy[2 * i + 1] = batch->vertices[i].y - ofy;
                     }
-                    anchor = exact ? static_cast<uint8_t>(out[0].t) : classify(xy, count);
+                    anchor = exactQ ? exactAnchor : exact ? static_cast<uint8_t>(out[0].t) : classify(xy, count);
                     if (anchor & GSHwAnchorMenu) // [gta-recomp] the game's menu: the frame may switch to 4:3 at once
                     {
                         m_frame->menu = true;

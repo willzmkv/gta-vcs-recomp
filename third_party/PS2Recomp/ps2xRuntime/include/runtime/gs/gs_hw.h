@@ -84,6 +84,8 @@ void gsHwSetHudClassifier(GSHwAnchorFn fn);
 // [gta-recomp] An untextured 2D primitive with this S in every vertex (T: its anchor, with GSHwAnchorMenu) is the host's own
 // line on the HUD (vcs_hud.cpp's drawHudStrips): not classified, and not moved to whole PS2 pixels in the HUD layer.
 constexpr float kGSHwExactMark = 4096.0f;
+// The game's own 2D primitive (textured or not) placed in sixteenths of a pixel (vcs_hud.cpp's radar): Q is this mark + its
+// anchor in every vertex, S and T multiplied by the same Q. The renderer divides it out first; from there on as above.
 
 // [gta-recomp] Button prompt glyphs (src/game/vcs_prompts.cpp): a 2D primitive the game drew as a button glyph is drawn
 // from a host-made glyph atlas instead of the game's texture. The classifier gets the primitive's vertices (x, y pairs in

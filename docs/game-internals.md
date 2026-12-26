@@ -4580,6 +4580,21 @@ water nodes were found by olaftnt (gothamor/gta-vcs-recomp, PR 183); the lanes w
 
 Check: `tools/gps_check.py`.
 
+### The radar's map and blips in sixteenths of a pixel (2026-12-26, the player's report: the minimap trembles by small pixels)
+
+- `FUN_001178F8` draws the map: the scissor, then up to four tiles (`FUN_001171A8(radar, column, row)`). A tile's four corners are
+  floats at `sp + 0x80`, cut to sixteenths by the game itself; `FUN_003E0720` then writes them as Im2D vertices, whole pixels of
+  640x448, each corner cut on its own (return address `0x117620`). So the tiles stepped a PS2 pixel at a time and changed shape while
+  the map turned and slid - the Moon's fault (6f).
+- The blips (`FUN_001112C0`, `FUN_00111C30`, the player's arrow `FUN_00116E08`) are CSprite2d draws: `FUN_003E0198(rect, colours,
+  scale)` or `FUN_003E0368(four corners in f12..f19)` write the vertices, then Im2D is called with the return addresses `0x3E0018`,
+  `0x3DFF64`, `0x3E0094` or `0x3E0164`. The caller's own return address, at `sp + 8`, is in CRadar's code (`0x110000..0x118000`) for a
+  blip and not for the radar's disc, which stands still and keeps its whole pixels.
+- `vcs_hud.cpp` keeps the floats (`radarCorners`, compared with the vertices first) and rewrites the packet Im2D has just written
+  (`placeExact`). Q carries the mark and the anchor (`kGSHwExactMark` in gs_hw.h), as S and T are the map's texture coordinates.
+- Measured by `tools/radar_check.py` over a drive (3,044 frames): a map corner's step was up to 0.94 PS2 pixels away from the one the
+  game asked for (RMS 0.30), now 0; a blip's up to 1.00 (RMS 0.09), now 0.06 at most (the rounding to a sixteenth).
+
 ## 13. Open questions / next research targets
 
 - Main loop, frame limiter, CTimer (section 4) - milestone 4 (60 fps).

@@ -23,5 +23,7 @@ namespace vcs
         uint8_t r, g, b, a; // a: 255 opaque
     };
     void drawHudStrips(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const std::vector<std::vector<HudVertex>> &strips, bool menu);
+    // An Im2D packet's vertices moved to `xy` (pixels of 640x448, kept to sixteenths), marked for the renderer (kGSHwExactMark)
+    bool placeExact(uint8_t *rdram, uint32_t end, const float *xy, uint32_t n, uint8_t anchor);
     uint32_t hudDrawCount(); // CHud::Draw calls drawn so far (the trainer's Hide HUD skips them)
 }

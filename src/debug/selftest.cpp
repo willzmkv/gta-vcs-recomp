@@ -9,6 +9,7 @@
 #include "game/vcs_bugshot.h"
 #include "game/vcs_diag.h"
 #include "game/vcs_display.h"
+#include "game/vcs_hud.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_guest.h"
 #include "game/vcs_hle_untimed.h"
@@ -476,6 +477,39 @@ namespace vcs
                 }
                 std::fprintf(stderr, "[selftest] %s the Moon's corners (%u places wrong)\n", bad ? "FAIL" : "ok  ", bad);
                 if (bad)
+                    ++fails;
+            }
+
+            // 1d. The radar's packets: the vertices at their places to a sixteenth, the texture's coordinates kept through Q,
+            // the anchor in the mark - and a packet that is not the expected one left alone.
+            {
+                std::vector<uint8_t> ram(4096u, 0u);
+                constexpr uint32_t at = 256u, end = at + 14u * 16u;
+                const uint32_t tag[5] = {0x1000000Du, 0u, 0u, 0x5000000Du, 0x8004u};
+                std::memcpy(ram.data() + at, tag, sizeof(tag));
+                const float st[8] = {0.0f, 0.0f, 0.37f, 0.0f, 1.0f, 0.73f, 0.0f, 1.0f};
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    const float stq[3] = {st[2 * i], st[2 * i + 1], 1.0f};
+                    std::memcpy(ram.data() + at + 32u + i * 48u, stq, sizeof(stq));
+                }
+                const float xy[8] = {-37.4375f, 12.0f, 101.0625f, 300.28f, 410.9f, 447.5f, 3.3f, -80.71f};
+                const std::vector<uint8_t> before = ram;
+                bool ok = !vcs::placeExact(ram.data(), end + 16u, xy, 4u, 1u) && ram == before;
+                ok = vcs::placeExact(ram.data(), end, xy, 4u, 1u) && ok;
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    float stq[3];
+                    int32_t gs[2];
+                    std::memcpy(stq, ram.data() + at + 32u + i * 48u, sizeof(stq));
+                    std::memcpy(gs, ram.data() + at + 64u + i * 48u, sizeof(gs));
+                    ok = ok && stq[2] == kGSHwExactMark + 1.0f;
+                    for (uint32_t c = 0; c < 2u; ++c)
+                        ok = ok && std::fabs(stq[c] / stq[2] - st[2 * i + c]) < 1e-6f &&
+                             std::fabs((gs[c] + 8 - (c ? 0x720 : 0x6C0) * 16) / 16.0f - xy[2 * i + c]) <= 0.03126f;
+                }
+                std::fprintf(stderr, "[selftest] %s the radar's packets in sixteenths of a pixel\n", ok ? "ok  " : "FAIL");
+                if (!ok)
                     ++fails;
             }
 
