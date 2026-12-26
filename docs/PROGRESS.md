@@ -1119,6 +1119,9 @@ needs the packages `build.py --check-deps` lists, clang 20 among them):
 Not run in the game yet: first build, then the checks in docs/LINUX.md (generated code equal to Windows', bit-exact
 HLE / VU0, scenes against the Windows reference, the rig).
 
+2026-12-26: `exp/native-cxx` builds and runs on Linux (CachyOS, RX 7700 XT / RADV), the regression steps pass; what was
+fixed and what is left: docs/LINUX.md, the work list.
+
 ## Milestone 9 - distribution: the launcher and releases (2026-10-30)
 
 The user's request: a launcher in releases that finds the game, builds and launches it (Windows first), with the
