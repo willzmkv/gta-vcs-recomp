@@ -24,6 +24,8 @@ namespace platform
             uint64_t frames = 0;  // told of
             uint64_t uneven = 0;  // shown sooner or later after the one before than they were handed over, or never
             uint64_t moves = 0;   // the point between two refreshes changed
+            uint64_t shown = 0;   // reached the screen, `waited` ns in all after they were handed over
+            uint64_t waited = 0;
         };
 
         void setOn(bool on)
@@ -55,6 +57,8 @@ namespace platform
             if (shown)
             {
                 m_lastTold = shown;
+                ++m_counts.shown;
+                m_counts.waited += shown > queued ? shown - queued : 0u;
                 if (!m_refresh || m_variable)
                     return;
                 follow(shown);

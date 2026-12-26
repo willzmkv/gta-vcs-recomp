@@ -831,11 +831,11 @@ namespace platform
     {
         const DisplayPace::Counts &c = g_displayPace.counts();
         char line[200];
-        std::snprintf(line, sizeof(line), "on=%d refresh_ns=%llu variable=%d locked=%llu frames=%llu uneven=%llu moves=%llu point=%d",
+        std::snprintf(line, sizeof(line), "on=%d refresh_ns=%llu variable=%d locked=%llu frames=%llu uneven=%llu moves=%llu point=%d to_screen_ms=%.2f",
                       g_displayPace.on() ? 1 : 0, static_cast<unsigned long long>(g_displayPace.refresh()), g_displayPace.variable() ? 1 : 0,
                       static_cast<unsigned long long>(g_displayPace.lockedRefreshes(g_framePeriodNs.load(std::memory_order_relaxed))),
                       static_cast<unsigned long long>(c.frames), static_cast<unsigned long long>(c.uneven),
-                      static_cast<unsigned long long>(c.moves), g_displayPace.point());
+                      static_cast<unsigned long long>(c.moves), g_displayPace.point(), c.shown ? c.waited / 1e6 / c.shown : 0.0);
         return line;
     }
 

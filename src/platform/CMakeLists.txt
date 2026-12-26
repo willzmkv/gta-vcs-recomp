@@ -51,6 +51,7 @@ FetchContent_MakeAvailable(zlib)
 add_library(vcs_platform STATIC
     env_file.cpp
     large_code.cpp
+    malloc_limits.cpp
     thread_role.cpp
     platform_sdl3.cpp
     "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"

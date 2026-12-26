@@ -62,6 +62,7 @@
 #include "game/vcs_world_detail.h"
 #include "platform/env_file.h"
 #include "platform/large_code.h"
+#include "platform/malloc_limits.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
 #include "render/upscaler.h"
@@ -1213,6 +1214,7 @@ int main(int argc, char *argv[])
             for (const std::string &l : rep.logLines(envPath))
                 std::fprintf(stderr, "%s\n", l.c_str());
         }
+        platform::limitMallocRetention(); // before the big allocations start
         vcs::diag::applySafeMode(exeDirectory());
         platform::useLargeCodePages(); // (before the threads)
         // the hardware (D3D11) renderer unless PS2X_GS says otherwise: the runtime's own default is the software GS

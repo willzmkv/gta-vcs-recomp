@@ -1584,3 +1584,10 @@ input until the card can take the frame. It only helps where the card is the lim
 some seconds after each switch. With it on, the tick before the present (`PS2X_PRE_PRESENT_TICK`) is skipped: it would read
 the input before the wait. The brightness probe of the control channel waits for the GPU every frame and hides all of this:
 measure with `PS2X_FRAME_STATS=0`.
+
+**What malloc keeps** (`src/platform/malloc_limits.h`, Linux). A soak on the invisible KWin rose from 976 to 1267 MB in 45 minutes, in
+steps of 17 MB, each at a switch between window and full screen. Not a leak in the game: with `MALLOC_ARENA_MAX=1` the same
+switches cost 8 MB and then nothing. glibc raises the size from which a block is a mapping of its own up to 32 MB, so big freed
+blocks stayed in the arena of each thread that had used one. With the threshold fixed at 2 MB: 24 switches +113 MB -> -10 MB, 32
+more +1 MB, and the save starts at 430 MB instead of 494. Uncapped at four spots, side by side: 133.2 / 133.6, 102.9 / 100.9, 76.8 /
+76.4, 119.1 / 119.8 fps, at most 4 page faults a frame. Windows' heap gives blocks of a megabyte and more a mapping of their own.

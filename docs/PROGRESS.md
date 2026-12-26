@@ -1624,6 +1624,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_ANTI_LAG=1` | Display > AMD Anti-Lag 2 (`VK_AMD_anti_lag`; Vulkan on a Radeon) |
 | `VCS_VK_WARM_PIPELINES=0` | Vulkan: no list of the pipelines used (`vk_pipelines_used.bin` beside the pipeline cache); each is made at its first draw (`src/rhi/vulkan/vk_used_pipelines.h`, PERFORMANCE.md 2026-12-26) |
 | `VCS_THREAD_PRIORITY=0`, `VCS_PIN_THREADS=1` | the frame's threads at the usual priority; each on a core of its own (`src/platform/thread_role.h`). Control command `threads usual\|priority\|pin` |
+| `VCS_MALLOC_LIMITS=0` | Linux: glibc's malloc as it comes, which keeps big freed blocks in each thread's arena (`src/platform/malloc_limits.h`) |
 | `VCS_LARGE_CODE=1` | Linux: the program's code in 2 MB pages (`src/platform/large_code.h`; off: no gain measured). Control command `largecode 0\|1` |
 | `VCS_VK_PIPELINE_CACHE=<path\|0>`, `PS2X_VK_EARLY_SUBMIT=0` | `src/rhi/vulkan/rhi_vulkan.cpp`: override/disable (`0`) persistent `VkPipelineCache` (`VCS_DATA_DIR/cache/vk_pipelines.bin` default), or disable early command-buffer submit before `vkAcquireNextImageKHR` |
 | `VCS_UNTIMED=0\|ONLY\|SKIP`, `VCS_UNTIMED_VERIFY=1`, `VCS_UNTIMED_STAT=1`, `VCS_UNTIMED_WHY=1` | `vcs_hle_untimed.cpp` / `ps2_vu1_untimed.h`: disable untimed VU1 execution (`0`), filter entries, verify kicks & DMEM byte-by-byte against `VU1Interpreter`, log 5 s batch/speedup stats, or log first differing VU address (`VCS_UNTIMED_DUMP`, `VCS_UNTIMED_FLAG_LAT`, `VCS_UNTIMED_Q_ADJ`) |
