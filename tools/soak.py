@@ -7,8 +7,9 @@ From a copy of the Fort Baxter card: invincible player, an AI-driven car (rig au
 along, moved to the next road spot every --leg seconds; game time runs (a game day is ~24 minutes). Every 30 s a row
 in OUT/soak.csv: game frames, frame time, the process's private / working-set memory, the player's position and
 classes - "hang" (no game frames for 30 s), "falling" (z below -40 away from the sea: tools/tour.py's rule),
-"crash" (the process is gone). OUT/summary.txt has the memory trend (MB per hour after the first 20 minutes) and the
-counts. A screenshot per leg. OUT defaults to build/soak/<date-time>.
+"crash" (the process is gone). OUT/summary.json has the memory trend (MB per hour after the first 20 minutes), the share
+of samples the car had moved in and the counts. The game runs as players have it by default: frame-rate independent
+timing, 60 fps (VCS_TIMING / VCS_FPS override). A screenshot per leg. OUT defaults to build/soak/<date-time>.
 """
 import argparse
 import csv
@@ -25,7 +26,9 @@ import rig  # noqa: E402
 import spots  # noqa: E402
 
 ROOT = rig.ROOT
-SPOTS = [(-600.0, 600.0), (325.0, 425.0), (75.0, 175.0), (-1175.0, -325.0), (575.0, -75.0), (-1425.0, -825.0)]
+# where the AI car drives off (checked 2026-12-26: 227-811 m in 18 s; at three of the first six it spawned stuck)
+SPOTS = [(575.0, -75.0), (-1425.0, -575.0), (-655.0, 755.0), (75.0, 425.0), (-1175.0, -325.0), (-175.0, 675.0),
+         (-675.0, 1425.0)]
 
 
 def memory_mb(pid):
@@ -47,9 +50,10 @@ def main():
     out = os.path.abspath(a.out or os.path.join(ROOT, "build", "soak", time.strftime("%Y%m%d-%H%M%S")))
     os.makedirs(out, exist_ok=True)
     g = rig.Game.start(save=rig.default_save(), name="soak",
-                       seconds=a.hours * 3600 + 600, data_dir=os.path.join(out, "data"), port=a.port)
+                       seconds=a.hours * 3600 + 600, data_dir=os.path.join(out, "data"), port=a.port,
+                       env={"VCS_TIMING": os.environ.get("VCS_TIMING", "1"), "VCS_FPS": os.environ.get("VCS_FPS", "60")})
     pid = memcheck.game_pid(g.proc.pid)
-    rows, events = [], []
+    rows, events, moving = [], [], 0
     t0 = time.time()
     f = open(os.path.join(out, "soak.csv"), "w", newline="")
     w = csv.writer(f)
@@ -70,8 +74,13 @@ def main():
                 leg += 1
                 x, y = SPOTS[leg % len(SPOTS)]
                 try:
-                    g.teleport(x, y, -100.0)
-                    time.sleep(3)
+                    for _ in range(3):  # the game may move the player back (the save house's warp, a respawn)
+                        g.teleport(x, y, -100.0)
+                        time.sleep(3)
+                        _, (px, py, _), _ = g.player()
+                        if abs(px - x) + abs(py - y) < 60.0:
+                            break
+                        events.append((round(now), "leg %d: landed at %.0f, %.0f, not the spot" % (leg, px, py)))
                     g.invincible(True)
                     g.autodrive(speed=30.0, release=True)
                     time.sleep(2)
@@ -100,10 +109,11 @@ def main():
             moved = abs(px - prev[0]) + abs(py - prev[1]) if cls == "ok" else 99.0
             prev = (px, py)
             still = still + 1 if moved < 5.0 else 0
-            if still >= 2 and retries >= 2 and cls == "ok":  # nothing drives off here: on to the next spot
+            moving += moved >= 5.0 and cls == "ok"
+            if still and retries >= 2 and cls == "ok":  # nothing drives off here: on to the next spot
                 events.append((round(now), "leg %d: no car got going, next spot" % leg))
                 next_leg = now
-            elif still >= 2 and cls == "ok":
+            elif still and cls == "ok":
                 retries += 1
                 still = 0
                 try:  # a few metres on: the spawn spot (4 m beside the player) may be against a pole or a parked car
@@ -142,6 +152,7 @@ def main():
         counts[r[9]] = counts.get(r[9], 0) + 1
     fms = sorted(r[2] for r in rows if r[2])
     summary = {"hours": round((time.time() - t0) / 3600.0, 2), "samples": len(rows), "classes": counts,
+               "moving_share": round(moving / len(rows), 2) if rows else None,
                "crashed": any(e[1] == "crash" for e in events), "private_mb_first": rows[0][3] if rows else None,
                "private_mb_last": rows[-1][3] if rows else None,
                "private_mb_per_hour_after_20min": round(slope, 2) if slope is not None else None,
