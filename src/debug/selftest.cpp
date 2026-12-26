@@ -94,6 +94,7 @@ namespace ps2_stubs
 #include "rhi/rhi.h"
 #if defined(VCS_HAVE_VULKAN)
 #include "rhi/vulkan/vk_pipeline_cache.h"
+#include "rhi/vulkan/vk_used_pipelines.h"
 #endif
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
@@ -2522,6 +2523,49 @@ namespace vcs
                 setCacheEnv(hadPrevEnv ? savedEnv.c_str() : nullptr);
                 fs::remove_all(tmpDir, ec);
             }
+
+            // the list of used pipelines (vk_used_pipelines.h): written, read back, merged with an older one, refused when damaged
+            bool usedOk = false;
+            {
+                namespace used = rhi::vkused;
+                static const char vsCode[24] = "a vertex shader's words", psCode[28] = "and those of a pixel shader";
+                rhi::PipelineDesc d;
+                d.vertex = {vsCode, sizeof(vsCode)};
+                d.pixel = {psCode, sizeof(psCode)};
+                d.attributes = {{"POSITION", 0, rhi::VertexFormat::Float3, 0}, {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 4, 1, true}};
+                d.stride = 32;
+                d.blend.enable = true;
+                d.blend.dstColor = rhi::BlendFactor::InvSrc1Alpha;
+                d.depth = {true, false, rhi::Compare::GreaterEqual};
+                const auto key = [&](const rhi::PipelineDesc &q, uint32_t color) {
+                    return used::keyOf(used::hashOf(vsCode, sizeof(vsCode)), used::hashOf(psCode, sizeof(psCode)), q, color, 126u, 4u, false);
+                };
+                used::Used now, then;
+                now.add(key(d, 37u), d, 37u, 126u, 4u);
+                rhi::PipelineDesc other = d;
+                other.depth.func = rhi::Compare::Always; // (dynamic: the same pipeline)
+                const bool sameKey = key(other, 37u) == key(d, 37u);
+                other.blend.enable = false;
+                then.add(key(d, 37u), d, 37u, 126u, 4u);
+                then.add(key(other, 37u), other, 37u, 126u, 4u);
+                const std::vector<char> file = used::write(then.list({}, false, false), 0x1002u, 0x747Eu);
+                used::List back, none;
+                const bool readBack = used::read(file, 0x1002u, 0x747Eu, back) && back.entries.size() == 2u && back.shaders.size() == 2u;
+                bool same = readBack;
+                for (const used::Entry &e : back.entries)
+                    same = same && then.has(used::keyOf(back.shaders[e.vs].hash, back.shaders[e.ps].hash, e.desc, e.color, e.depth, e.samples, false));
+                const used::List merged = now.list(back, false, true);
+                const bool aged = merged.entries.size() == 2u && merged.shaders.size() == 2u && merged.entries[0].age == 0u && merged.entries[1].age == 1u;
+                std::vector<char> damaged = file, cut(file.begin(), file.end() - 9);
+                damaged[40] = static_cast<char>(damaged[40] ^ 1);
+                const bool refused = !used::read(damaged, 0x1002u, 0x747Eu, none) && !used::read(cut, 0x1002u, 0x747Eu, none) &&
+                                     !used::read(file, 0x10DEu, 0x747Eu, none) && !used::read({}, 0x1002u, 0x747Eu, none) && none.entries.empty();
+                usedOk = sameKey && readBack && same && aged && refused;
+                std::fprintf(stderr, "[selftest] %s vk-used-pipelines (key=%d read=%d same=%d aged=%d refused=%d)\n", usedOk ? "ok  " : "FAIL",
+                             sameKey ? 1 : 0, readBack ? 1 : 0, same ? 1 : 0, aged ? 1 : 0, refused ? 1 : 0);
+            }
+            if (!usedOk)
+                ++fails;
 
             const bool vkOk = pathOk && hdrValid && hdrRejectVendor && hdrRejectUuid && hdrRejectSmall &&
                               hdrRejectOversize && roundTripOk;

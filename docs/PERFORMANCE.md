@@ -1544,3 +1544,26 @@ first two of ThinLTO are from the comparison above, an hour earlier):
   into (`bench.py` was not run again).
 - ThinLTO stays the default. A profile that is to be shipped must first lose every name ending in `_0x<address>` too, and
   be measured again; it also has to be trained again as the code changes.
+
+## 2026-12-26 - Ideas from PengVIn: threads, pipelines made ahead, 2 MB code pages
+
+Studied in PengVIn (GPL-3.0; another architecture, the same card and driver) and written anew here. Ryzen 7 5800X, RX 7700 XT,
+RADV; the picture hidden, uncapped (`VCS_FPS=0 VCS_TIMING=1 VCS_MIN_STEP=0.05`), standing at (575, 175) and (-655, 755). Two runs of
+the game differ by more than these changes do (other traffic, other peds), so each was switched back and forth in one running game,
+A B B A, 2.3 s each (control commands `threads`, `largecode`), and the medians compared.
+
+- **Thread priorities** (`src/platform/thread_role.h`, on). The four threads a frame waits for - main, game, GS stage, render
+  worker - at nice -5 (Windows: above normal), those nobody waits for - saving caches, pipelines made ahead, the log - at 10 (below
+  normal). With 16 other busy processes: 70.9 -> 86.4 fps (+22 %) and 65.5 -> 75.4 (+15 %). On a quiet system: -0.9 % and +0.9 %,
+  the noise. Linux lets a user raise a priority only as far as RLIMIT_NICE (CachyOS: enough); where it is refused the log says so
+  once and nothing else changes.
+- **Threads on cores of their own** (`VCS_PIN_THREADS=1`, off): 174.3 -> 164.9 fps (-5.4 %) and 166.7 -> 161.8 (-3.0 %).
+- **Pipelines made ahead** (`src/rhi/vulkan/vk_used_pipelines.h`, on; Vulkan only). `VkPipelineCache` makes a known pipeline cheap
+  (0.1 ms), but after a driver or game update each is compiled at its first draw. The device now keeps what its pipelines are made
+  from (SPIR-V and state, 240 KB) and makes them on background threads while the game loads. A tour of three districts by day and
+  night with the driver's caches cold: 54 made on the render thread, 134 ms in all, the longest 6.7 ms -> 8, 20 ms, 5.4 ms (what
+  is left is made at start: compute). The first session ever still makes them as they come. A pipeline not used for 20 sessions
+  leaves the list.
+- **Code in 2 MB pages** (`src/platform/large_code.h`, `VCS_LARGE_CODE=1`, off; Linux). 48 of the 49 MB of code moved to 2 MB pages
+  (the file's own cannot be: the disc is NTFS), but the game thread's time went from 4.21 to 4.18 ms on average over six pairs, and
+  the frame rate by -1.7 % and +1.6 %: no gain, for 48 MB more memory.

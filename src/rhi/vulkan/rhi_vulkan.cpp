@@ -16,9 +16,11 @@
 //   a pass's targets are in their attachment layouts while it lasts.
 // - New render targets and depth textures start cleared to zero (D3D drivers hand them out that way).
 // - Objects freed while the GPU may still use them are destroyed when their frame's fence has passed.
+#include "platform/thread_role.h"
 #include "rhi/rhi.h"
 #include "rhi/fsr.h"
 #include "rhi/vulkan/vk_pipeline_cache.h"
+#include "rhi/vulkan/vk_used_pipelines.h"
 #include "rhi/vulkan/fsr_vulkan.h"
 
 #include <volk.h>
@@ -48,7 +50,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -696,6 +700,8 @@ namespace rhi
                 m_linearSampler.reset();
                 m_zeroBuffer.reset();
                 m_zeroStorageBuffer.reset();
+                stopWarm();
+                saveUsed(true); // (before the pipelines and their shaders go)
                 m_core->alive = false;
                 m_core->unbind = nullptr;
                 for (uint32_t i = 0; i < kFrames; ++i)
@@ -2056,8 +2062,12 @@ namespace rhi
                     m_swapchainDirty = !m_offscreen;
                 }
                 // [gta-recomp][sa] Save disk pipeline cache 5 s after the last newly compiled pipeline.
+                if (m_warm.compiled.exchange(false, std::memory_order_relaxed))
+                    ++m_pipelinesUnsaved;
                 if (m_pipelinesUnsaved && std::chrono::steady_clock::now() - m_lastPipelineMade > std::chrono::seconds(5))
                     savePipelineCache(true);
+                if (m_usedUnsaved && std::chrono::steady_clock::now() - m_lastPipelineMade > std::chrono::seconds(5))
+                    saveUsed(false);
                 // PS2X_HOST_SPIKES=<ms>: a frame whose span (the end of the last one to this present) or waits went over
                 // it, with its own counts (the runtime's [host-spike] line gives the main loop's phases)
                 static const double spikeMs = std::getenv("PS2X_HOST_SPIKES") ? std::atof(std::getenv("PS2X_HOST_SPIKES")) : 0.0;
@@ -2746,6 +2756,7 @@ namespace rhi
                     error = "pipeline layout";
                     return false;
                 }
+                startWarm();
                 return true;
             }
 
@@ -3827,74 +3838,32 @@ namespace rhi
                 return m;
             }
 
-            VkPipeline variant(VkPipe &p, VkFormat color, VkFormat depth, VkSampleCountFlagBits samples)
+            // A VkPipeline of this state. Any thread: it only reads what the device made at its start.
+            VkResult makeGraphics(VkShaderModule vs, VkShaderModule ps, const PipelineDesc &d, VkFormat color, VkFormat depth,
+                                  VkSampleCountFlagBits samples, VkPipeline &made) const
             {
-                const uint64_t key = static_cast<uint64_t>(color) | (static_cast<uint64_t>(depth) << 24) | (static_cast<uint64_t>(samples) << 48);
-                if (stateOpt() && &p == m_lastVariantPipe && key == m_lastVariantKey && m_lastVariantPso)
-                    return m_lastVariantPso;
-                auto it = p.variants.find(key);
-                if (it != p.variants.end())
+                bool slotUsed[2]{}, slotInstance[2]{};
+                for (const VertexAttribute &a : d.attributes)
                 {
-                    m_lastVariantPipe = &p;
-                    m_lastVariantKey = key;
-                    m_lastVariantPso = it->second;
-                    return it->second;
-                }
-                const PipelineDesc &d = p.desc;
-                // dynamic depth: everything the VkPipeline holds but the depth state, as a key into the shared cache
-                std::string shared;
-                if (dynamicDepth())
-                {
-                    auto put = [&shared](const void *v, size_t n) { shared.append(static_cast<const char *>(v), n); };
-                    const size_t nAttrs = d.attributes.size();
-                    const uint8_t flags = static_cast<uint8_t>((d.bindless ? 1u : 0u) | (d.blend.alphaToCoverage ? 2u : 0u));
-                    put(&p.vs, sizeof(p.vs));
-                    put(&p.ps, sizeof(p.ps));
-                    put(&d.stride, sizeof(d.stride));
-                    put(&d.instanceStride, sizeof(d.instanceStride));
-                    put(&d.topology, sizeof(d.topology));
-                    put(&nAttrs, sizeof(nAttrs));
-                    for (const VertexAttribute &a : d.attributes)
-                    {
-                        const uint8_t inst = a.instanceRate ? 1u : 0u;
-                        put(&a.format, sizeof(a.format));
-                        put(&a.offset, sizeof(a.offset));
-                        put(&a.inputSlot, sizeof(a.inputSlot));
-                        put(&inst, sizeof(inst));
-                    }
-                    const uint8_t blend[] = {d.blend.enable, static_cast<uint8_t>(d.blend.srcColor), static_cast<uint8_t>(d.blend.dstColor),
-                                             static_cast<uint8_t>(d.blend.colorOp), static_cast<uint8_t>(d.blend.srcAlpha),
-                                             static_cast<uint8_t>(d.blend.dstAlpha), static_cast<uint8_t>(d.blend.alphaOp), d.blend.writeMask,
-                                             d.scissor, d.depthClip, flags};
-                    put(blend, sizeof(blend));
-                    put(&key, sizeof(key));
-                    p.sharedVariants = true;
-                    auto found = m_sharedPipelines.find(shared);
-                    if (found != m_sharedPipelines.end())
-                    {
-                        p.variants[key] = found->second;
-                        m_lastVariantPipe = &p;
-                        m_lastVariantKey = key;
-                        m_lastVariantPso = found->second;
-                        return found->second;
-                    }
+                    slotUsed[a.inputSlot] = true;
+                    slotInstance[a.inputSlot] = a.instanceRate;
                 }
                 VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
                 stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-                stages[0].module = p.vs;
+                stages[0].module = vs;
                 stages[0].pName = "main";
                 stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-                stages[1].module = p.ps;
+                stages[1].module = ps;
                 stages[1].pName = "main";
                 VkVertexInputBindingDescription bindings[2]{};
                 uint32_t bindingCount = 0;
-                if (p.slotUsed[0])
+                if (slotUsed[0])
                     bindings[bindingCount++] = {0, d.stride,
-                                                p.slotInstance[0] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-                if (p.slotUsed[1])
+                                                slotInstance[0] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+                if (slotUsed[1])
                     bindings[bindingCount++] = {1, d.instanceStride,
-                                                p.slotInstance[1] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+                                                slotInstance[1] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
                 std::vector<VkVertexInputAttributeDescription> attrs;
                 attrs.reserve(d.attributes.size());
                 for (size_t i = 0; i < d.attributes.size(); ++i) // the shader's inputs in order (rhi.h)
@@ -3961,9 +3930,221 @@ namespace rhi
                 ci.pColorBlendState = &cb;
                 ci.pDynamicState = &dy;
                 ci.layout = m_pipelineLayout;
+                return vkCreateGraphicsPipelines(m_core->device, m_pipelineCache, 1, &ci, nullptr, &made);
+            }
+
+            // ---- pipelines made ahead (vk_used_pipelines.h) ---------------------------------------------------------
+            // Those the earlier sessions used, made on threads of their own while the game loads; variant() takes them by
+            // their state. VCS_VK_WARM_PIPELINES=0: each made at its first draw.
+            struct Warm
+            {
+                vkused::List list; // (read only once the threads run)
+                std::vector<std::thread> threads;
+                std::atomic<bool> stop{false}, compiled{false}; // compiled: the driver had not cached them, the cache is to be saved
+                std::atomic<uint32_t> next{0}, left{0}, failed{0};
+                std::chrono::steady_clock::time_point begun;
+                std::mutex mutex;
+                std::unordered_map<std::string, VkPipeline> made;
+            };
+
+            void startWarm()
+            {
+                const char *e = std::getenv("VCS_VK_WARM_PIPELINES");
+                if (vkcache::isEnvDisabled(e) || m_pipelineCachePath.empty())
+                    return;
+                m_usedPath = m_pipelineCachePath;
+                m_usedPath.replace_filename(m_pipelineCachePath.stem().string() + "_used.bin");
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(m_core->physical, &props);
+                m_usedVendor = props.vendorID;
+                m_usedDevice = props.deviceID;
+                std::ifstream in(m_usedPath, std::ios::binary);
+                const std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+                if (bytes.empty() || !vkused::read(bytes, m_usedVendor, m_usedDevice, m_warm.list) || m_warm.list.entries.empty())
+                    return;
+                m_warm.begun = std::chrono::steady_clock::now();
+                const uint32_t n = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+                m_warm.left = n;
+                for (uint32_t i = 0; i < n; ++i)
+                    m_warm.threads.emplace_back([this] { warmThread(); });
+            }
+
+            void warmThread()
+            {
+                platform::setThreadRole(platform::ThreadRole::Background);
+                const vkused::List &list = m_warm.list;
+                std::vector<VkShaderModule> modules(list.shaders.size(), VK_NULL_HANDLE); // (this thread's)
+                const auto module = [&](uint32_t i) {
+                    if (!modules[i])
+                    {
+                        const std::vector<char> &code = list.shaders[i].code;
+                        std::vector<uint32_t> words(code.size() / 4u);
+                        std::memcpy(words.data(), code.data(), code.size());
+                        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                        ci.codeSize = code.size();
+                        ci.pCode = words.data();
+                        if (vkCreateShaderModule(m_core->device, &ci, nullptr, &modules[i]) != VK_SUCCESS)
+                            modules[i] = VK_NULL_HANDLE;
+                    }
+                    return modules[i];
+                };
+                while (!m_warm.stop.load(std::memory_order_relaxed))
+                {
+                    const uint32_t i = m_warm.next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= list.entries.size())
+                        break;
+                    const vkused::Entry &e = list.entries[i];
+                    if (e.desc.bindless && !m_caps.bindlessTextures)
+                        continue;
+                    const VkShaderModule vs = module(e.vs), ps = module(e.ps);
+                    VkPipeline made = VK_NULL_HANDLE;
+                    if (!vs || !ps ||
+                        makeGraphics(vs, ps, e.desc, static_cast<VkFormat>(e.color), static_cast<VkFormat>(e.depth),
+                                     static_cast<VkSampleCountFlagBits>(e.samples), made) != VK_SUCCESS)
+                    {
+                        m_warm.failed.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const std::string key = vkused::keyOf(list.shaders[e.vs].hash, list.shaders[e.ps].hash, e.desc, e.color, e.depth,
+                                                          e.samples, !dynamicDepth());
+                    std::lock_guard<std::mutex> lock(m_warm.mutex);
+                    if (!m_warm.made.emplace(key, made).second)
+                        vkDestroyPipeline(m_core->device, made, nullptr);
+                }
+                for (const VkShaderModule m : modules)
+                    if (m)
+                        vkDestroyShaderModule(m_core->device, m, nullptr);
+                if (m_warm.left.fetch_sub(1) == 1 && !m_warm.stop.load(std::memory_order_relaxed))
+                {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_warm.begun).count();
+                    std::fprintf(stderr, "[rhi] %zu pipelines of earlier sessions made ahead in %.0f ms (%u refused)\n", list.entries.size(),
+                                 ms, m_warm.failed.load());
+                    m_warm.compiled = ms > static_cast<double>(list.entries.size()) * 0.5;
+                }
+            }
+
+            void stopWarm()
+            {
+                m_warm.stop = true;
+                for (std::thread &t : m_warm.threads)
+                    t.join();
+                m_warm.threads.clear();
+                for (auto &[key, pipeline] : m_warm.made)
+                    vkDestroyPipeline(m_core->device, pipeline, nullptr);
+                m_warm.made.clear();
+            }
+
+            VkPipeline takeWarm(const std::string &used)
+            {
+                if (used.empty() || m_warm.list.entries.empty())
+                    return VK_NULL_HANDLE;
+                std::lock_guard<std::mutex> lock(m_warm.mutex);
+                const auto it = m_warm.made.find(used);
+                if (it == m_warm.made.end())
+                    return VK_NULL_HANDLE;
+                const VkPipeline p = it->second;
+                m_warm.made.erase(it);
+                return p;
+            }
+
+            // (empty: no list is kept)
+            std::string usedKey(const VkPipe &p, const PipelineDesc &d, VkFormat color, VkFormat depth, VkSampleCountFlagBits samples)
+            {
+                if (m_usedPath.empty())
+                    return {};
+                const auto hash = [this](VkShaderModule m, const ShaderCode &code) {
+                    uint64_t &h = m_moduleHashes[m];
+                    if (!h)
+                        h = vkused::hashOf(code.data, code.size);
+                    return h;
+                };
+                return vkused::keyOf(hash(p.vs, d.vertex), hash(p.ps, d.pixel), d, color, depth, samples, !dynamicDepth());
+            }
+
+            void noteUsed(const std::string &used, const PipelineDesc &d, VkFormat color, VkFormat depth, VkSampleCountFlagBits samples)
+            {
+                if (used.empty() || m_used.has(used))
+                    return;
+                m_used.add(used, d, color, depth, samples);
+                m_usedUnsaved = true;
+                m_lastPipelineMade = std::chrono::steady_clock::now();
+            }
+
+            void saveUsed(bool ended)
+            {
+                if (m_usedPath.empty() || !(m_usedUnsaved || (ended && !m_usedSavedOnce)))
+                    return;
+                m_usedUnsaved = false;
+                m_usedSavedOnce = m_usedSavedOnce || ended;
+                const vkused::List list = m_used.list(m_warm.list, !dynamicDepth(), ended);
+                if (!list.entries.empty() && !vkcache::writeBlobAtomic(m_usedPath, vkused::write(list, m_usedVendor, m_usedDevice)))
+                    std::fprintf(stderr, "[rhi] the list of used pipelines could not be saved: %s\n", m_usedPath.string().c_str());
+            }
+
+            VkPipeline variant(VkPipe &p, VkFormat color, VkFormat depth, VkSampleCountFlagBits samples)
+            {
+                const uint64_t key = static_cast<uint64_t>(color) | (static_cast<uint64_t>(depth) << 24) | (static_cast<uint64_t>(samples) << 48);
+                if (stateOpt() && &p == m_lastVariantPipe && key == m_lastVariantKey && m_lastVariantPso)
+                    return m_lastVariantPso;
+                auto it = p.variants.find(key);
+                if (it != p.variants.end())
+                {
+                    m_lastVariantPipe = &p;
+                    m_lastVariantKey = key;
+                    m_lastVariantPso = it->second;
+                    return it->second;
+                }
+                const PipelineDesc &d = p.desc;
+                // dynamic depth: everything the VkPipeline holds but the depth state, as a key into the shared cache
+                std::string shared;
+                if (dynamicDepth())
+                {
+                    auto put = [&shared](const void *v, size_t n) { shared.append(static_cast<const char *>(v), n); };
+                    const size_t nAttrs = d.attributes.size();
+                    const uint8_t flags = static_cast<uint8_t>((d.bindless ? 1u : 0u) | (d.blend.alphaToCoverage ? 2u : 0u));
+                    put(&p.vs, sizeof(p.vs));
+                    put(&p.ps, sizeof(p.ps));
+                    put(&d.stride, sizeof(d.stride));
+                    put(&d.instanceStride, sizeof(d.instanceStride));
+                    put(&d.topology, sizeof(d.topology));
+                    put(&nAttrs, sizeof(nAttrs));
+                    for (const VertexAttribute &a : d.attributes)
+                    {
+                        const uint8_t inst = a.instanceRate ? 1u : 0u;
+                        put(&a.format, sizeof(a.format));
+                        put(&a.offset, sizeof(a.offset));
+                        put(&a.inputSlot, sizeof(a.inputSlot));
+                        put(&inst, sizeof(inst));
+                    }
+                    const uint8_t blend[] = {d.blend.enable, static_cast<uint8_t>(d.blend.srcColor), static_cast<uint8_t>(d.blend.dstColor),
+                                             static_cast<uint8_t>(d.blend.colorOp), static_cast<uint8_t>(d.blend.srcAlpha),
+                                             static_cast<uint8_t>(d.blend.dstAlpha), static_cast<uint8_t>(d.blend.alphaOp), d.blend.writeMask,
+                                             d.scissor, d.depthClip, flags};
+                    put(blend, sizeof(blend));
+                    put(&key, sizeof(key));
+                    p.sharedVariants = true;
+                    auto found = m_sharedPipelines.find(shared);
+                    if (found != m_sharedPipelines.end())
+                    {
+                        p.variants[key] = found->second;
+                        m_lastVariantPipe = &p;
+                        m_lastVariantKey = key;
+                        m_lastVariantPso = found->second;
+                        return found->second;
+                    }
+                }
                 VkPipeline made = VK_NULL_HANDLE;
                 const auto t0 = std::chrono::steady_clock::now();
-                const VkResult r = vkCreateGraphicsPipelines(m_core->device, m_pipelineCache, 1, &ci, nullptr, &made);
+                const std::string used = usedKey(p, d, color, depth, samples);
+                if (const VkPipeline ready = takeWarm(used))
+                {
+                    noteUsed(used, d, color, depth, samples);
+                    p.variants[key] = ready;
+                    if (!shared.empty())
+                        m_sharedPipelines[shared] = ready;
+                    return ready;
+                }
+                const VkResult r = makeGraphics(p.vs, p.ps, d, color, depth, samples, made);
                 if (r != VK_SUCCESS)
                 {
                     std::fprintf(stderr, "[rhi] pipeline '%s' failed (%s)\n", p.name.c_str(), vkResultName(r));
@@ -3974,7 +4155,10 @@ namespace rhi
                     m_sharedPipelines[shared] = made;
                 const double madeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (made != VK_NULL_HANDLE)
+                {
                     notePipelineCreated(madeMs);
+                    noteUsed(used, d, color, depth, samples);
+                }
                 else
                 {
                     ++m_stats.pipelines;
@@ -4601,6 +4785,12 @@ namespace rhi
             VkPipelineLayout m_computePipelineLayout = VK_NULL_HANDLE;
             VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
             std::filesystem::path m_pipelineCachePath; // [gta-recomp][sa] empty = disabled via VCS_VK_PIPELINE_CACHE=0
+            std::filesystem::path m_usedPath; // empty: no list of the used pipelines (VCS_VK_WARM_PIPELINES=0, no cache)
+            uint32_t m_usedVendor = 0, m_usedDevice = 0;
+            Warm m_warm;
+            vkused::Used m_used;
+            bool m_usedUnsaved = false, m_usedSavedOnce = false;
+            std::unordered_map<VkShaderModule, uint64_t> m_moduleHashes;
             uint64_t m_pipelinesUnsaved = 0;
             uint64_t m_unsavedPipelineSlow = 0;
             double m_unsavedPipelineMs = 0.0, m_unsavedPipelineMaxMs = 0.0;
@@ -4668,6 +4858,7 @@ namespace rhi
                 {
                     m_cacheSaveThread = std::thread([path = m_pipelineCachePath, data = std::move(data), made, madeMs, maxMs,
                                                      slow, failFlag, logSaved] {
+                        platform::setThreadRole(platform::ThreadRole::Background);
                         if (vkcache::writeBlobAtomic(path, data))
                             logSaved(data.size(), made, madeMs, maxMs, slow);
                         else
