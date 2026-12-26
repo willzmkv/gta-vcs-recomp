@@ -2015,8 +2015,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 
 ## 2026-12-26 - Which of PengVIn's performance ideas are on by default
 
-- On: thread priorities, pipelines made ahead, frames in step with the display. Each measured a gain and no loss, none changes the
-  picture, and each has a switch (PROGRESS.md).
+- On: thread priorities, pipelines made ahead, frames in step with the display. Each measured a gain, none changes the
+  picture, and each has a switch (PROGRESS.md). Following the display costs 2.3 ms of delay (PERFORMANCE.md); it stays on, for no frame
+  shown twice as the clocks drift apart, and Display > Follow the display turns it off.
 - Off: AMD Anti-Lag 2 (it trades a little frame rate for less delay: the player's choice), threads on fixed cores (3-5 % slower)
   and code in 2 MB pages (no gain). The last two stay as switches for other processors.
 
