@@ -58,6 +58,7 @@ namespace vcs
         constexpr uint32_t kTimeStepNonClipped = 0x004CD300u;
 
         constexpr uint64_t kBusHz = 147456000ull;     // the tick rate (CTimer: ms = ticks / 147456)
+        constexpr uint64_t kTicksPerMs = kBusHz / 1000u; // 147456
         constexpr double kEeCyclesPerNs = 0.294912;   // EE clock 294.912 MHz
         // Independent timing's frame-rate ceiling and the step floor that goes with it (CTimer's step: 1.0 = 1/50 s).
         // The game floors the step at 0.5 (100 fps); below that peds ran at a quarter of their speed - FUN_001f1d38
@@ -180,7 +181,6 @@ namespace vcs
             // Whole milliseconds, the rest carried to the next frame: CTimer adds each frame's milliseconds truncated
             // to its clock (m_snTimeInMilliseconds), which lost up to 1 ms a frame - 1.5% slow at 30 fps, ~5% at 100
             // (game-internals.md 4). Whole-ms deltas convert back exactly (checked for 1-399 ms).
-            constexpr uint64_t kTicksPerMs = kBusHz / 1000u;
             SET_GPR_U64(ctx, 2, base + elapsed / kTicksPerMs * kTicksPerMs);
             ctx->pc = GPR_U32(ctx, 31);
         }
@@ -310,6 +310,24 @@ namespace vcs
             {
                 write32(rdram, kFrameCounter, g_realCounter);
                 g_counterSwapped = false;
+            }
+            // Original timing: Update adds each frame's milliseconds truncated, so frames under 1 ms (the unlimited main
+            // loop while a new game loads: ~1100 fps) never moved the clock and the first mission's script waited
+            // forever. The PS2 has no such frames. Give the last frame's ticks back to the count when they made no whole
+            // millisecond: they add up until one does. Longer frames are left as the game counts them.
+            if (!independent())
+            {
+                const uint32_t ticks = read32(rdram, kFrameTicks); // zeroed by Update while paused
+                if (ticks != 0u && ticks < kTicksPerMs)
+                {
+                    uint64_t previous;
+                    std::memcpy(&previous, rdram + kPrevTicks, 8);
+                    if (previous >= ticks)
+                    {
+                        previous -= ticks;
+                        std::memcpy(rdram + kPrevTicks, &previous, 8);
+                    }
+                }
             }
             g_origUpdate(rdram, ctx, runtime);
         }

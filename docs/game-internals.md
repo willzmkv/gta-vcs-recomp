@@ -127,6 +127,14 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
   1 ms a frame - game time (script waits, timers, the in-game clock) ran 1.5% slow at 30 fps and ~4% at 80 fps
   (measured: game clock vs wall clock, `m_snTimeInMilliseconds`). And the 0.5 minimum step makes the game run fast
   above 100 fps. Independent timing feeds whole milliseconds of ticks and lifts the minimum (below).
+- **Frames under 1 ms stop the clock (found 2026-12-26)**: `divu ticks, 147456` at 0x2F49D0 and the scaled conversion both
+  give 0 below 147456 ticks, and the previous count (0x488298) moves on regardless. While a new game loads, the main loop
+  runs without the limiter: with original timing and `Population distance` at 18% or less it reached ~1100 fps
+  (~131000 ticks a frame), `m_snTimeInMilliseconds` stood at ~0.2 s and the first mission's script (`ch_jerr`, IP 0x3D894)
+  waited forever behind a full loading bar. 25% and up made the frames long enough. Seen on Linux; the arithmetic is the
+  same on Windows, not tested there. `timerUpdate` (`vcs_framerate.cpp`) gives such a frame's ticks (0x4CD564) back to
+  the count before the next Update; frames of 1 ms and more are counted as before. Check: `tools/distance_check.py`
+  (it starts a new game at 0%).
 - **Display flip FUN_003706c8** (right after the limiter's wait): toggles the buffer index (+0x44 of the struct at
   *0x488E88), reads CSR, writes PMODE, SMODE2, DISPLAY1/2, DISPFB1/2. The limiter's first loop waits VBlanks until
   the previous display list is done (+0xC of 0x520F90 back to -1; set by the DMA end); with our DMA completing at
