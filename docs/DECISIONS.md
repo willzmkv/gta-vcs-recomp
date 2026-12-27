@@ -2038,3 +2038,19 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - For a destination on a house the line stops on the street in front of it, and being there counts as the arrival. A destination
   more than 80 m from any road goes only when the player is within 20 m of it.
 - With the GPS off the destination stays until the player removes it, as in the original.
+
+## 2026-12-27 - The speaker's name in the subtitles
+
+- The user's format: `Vic: ` before the line, without quotation marks, the name in another colour than the line. Off by default, as every
+  enhancement.
+- First names, as the characters call each other. Phil Collins keeps both: Phil alone is Phil Cassidy.
+- One colour for everybody, the pink the game highlights with and Brief shows its speakers in. Subtitle colour: White leaves the name
+  coloured and makes only the line white.
+- A line that needs one more row than fits, with its name, is drawn higher: neither the name nor the line's end is dropped.
+- A line whose speaker has no name gets none, and neither does an instruction.
+
+## 2026-12-27 - 2.0.1 published a second time
+
+- The user's choice: the GPS changes and the speaker's name go into 2.0.1, published hours earlier, instead of a 2.0.2. The tag moved from
+  `ece3b0a` to the merge into `main`, and the release's files were replaced.
+- The updater compares numbers, so whoever installed the first 2.0.1 is not offered the second; the notes say to download it again.

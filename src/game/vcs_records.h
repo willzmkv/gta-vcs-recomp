@@ -33,6 +33,9 @@ namespace vcs::records
     void ask(); // any thread: what follows is read anew
     std::shared_ptr<const Snapshot> snapshot(); // null until the game has answered the last ask()
 
+    // Game thread: the key of the text at an address of the text tables; empty: none's
+    std::string keyOf(const uint8_t *ram, uint32_t text);
+
     void install(PS2Runtime &runtime); // what kind each message is, as the game adds it
 
     // Game thread, at the frame kick. False: the game is stopping in the middle of a call; return at once.

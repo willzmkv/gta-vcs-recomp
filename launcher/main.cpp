@@ -303,7 +303,7 @@ namespace
                 {
                     std::ofstream out(tmpIni, std::ios::binary | std::ios::trunc);
                     out << "enhance.prompt_style=1\nenhance.subtitle_font=1\nenhance.subtitle_outline=40\nenhance.subtitle_size=130\n"
-                        << "enhance.subtitle_shadow=0\nenhance.subtitle_background=50\n";
+                        << "enhance.subtitle_shadow=0\nenhance.subtitle_background=50\nenhance.subtitle_names=1\n";
                 }
                 GameConfig subs;
                 subs.loadIni(tmpIni);
@@ -313,7 +313,8 @@ namespace
                 auto hasSub = [&](const char *line) { return subsText.find(line) != std::string::npos; };
                 check(hasSub("enhance.prompt_style=1") && hasSub("enhance.subtitle_font=1") && hasSub("enhance.subtitle_outline=40") &&
                           hasSub("enhance.subtitle_size=130") && hasSub("enhance.subtitle_shadow=0") &&
-                          hasSub("enhance.subtitle_background=50") && hasSub("enhance.subtitle_colour=0"),
+                          hasSub("enhance.subtitle_background=50") && hasSub("enhance.subtitle_colour=0") &&
+                          hasSub("enhance.subtitle_names=1"),
                       "GameConfig: the subtitle options and the prompt icon style round trip, the colour at the game's default");
 
                 {

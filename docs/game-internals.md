@@ -2067,6 +2067,21 @@ Read with `tools/eedecomp.py` and the rig (`prompts subtitles` counts the switch
   - `FUN_00322668` (`0x00322668..0x0032275C`, `0x3226BC` `style=1, justify 2`, pink `(237, 130, 180, 180)`): `CHud + 0x101E` centered Mission Failed sub-caption below Pricedown `"FALHA NA MISSÃO!"`.
   - `FUN_00321758` (`0x00321758..0x003219DC`, `0x3217C8` `lbu 0x18($s0)`): onscreen floating messages `0x50D010` (`bit 5 == 1`), counterpart to `[0x0031CE00, 0x0031D8A8)` in `FUN_0031CA80` (`bit 5 == 0` / buffered `+0x81E`/`+0xA1E`/`+0xC1E`); and `FUN_0025CD98` (`0x0025CD98..0x0025CF90`, `0x25CDF8` `style=1`) centered 2D banners (`after5`).
   - `subModeForRa(ra)` classifies them as `SubMode::HudText` (while `[0x0031CA80, 0x0031CE00)` and `FUN_003219E0` are `SubMode::Subtitle`, and `FUN_00321CF8` is `SubMode::HelpBox`). `kSubLineMark` (`0x10u`) in the `v` top-corner offset tag plus `y0 > 224.0f` gates `Subtitle size`, `Subtitle shadow = Off`, `Subtitle background`, and `Subtitle colour = White` strictly to `SubMode::Subtitle`, leaving side-mission HUD/fail text with its own scale, outline shadow, game colours, and no background box.
+- **The message queue and the speaker's name** (2026-12-27, #45, `src/game/vcs_subtitle_names.cpp`; read in the generated code's
+  disassembly, checked with `tools/subnames_check.py`): `0x741210` holds messages of 0x30 bytes, the first one on the screen: +0 the
+  text's address in the text table, +4 u16 flags, +8 how long (ms), +0xC when it began (`0x4CD104`'s clock), +0x10..+0x24 the six
+  numbers for `~1~` (-1: none), +0x28 the string for `~a~`, +0x2C u8 the kind that CHud keeps at +0x21C. `FUN_003AF160` puts one
+  first, `FUN_003B0130` behind the others. Every frame `FUN_003B10C8` (or `FUN_003AEE80`, for the kind 0) writes the numbers, the string
+  and the controls into a copy on the stack, and **`FUN_0031D8A8(CHud, text, kind)`** copies that to CHud +0x1C, at most 256 units.
+  Those two are its only callers, both with the queue's first message, so the queue still says which text it is.
+  With the names on, that leaf is replaced: `~y~Vic: ~w~` before the line, by the key's speaker (`vcs_speakers.cpp`). The table's
+  addresses are left alone (Brief finds the text by them). `~y~` is the game's pink (ED,82,B4); a subtitle's own colour is white
+  (`FUN_003F3C30`). The message starts at its rect's top (justify 0xA: centred, from the top) and in play three rows of 15 units fit above
+  its bottom, 267; a fourth is cut. The name could push a line into that row (137 letters did), so the render call of a line with a
+  name gets a rect that starts higher (`beforeText`; the rows counted as `FUN_00262818` breaks them: each letter's advance is
+  ceil(width x scale), a row ends before the word that would pass the edge). No spoken line shares its text with another key in any of the disc's six files.
+- **Subtitles on or off** is the game's own option: `*(0x48F3D0) + 0xC` (`FUN_002AF0F8`), 0 on a new card. Off, a cutscene's lines are
+  still copied to CHud +0x1C but not drawn.
 
 ### 6o. Draw distance: the LOD scale and the two far planes (2026-11-07, Enhancements > World)
 
