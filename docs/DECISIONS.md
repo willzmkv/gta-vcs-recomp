@@ -2048,3 +2048,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   coloured and makes only the line white.
 - A line that needs one more row than fits, with its name, is drawn higher: neither the name nor the line's end is dropped.
 - A line whose speaker has no name gets none, and neither does an instruction.
+
+## 2026-12-27 - 2.0.1 published a second time
+
+- The user's choice: the GPS changes and the speaker's name go into 2.0.1, published hours earlier, instead of a 2.0.2. The tag moved from
+  `ece3b0a` to the merge into `main`, and the release's files were replaced.
+- The updater compares numbers, so whoever installed the first 2.0.1 is not offered the second; the notes say to download it again.
