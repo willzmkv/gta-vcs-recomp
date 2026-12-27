@@ -567,7 +567,7 @@ namespace vcs
                                         g_edges.load(std::memory_order_relaxed) ? GSHwAnchorLeft : GSHwAnchorCentre);
                 }
                 static const bool tracing = std::getenv("VCS_TRACE_RADAR") != nullptr;
-                if (!placed && tracing)
+                if (!placed && tracing && !runtime->isStopRequested()) // (the frame the game is closed in is cut short)
                     std::fprintf(stderr, "[radar] a packet not placed\n");
                 return;
             }

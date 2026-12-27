@@ -100,7 +100,8 @@ def main():
         for i in range(1, 7):
             time.sleep(2.5)
             shot("radar%d" % i)
-        driven = said(g, "own")
+            if i == 3:  # on the way: about 16 s after the start the car is there, and the way is gone
+                driven = said(g, "own")
         check("shorter as it is driven", driven and driven["length"][0] < own["length"][0] - 100, (own, driven))
         g.cmd("cruise stop")
 
