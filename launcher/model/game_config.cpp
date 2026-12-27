@@ -7,6 +7,7 @@
 #include <windows.h>
 #endif
 
+#include <stddef.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>

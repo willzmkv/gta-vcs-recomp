@@ -1,6 +1,7 @@
 // Shared GPU-driven WorldArena data layouts, coalescing free-list, and triangle-strip expansion helpers.
 #pragma once
 
+#include <stddef.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

@@ -17,6 +17,7 @@
 #include "rhi/rhi.h"
 #include "runtime/ps2_hle_survey.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <array>
 #include <atomic>

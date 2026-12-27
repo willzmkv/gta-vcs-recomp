@@ -6,6 +6,7 @@
 #define STBI_MAX_DIMENSIONS 8192
 #include "../../third_party/stb/stb_image.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>

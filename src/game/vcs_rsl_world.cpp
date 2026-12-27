@@ -13,6 +13,7 @@
 #include "runtime/ps2_hle_survey.h"
 #include "runtime/ps2_write_watch.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <immintrin.h>
 #include <atomic>

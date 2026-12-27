@@ -3,6 +3,7 @@
 
 #include "util/bytes.h"
 
+#include <cstddef>
 #include <algorithm>
 #include <cstring>
 
@@ -304,8 +305,8 @@ namespace launcher::savesnative::formats
                 why = "damaged .psu file (\"" + n + "\" is truncated)";
                 return false;
             }
-            items.push_back({n, std::vector<uint8_t>(b.begin() + static_cast<ptrdiff_t>(pos),
-                                                     b.begin() + static_cast<ptrdiff_t>(pos + length))});
+            items.push_back({n, std::vector<uint8_t>(b.begin() + static_cast<std::ptrdiff_t>(pos),
+                                                     b.begin() + static_cast<std::ptrdiff_t>(pos + length))});
             pos += length;
             if (length % 1024u)
                 pos += 1024u - length % 1024u;
@@ -358,8 +359,8 @@ namespace launcher::savesnative::formats
                 why = "damaged .max file (invalid entry name or size)";
                 return false;
             }
-            items.push_back({n, std::vector<uint8_t>(d.begin() + static_cast<ptrdiff_t>(pos + 36),
-                                                     d.begin() + static_cast<ptrdiff_t>(pos + 36 + length))});
+            items.push_back({n, std::vector<uint8_t>(d.begin() + static_cast<std::ptrdiff_t>(pos + 36),
+                                                     d.begin() + static_cast<std::ptrdiff_t>(pos + 36 + length))});
             const size_t end = pos + 36 + length;
             pos = end + (8 + 16 - end % 16) % 16;
         }
@@ -421,11 +422,11 @@ namespace launcher::savesnative::formats
             for (size_t off = 0;; off += kCs)
             {
                 const size_t at = static_cast<size_t>(kAllocOffset + c) * kCs;
-                std::fill(out.begin() + static_cast<ptrdiff_t>(at), out.begin() + static_cast<ptrdiff_t>(at + kCs), 0);
+                std::fill(out.begin() + static_cast<std::ptrdiff_t>(at), out.begin() + static_cast<std::ptrdiff_t>(at + kCs), 0);
                 if (off < data.size())
-                    std::copy(data.begin() + static_cast<ptrdiff_t>(off),
-                              data.begin() + static_cast<ptrdiff_t>(std::min(data.size(), off + kCs)),
-                              out.begin() + static_cast<ptrdiff_t>(at));
+                    std::copy(data.begin() + static_cast<std::ptrdiff_t>(off),
+                              data.begin() + static_cast<std::ptrdiff_t>(std::min(data.size(), off + kCs)),
+                              out.begin() + static_cast<std::ptrdiff_t>(at));
                 if (off + kCs >= data.size())
                     break;
                 c = fat[c] & 0x7FFFFFFFu;
@@ -534,8 +535,8 @@ namespace launcher::savesnative::formats
                 if (at + clusterSize > card.size())
                     return false;
                 const size_t take = std::min<size_t>(clusterSize, byteLen - dest.size());
-                dest.insert(dest.end(), card.begin() + static_cast<ptrdiff_t>(at),
-                            card.begin() + static_cast<ptrdiff_t>(at + take));
+                dest.insert(dest.end(), card.begin() + static_cast<std::ptrdiff_t>(at),
+                            card.begin() + static_cast<std::ptrdiff_t>(at + take));
                 const uint32_t next = fat[cur];
                 if (next == 0xFFFFFFFFu || (next & 0x80000000u) == 0u)
                     break;

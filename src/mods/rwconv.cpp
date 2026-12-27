@@ -4,6 +4,7 @@
 #include "mods/rwconv.h"
 #include "util/env.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <array>
 #include <cmath>

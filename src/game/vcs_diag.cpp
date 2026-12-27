@@ -14,6 +14,7 @@
 
 #include "platform/thread_role.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>

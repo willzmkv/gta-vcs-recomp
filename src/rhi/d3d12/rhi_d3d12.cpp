@@ -34,6 +34,7 @@
 #undef DeviceCapabilities
 #endif
 
+#include <stddef.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
