@@ -4596,7 +4596,18 @@ water nodes were found by olaftnt (gothamor/gta-vcs-recomp, PR 183); the lanes w
   from it, 0 on one side = one way (570 roads). Checked: all 6354 links' roads name one of their own two nodes; and with this
   reading the opposite carriageway is on the left in 30 of 30 pairs, with the other in none.
 - The way starts and ends on the nearest piece of road (heights count tenfold past 2 m: roads run over each other), at the end on
-  any road up to 22 m farther (an avenue's other side). Against the traffic costs 8 x the length, a switched-off road 1.4 x.
+  any road up to 22 m farther (an avenue's other side). Against the traffic costs 8 x the length, a bridge between the islands
+  (0x20 with 0x40) 1.4 x.
+- 0x20 without 0x40 is no street (2026-12-27, the player's report: the way led between houses). Laid over the map and looked at
+  from above: the alley behind Ocean Beach's houses (197 nodes), the beach, yards, driveways, and a wooden footbridge from the
+  airport into a yard between houses (x -1352..-1179, y -325..-300). At 1.4 x, 107 of 1,500 simulated ways between random street
+  nodes used one, 105 of them the footbridge; at 20 x none does, and the mean way is 2 % longer (1,910 m, before 1,873 m). They stay
+  in the graph: the airfield's paths hang on them. A way starts or ends on one only when the place is within 8 m of it and no
+  street is nearer, or when no street is within 100 m; and when more than 60 m of it would run on such roads, it is worked out again
+  from and to the streets beside the two places (the long alley meets the streets at few nodes: up to 551 m between houses, now 58).
+  Only the beach and the airfield, with no street near, still have longer stretches. The last straight line to the destination is drawn up to 8 m (it was 15 m).
+- Some streets run under the map picture's white blocks (the docks near -936, -1326; -30, -1307): the picture is off there, from
+  above they are streets.
 - Radar: `FUN_00113418` draws the marks, for the HUD and for the game's pause map (`+0x1AD9` set); `FUN_00114C98` world to radar
   (middle `0x4D3E68`, sine / cosine `0x4D3E70` / `74`, range `+0x1AC8`), `FUN_00114758` radar to the screen. The line goes out
   before it, by `drawHudStrips` (`vcs_hud.cpp`): `RwIm2D` takes whole pixels, so the packet's places are rewritten in sixteenths, as

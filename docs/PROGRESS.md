@@ -1419,7 +1419,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_TRACE_MOON=1` | the Moon's place, depth and size each frame: as the original cut it and as drawn now |
 | `VCS_RADAR_EXACT=0` | the radar's map and blips at whole pixels of 640x448, as the PS2 (default: sixteenths; game-internals.md, the radar) |
 | `VCS_TRACE_RADAR=n` | log n of the radar's map tiles and blips: the whole pixels Im2D was given and the game's floats (`tools/radar_check.py`) |
-| `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; the command says the ways as last worked out |
+| `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; the command says the ways as last worked out (closed: metres on alleys and yards) |
 | `VCS_MENU_MOUSE=0` | the game's pause menu without the mouse (Enter / Escape as Cross / Triangle stay; game/vcs_frontend.h) |
 | `VCS_PROMPTS=0..4` | Enhancements > Button prompts for this run: 0 Original, 1 Automatic, 2 PlayStation, 3 Xbox, 4 Keyboard & mouse (the menu shows it read-only) |
 | `VCS_PROMPTS_HOOKS=0` | none of the button prompts' hooks (the setting then does nothing; game/vcs_prompts.h) |

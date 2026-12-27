@@ -2029,3 +2029,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - X11 takes the pixels as `_NET_WM_ICON`, Wayland through xdg-toplevel-icon where the compositor has it (KDE does). A Linux program
   file cannot carry an icon of its own: the file manager shows one only for the shortcut the launcher makes.
 - `make_icon.py` without `--header` still draws the old icons and would replace the artwork; its help says so.
+
+## 2026-12-27 - The GPS keeps to the streets
+
+- The player's report: the way went between houses.
+- What the traffic is kept out of (alleys, yards, the beach, a footbridge) is no way through any more, even where that makes the way
+  longer, and for a place on a long alley the way ends on the street beside it. From the airport's edge to the street across the water it is about 1,450 m by the streets, 254 m over the footbridge.
+- For a destination on a house the line stops on the street in front of it.
