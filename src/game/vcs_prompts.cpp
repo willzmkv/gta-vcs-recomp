@@ -29,6 +29,7 @@
 #include "game/vcs_frontend.h"
 #include "game/vcs_glyph_art.h"
 #include "game/vcs_input.h"
+#include "game/vcs_subtitle_names.h"
 #include "platform/platform.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -563,6 +564,7 @@ namespace vcs::prompts
         };
         SubMode g_subMode = SubMode::None; // game thread
         bool g_inSubFont = false;          // fontRender: drawing with the subtitles' copy (style 4)
+        bool g_lineNamed = false;          // the subtitle drawn last starts with the speaker's name (vcs_subtitle_names.h)
         bool hudOswaldOn()
         {
             static const bool on = [] {
@@ -1653,6 +1655,8 @@ namespace vcs::prompts
             g_inGameFont = g_tableIn && g_font && (GPR_U32(ctx, 4) & kRamMask) == g_font;
             g_inSubFont = g_subIn && (GPR_U32(ctx, 4) & kRamMask) == kSubFont;
             g_shadow = GPR_U32(ctx, 11) != 0;
+            if (g_subMode == SubMode::Subtitle)
+                g_lineNamed = subnames::shown();
             // Subtitle shadow Off: the drop shadow pass of Oswald's text not drawn (print calls render twice, the shadow
             // first; nothing reads what it returns) - the help box keeps the game's
             if (g_inSubFont && g_shadow && g_subMode == SubMode::Subtitle && !g_subShadow.load(std::memory_order_relaxed))
@@ -1734,6 +1738,7 @@ namespace vcs::prompts
             std::vector<Drawn> glyphs;
         };
         std::shared_ptr<const GlyphFrame> g_gsFrame = std::make_shared<GlyphFrame>(); // GS stage
+        bool g_gsLineNamed = false; // GS stage: the subtitle starts with a name, which keeps its colour (g_lineNamed)
         uint32_t positionKey(int x, int y) { return uint32_t(uint16_t(x)) | (uint32_t(uint16_t(y)) << 16); }
 
         bool classify(const float *xy, const float *uv, uint32_t count, GSHwGlyphHit &hit)
@@ -1772,7 +1777,7 @@ namespace vcs::prompts
                     const uint32_t tag = static_cast<uint32_t>(std::lround((v0 - static_cast<float>(kSubV)) * 128.0f));
                     const bool lower = (tag & kSubLineMark) != 0u && y0 > 224.0f;
                     hit.box = lower ? static_cast<uint8_t>(g_subBox.load(std::memory_order_relaxed)) : 0u;
-                    hit.white = lower && g_subWhite.load(std::memory_order_relaxed) != 0;
+                    hit.white = lower && !g_gsLineNamed && g_subWhite.load(std::memory_order_relaxed) != 0;
                     g_subLettersDrawn.fetch_add(1, std::memory_order_relaxed);
                     return true;
                 }
@@ -1985,6 +1990,19 @@ namespace vcs::prompts
         s.env = "VCS_SUBTITLE_COLOUR";
         s.onChange = [](int v) { g_subWhite.store(v, std::memory_order_relaxed); };
         settings::add(s);
+
+        s = {};
+        s.key = "enhance.subtitle_names";
+        s.page = "Enhancements";
+        s.section = "Subtitles";
+        s.label = "Speaker's name";
+        s.help = "Who is speaking, in colour before each line of the subtitles. Off: the lines alone, as in the original.";
+        s.type = settings::Type::Choice;
+        s.choices = {{"Off", 0}, {"On", 1}};
+        s.defaultValue = 0;
+        s.env = "VCS_SUBTITLE_NAMES";
+        s.onChange = [](int v) { subnames::setOn(v != 0); };
+        settings::add(s);
     }
 
     void onHostFrame()
@@ -2112,6 +2130,13 @@ namespace vcs::prompts
             ps2_render_worker::post([shared] { ps2_render_worker::runOnGsStage([shared] { g_gsFrame = shared; }); });
         }
         g_drawn.clear();
+        // White paints every letter, so a line with a name comes to the renderer without it (its own text is white already)
+        static bool namedWas = false;
+        if (g_lineNamed != namedWas)
+            ps2_render_worker::post([named = namedWas = g_lineNamed] {
+                ps2_render_worker::runOnGsStage([named] { g_gsLineNamed = named; });
+            });
+        subnames::setPlainLines(subtitlesOn() && g_subWhite.load(std::memory_order_relaxed) != 0);
 
         // a new atlas: to the renderer before the frames that use its cells
         {

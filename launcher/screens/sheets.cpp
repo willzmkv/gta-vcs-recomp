@@ -2371,6 +2371,21 @@ namespace screens
             }
             {
                 bool hov = false;
+                if (ui::vcCycleRow("#vc-aud-sub-names", {tableR.x, y, tableR.w, rowH}, rowIdx++,
+                                   tr("Nome de Quem Fala", "Speaker's Name"),
+                                   {tr("Desligado", "Off"), tr("Ligado", "On")}, cfg.subtitleNames, &hov))
+                    changed = true;
+                if (hov)
+                {
+                    inspector.title = tr("NOME DE QUEM FALA", "SPEAKER'S NAME");
+                    inspector.desc = tr("Quem está falando, em cor, antes de cada fala das legendas. Desligado: só as falas, como no original.",
+                                        "Who is speaking, in colour before each line of the subtitles. Off: the lines alone, as in the original.");
+                    inspector.badge = tr("IMPACTO: 0%", "COST: 0%");
+                }
+                y += rowH;
+            }
+            {
+                bool hov = false;
                 if (ui::vcCycleRow("#vc-aud-driveby", {tableR.x, y, tableR.w, rowH}, rowIdx++,
                                    tr("Cadência de Tiro em Veículos", "Drive-By Firing Rate"),
                                    {"PS2 Original", tr("Cadência Real da Arma", "Normal Weapon Rate")},

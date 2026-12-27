@@ -103,6 +103,7 @@ namespace launcher
         int subtitleShadow = 1;
         int subtitleBackground = 0;
         int subtitleColour = 0;
+        int subtitleNames = 0;
         int enhanceDrivebyRate = 0;     // 0 = Original PS2, 1 = Normal weapon rate
 
         // Gamepad & Controls

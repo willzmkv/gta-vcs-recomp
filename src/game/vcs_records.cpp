@@ -60,24 +60,6 @@ namespace vcs::records
             g_kinds[GPR_U32(ctx, 4)] = GPR_U32(ctx, 31) == kSpeechShown ? Message::Dialogue : Message::Other;
             g_origSubtitle(ram, ctx, runtime);
         }
-        // the key of a text of the game's, from the main table or the mission's: {entries, count}, 12 bytes each {text, key[8]}
-        std::string keyOf(const uint8_t *ram, uint32_t text)
-        {
-            for (const uint32_t table : {rd32(ram, kText) + 0x10u, rd32(ram, kText)})
-            {
-                const uint32_t entries = rd32(ram, table), count = rd32(ram, table + 4u);
-                if (count > 20000u || !vcs_guest::inRam(entries, count * 12u))
-                    continue;
-                for (uint32_t i = 0; i < count; ++i)
-                    if (const uint32_t e = entries + i * 12u; rd32(ram, e) == text)
-                    {
-                        char key[9] = {};
-                        std::memcpy(key, ram + (e & PS2_RAM_MASK) + 4u, 8);
-                        return key;
-                    }
-            }
-            return {};
-        }
 
         PS2_GUEST_CC void addMessage(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         {
@@ -160,6 +142,25 @@ namespace vcs::records
                 out.messages.push_back(std::move(m));
             }
         }
+    }
+
+    // from the main table or the mission's: {entries, count}, 12 bytes each {text, key[8]}
+    std::string keyOf(const uint8_t *ram, uint32_t text)
+    {
+        for (const uint32_t table : {rd32(ram, kText) + 0x10u, rd32(ram, kText)})
+        {
+            const uint32_t entries = rd32(ram, table), count = rd32(ram, table + 4u);
+            if (count > 20000u || !vcs_guest::inRam(entries, count * 12u))
+                continue;
+            for (uint32_t i = 0; i < count; ++i)
+                if (const uint32_t e = entries + i * 12u; rd32(ram, e) == text)
+                {
+                    char key[9] = {};
+                    std::memcpy(key, ram + (e & PS2_RAM_MASK) + 4u, 8);
+                    return key;
+                }
+        }
+        return {};
     }
 
     void ask()
