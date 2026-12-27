@@ -3560,6 +3560,26 @@ namespace
         // side, and drawn larger than the PS2's 640x448 the pixels along a quad's edge sample within half a texel of
         // the cell border, where bilinear filtering pulls in the next cell's outline (lines under the clock's digits,
         // beside its colon). At 640x448 the PS2's samples stay further inside.
+        // VCS_TRACE_RADAR: what the layer really draws of the radar's exact primitives (tools/radar_check.py): corners off the
+        // whole pixels, and corners that are no longer where the game's packet put them (none may be)
+        static void traceExact(const HudLayer &layer, size_t start, const HwVertex *from, uint32_t count)
+        {
+            static const bool on = std::getenv("VCS_TRACE_RADAR") != nullptr;
+            if (!on)
+                return;
+            static uint64_t draws = 0, between = 0, moved = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const HwVertex &v = layer.vertices[start + i];
+                const float x = v.x + 0.5f, y = v.y + 0.5f; // (the 2D pass's half pixel)
+                between += x != std::floor(x) || y != std::floor(y);
+                moved += v.x != from[i].x || v.y != from[i].y;
+            }
+            if (++draws % 500u == 0u)
+                std::fprintf(stderr, "[radar] layer: %llu draws, %llu corners between pixels, %llu moved\n", (unsigned long long)draws,
+                             (unsigned long long)between, (unsigned long long)moved);
+        }
+
         void appendHudDraw(HudLayer &layer, const Frame &f, const DrawCmd &d)
         {
             const HwVertex *v = f.vertices.data() + d.first;
@@ -3571,6 +3591,8 @@ namespace
                 layer.vertices.resize(start + kept);
                 if (!kept)
                     return;
+                if (d.exact && s.tme)
+                    traceExact(layer, start, from, kept);
                 const float squeeze = f.shown != 0 ? d.hudSqueeze : 1.0f; // [gta-recomp] a frame shown at 4:3: none
                 if (squeeze != 1.0f)
                 {

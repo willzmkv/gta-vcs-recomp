@@ -6,9 +6,10 @@ radarCorners, game-internals.md 6f).
 
 A car driven through the city by the AI from the Fort Baxter card, the radar turning and sliding (hidden, ~1 minute).
 VCS_TRACE_RADAR logs, for every map tile and blip, the whole pixels of 640x448 Im2D was given and the floats the game had.
-For each corner followed from one frame to the next: how far its step on screen is from the step the game asked for - with
-the whole pixels (the PS2, VCS_RADAR_EXACT=0) and as drawn now. Passes when every primitive was placed and no step is more
-than an eighth of a pixel off. What it guards (the player's report, 2026-12-26): the map trembling by a pixel while driving.
+For each corner followed from one frame to the next: how far its step is from the step the game asked for - with the whole pixels
+(the PS2, VCS_RADAR_EXACT=0) and as sent to the renderer now. The renderer counts what it draws of them: corners between
+whole pixels, and corners it moved. Passes when every primitive was placed, no step is more than an eighth of a pixel off,
+and the renderer drew corners between pixels and moved none. What it guards (the player's report, 2026-12-26): the map trembling by a pixel while driving.
 Results: OUT/result.json, pictures of the radar's corner (default OUT: build/radar_check/<date-time>). Exit code 0 = pass.
 """
 import argparse
@@ -24,6 +25,7 @@ import rig  # noqa: E402
 import spots  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAYER = re.compile(r"\[radar\] layer: (\d+) draws, (\d+) corners between pixels, (\d+) moved")
 LINE = re.compile(r"\[radar\] (\d+) (tile|blip) ([0-9a-f]{6}) whole (\S+ \S+ \S+ \S+) exact (\S+ \S+ \S+ \S+)(.*)")
 
 
@@ -32,10 +34,14 @@ def corners(text):
 
 
 def read(log):
-    """{frame: [(kind, whole corners, exact corners)]}, primitives seen, the ones left at whole pixels"""
-    frames, seen, left = {}, {"tile": 0, "blip": 0}, []
+    """{frame: [(kind, whole corners, exact corners)]}, primitives seen, the ones left at whole pixels, the renderer's
+    count [draws, corners between pixels, corners moved]"""
+    frames, seen, left, layer = {}, {"tile": 0, "blip": 0}, [], [0, 0, 0]
     with open(log, errors="replace") as f:
         for line in f:
+            m = LAYER.search(line)
+            if m:
+                layer = [int(v) for v in m.groups()]
             m = LINE.search(line)
             if "[radar] a packet not placed" in line:
                 left.append(line.strip())
@@ -45,11 +51,11 @@ def read(log):
             if m.group(6).strip():
                 left.append(line.strip()[:200])
             frames.setdefault(int(m.group(1)), []).append((m.group(2), corners(m.group(4)), corners(m.group(5))))
-    return frames, seen, left
+    return frames, seen, left, layer
 
 
 def steps(frames):
-    """Per kind, (whole, drawn): each followed corner's step minus the step the game asked for, in pixels of 640x448"""
+    """Per kind, (whole, sent): each followed corner's step minus the step the game asked for, in pixels of 640x448"""
     out = {"tile": ([], []), "blip": ([], [])}
     for n in sorted(frames):
         for kind, whole, exact in frames[n]:
@@ -93,12 +99,14 @@ def check(out, port=None, rhi=None):
             g.cmd("screenshot " + os.path.join(out, "drive%d.png" % i))
     finally:
         g.quit()
-    frames, seen, left = read(g.log_path)
+    frames, seen, left, layer = read(g.log_path)
     moved = steps(frames)
     res = {"frames": len(frames), "seen": seen, "left at whole pixels": len(left), "examples": left[:5],
            "whole pixels": {k: summary(v[0]) for k, v in moved.items()},
-           "drawn": {k: summary(v[1]) for k, v in moved.items()}}
-    res["pass"] = (not left and all(res["drawn"][k]["steps"] > 200 and res["drawn"][k]["worst"] <= 0.125
+           "sent": {k: summary(v[1]) for k, v in moved.items()},
+           "renderer": dict(zip(("draws", "corners between pixels", "corners moved"), layer))}
+    res["pass"] = (not left and layer[0] > 0 and layer[1] > 0 and layer[2] == 0 and
+                   all(res["sent"][k]["steps"] > 200 and res["sent"][k]["worst"] <= 0.125
                                     for k in ("tile", "blip")))
     with open(os.path.join(out, "result.json"), "w") as f:
         json.dump(res, f, indent=1)

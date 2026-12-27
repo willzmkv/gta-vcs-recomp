@@ -558,14 +558,17 @@ namespace vcs
                 // without us and the primitive keeps its whole pixels
                 vcs_hook::CheckpointDefer defer;
                 const uint32_t ra = GPR_U32(ctx, 31);
-                if (vcs_hook::callGuest(g_origRender, kIm2DRender, ra, rdram, ctx, runtime))
+                bool placed = vcs_hook::callGuest(g_origRender, kIm2DRender, ra, rdram, ctx, runtime);
+                if (placed)
                 {
                     uint32_t end;
                     std::memcpy(&end, rdram + kPacketEnd, 4);
-                    if (!placeExact(rdram, end & PS2_RAM_MASK, xy, 4u, g_edges.load(std::memory_order_relaxed) ? GSHwAnchorLeft : GSHwAnchorCentre) &&
-                        std::getenv("VCS_TRACE_RADAR"))
-                        std::fprintf(stderr, "[radar] a packet not placed\n");
+                    placed = placeExact(rdram, end & PS2_RAM_MASK, xy, 4u,
+                                        g_edges.load(std::memory_order_relaxed) ? GSHwAnchorLeft : GSHwAnchorCentre);
                 }
+                static const bool tracing = std::getenv("VCS_TRACE_RADAR") != nullptr;
+                if (!placed && tracing)
+                    std::fprintf(stderr, "[radar] a packet not placed\n");
                 return;
             }
             g_origRender(rdram, ctx, runtime);
