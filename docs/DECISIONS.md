@@ -2046,4 +2046,5 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - First names, as the characters call each other. Phil Collins keeps both: Phil alone is Phil Cassidy.
 - One colour for everybody, the pink the game highlights with and Brief shows its speakers in. Subtitle colour: White leaves the name
   coloured and makes only the line white.
+- A line that needs one more row than fits, with its name, is drawn higher: neither the name nor the line's end is dropped.
 - A line whose speaker has no name gets none, and neither does an instruction.

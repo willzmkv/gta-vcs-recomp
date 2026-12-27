@@ -7,7 +7,9 @@
 #include "game/vcs_speakers.h"
 #include "ps2_runtime_macros.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -22,6 +24,8 @@ namespace vcs::subnames
         constexpr uint32_t kSetMessage = 0x0031D8A8u;
         constexpr uint32_t kQueue = 0x00741210u; // the first message: the text's address in the text table ... +0xC when it began
         constexpr uint32_t kTextTables = 0x0048A2A0u;
+        constexpr uint32_t kHud = 0x0048F374u, kOptions = 0x0048F3D0u;
+        constexpr uint32_t kRect = 0x0006F000u; // guest scratch: the higher place, four floats
         constexpr uint32_t kMessage = 0x1Cu, kMessageKind = 0x21Cu, kMessageSize = 256u;
 
         std::atomic<bool> g_on{false}, g_plain{false};
@@ -79,6 +83,59 @@ namespace vcs::subnames
             return u"~y~" + std::u16string(name.begin(), name.end()) + u": ~w~" + body;
         }
 
+        // The rows FUN_00262818 breaks a text into, `width` across: a word goes on the next row when it would pass the edge; a
+        // letter's advance is rounded up to a whole unit
+        int rowsOf(const uint8_t *ram, uint32_t font, uint32_t text, float left, float right)
+        {
+            const uint32_t options = rd32(ram, kOptions);
+            const float scale = vcs_guest::rdf(ram, font + 0x20u) * (options && rd32(ram, options + 0x30u) ? 0.75f : 1.0f);
+            const uint32_t letters = rd32(ram, font + 8u), count = rd32(ram, font) & 0xFFFFu, line = rd32(ram, font + 4u);
+            const bool proportional = rd32(ram, font + 0x24u) != 0u;
+            const auto at = [&](uint32_t a) { return rd32(ram, a & ~3u) >> ((a & 2u) * 8u) & 0xFFFFu; };
+            const auto advance = [&](uint32_t c) {
+                for (uint32_t i = 0; i < count; ++i)
+                    if (const uint32_t e = letters + i * 14u; at(e + 8u) == c)
+                        return static_cast<int>(std::ceil((proportional ? static_cast<int16_t>(at(e + 2u)) : static_cast<int>(line & 0xFFFFu)) * scale));
+                return 0;
+            };
+            const int edge = static_cast<int>(right) - static_cast<int>(left);
+            int rows = 1, row = 0, word = 0;
+            const auto endWord = [&] {
+                if (row > 0 && row + word > edge)
+                {
+                    ++rows;
+                    row = 0;
+                }
+                row += word;
+                word = 0;
+            };
+            for (uint32_t i = 0; i < kMessageSize; ++i)
+            {
+                const uint32_t c = at(text + i * 2u);
+                if (!c)
+                    break;
+                if (c == u'~' && i + 2u < kMessageSize && at(text + i * 2u + 4u) == u'~')
+                {
+                    if (at(text + i * 2u + 2u) == u'n')
+                    {
+                        endWord();
+                        ++rows;
+                        row = 0;
+                    }
+                    i += 2u;
+                }
+                else if (c == u' ')
+                {
+                    endWord();
+                    row += advance(c);
+                }
+                else
+                    word += advance(c);
+            }
+            endWord();
+            return rows;
+        }
+
         PS2_GUEST_CC void setMessage(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         {
             g_shown = false;
@@ -105,6 +162,23 @@ namespace vcs::subnames
     void setOn(bool on) { g_on.store(on, std::memory_order_relaxed); }
     void setPlainLines(bool on) { g_plain.store(on, std::memory_order_relaxed); }
     bool shown() { return g_shown; }
+
+    void beforeText(uint8_t *ram, R5900Context *ctx)
+    {
+        // render(font, string, x, y, colour, rect, wrap, shadow); the message is set from its rect's top (+0xC) down
+        const uint32_t font = GPR_U32(ctx, 4), text = GPR_U32(ctx, 5), rect = GPR_U32(ctx, 9);
+        if (!g_shown || text != rd32(ram, kHud) + kMessage)
+            return;
+        const float left = vcs_guest::rdf(ram, rect), bottom = vcs_guest::rdf(ram, rect + 4u), right = vcs_guest::rdf(ram, rect + 8u),
+                    top = vcs_guest::rdf(ram, rect + 0xCu);
+        const float height = std::ceil(static_cast<float>(rd32(ram, font + 4u) >> 16) * vcs_guest::rdf(ram, font + 0x20u));
+        const float over = std::min(top, top + static_cast<float>(rowsOf(ram, font, text, left, right)) * height - bottom);
+        if (!(over > 0.0f))
+            return;
+        const float higher[4] = {left, bottom, right, top - over}; // (the glyphs are cut at the rect: its bottom stays)
+        std::memcpy(ram + kRect, higher, sizeof(higher));
+        SET_GPR_U32(ctx, 9, kRect);
+    }
 
     void install(PS2Runtime &runtime) { vcs_hook::replace(runtime, kSetMessage, &setMessage, g_orig, "subnames"); }
 }

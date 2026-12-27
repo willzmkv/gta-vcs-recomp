@@ -2076,7 +2076,10 @@ Read with `tools/eedecomp.py` and the rig (`prompts subtitles` counts the switch
   Those two are its only callers, both with the queue's first message, so the queue still says which text it is.
   With the names on, that leaf is replaced: `~y~Vic: ~w~` before the line, by the key's speaker (`vcs_speakers.cpp`). The table's
   addresses are left alone (Brief finds the text by them). `~y~` is the game's pink (ED,82,B4); a subtitle's own colour is white
-  (`FUN_003F3C30`). No spoken line shares its text with another key in any of the disc's six files.
+  (`FUN_003F3C30`). The message starts at its rect's top (justify 0xA: centred, from the top) and in play three rows of 15 units fit above
+  its bottom, 267; a fourth is cut. The name could push a line into that row (137 letters did), so the render call of a line with a
+  name gets a rect that starts higher (`beforeText`; the rows counted as `FUN_00262818` breaks them: each letter's advance is
+  ceil(width x scale), a row ends before the word that would pass the edge). No spoken line shares its text with another key in any of the disc's six files.
 - **Subtitles on or off** is the game's own option: `*(0x48F3D0) + 0xC` (`FUN_002AF0F8`), 0 on a new card. Off, a cutscene's lines are
   still copied to CHud +0x1C but not drawn.
 

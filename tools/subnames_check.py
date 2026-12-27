@@ -3,9 +3,10 @@
 
     python tools/subnames_check.py [OUT] [--port 47900] [--rhi vulkan] [--size 1280x720]
 
-Two hidden games side by side. "queue": the game's own texts put into its message queue: a named line, a line spoken by nobody
-known, an instruction, the longest line of all; the text the HUD gets (CHud +0x1C) and, on the screen, the name's colour beside
-the line's, in the game's letters, in Oswald and with Subtitle colour: White; Brief. "story": a new game from an empty card, the
+Three hidden games side by side. "queue": the game's own texts put into its message queue: a named line, a line spoken by nobody
+known, an instruction; the text the HUD gets (CHud +0x1C) and, on the screen, the name's colour beside
+the line's, in the game's letters, in Oswald and with Subtitle colour: White; Brief. "long": lines that
+need one more row with the name than without. "story": a new game from an empty card, the
 first cutscene's and the first mission's own lines. Pictures go to OUT (build/subnames). No text of the game is printed."""
 import argparse
 import os
@@ -19,6 +20,7 @@ import rig
 import toolchain as tc
 
 QUEUE, MESSAGES, NOW, HUD, TEXTS, OPTIONS = 0x741210, 0x72CB70, 0x4CD104, 0x48F374, 0x48A2A0, 0x48F3D0
+SCRATCH = 0x70000  # the text mods' room for a text (vcs_textmod.cpp); none is on here
 NONE = 0xFFFFFFFF
 
 
@@ -84,11 +86,11 @@ class Run:
         time.sleep(0.4)
 
 
-def colours(path):
-    """(pink pixels, white pixels) in the lower part of the picture"""
+def colours(path, top=7):
+    """(pink pixels, white pixels) below `top` tenths of the picture"""
     w, h, rows = tc.read_png(path)
     pink = white = 0
-    for row in rows[h * 7 // 10:]:
+    for row in rows[h * top // 10:]:
         step = len(row) // w
         for x in range(w // 6 * step, w * 5 // 6 * step, step):
             r, g, b = row[x], row[x + 1], row[x + 2]
@@ -128,20 +130,6 @@ def queue(run):
             pink, white = colours(run.shot("%s_%d" % (label, big)))
             run.check("the name's colour beside the line's, %s, kind %d" % (label, big), pink > before[0] + 60 and white > 200,
                       (before, pink, white))
-    run.put(texts[other])
-    # the longest line of all, as it wraps
-    longest = max((k for k in said if run.who[k]), key=lambda k: len(utf16(g, said[k])) + len(short(run.who[k])))
-    run.setting("subtitle_size", 150)
-    run.setting("subtitle_names", 0)
-    run.put(said[longest])
-    run.shot("longest_150_off")
-    run.setting("subtitle_names", 1)
-    for size in (100, 150):
-        run.setting("subtitle_size", size)
-        run.put(said[longest])
-        run.shot("longest_%d" % size)
-        run.put(said[longest], 1)
-        run.shot("longest_%d_big" % size)
     # Brief keeps the speaker apart from the line, once
     g.cmd("poke 0x%x %s" % (MESSAGES, struct.pack("<9I", said[named], *(NONE,) * 6, 0, 0).hex()))
     g.cmd("gmenu brief")
@@ -149,6 +137,30 @@ def queue(run):
     rows = [r.split("\t") for r in g.cmd("gmenu rows").removeprefix("ok").strip(" \n").split(" | ")]
     run.check("Brief", len(rows) == 1 and rows[0][1] == "dialogue:" + run.who[named] and rows[0][0].strip() == plain.replace("~n~", " ").strip(),
               [r[1:] for r in rows])
+
+
+def long_lines(run):
+    """Lines of our own under a named line's key: with the name, nothing of them may be lost below the screen."""
+    g = run.g
+    g.wait_ingame()
+    g.set_time(23, 0)
+    run.subtitles_on()
+    texts = table(g)
+    named = next(k for k in texts if run.who.get(k))
+    entry = g.u32(g.u32(TEXTS)) + 12 * list(texts).index(named)
+    words = ("Nobody in this town ever told me just how long a sentence may be before its end falls off the screen, and that is a real pity, "
+             "so here is one more of them for you")
+    for font, length, size in ((0, 139, 100), (0, 155, 100), (1, 139, 100), (1, 155, 100), (1, 95, 150)):
+        g.cmd("poke 0x%x %s" % (SCRATCH, (words[:length - 5].rstrip() + " END.\0").encode("utf-16-le").hex()))
+        g.cmd("poke 0x%x %s" % (entry, struct.pack("<I", SCRATCH).hex()))
+        run.setting("subtitle_font", font)
+        run.setting("subtitle_size", size)
+        white = []
+        for names in (0, 1):
+            run.setting("subtitle_names", names)
+            run.put(SCRATCH)
+            white.append(colours(run.shot("%d_%d_%d_%s" % (font, length, size, "on" if names else "off")), 5)[1])
+        run.check("%d letters, whole with the name, font %d at %d %%" % (length, font, size), white[1] > white[0] * 0.98 > 500, white)
 
 
 def story(run):
@@ -197,8 +209,9 @@ def main():
     ap.add_argument("--story", type=float, default=60, help="seconds of the new game")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    os.environ.setdefault("VCS_GAME_SLOTS", "2")  # both games at once
+    os.environ.setdefault("VCS_GAME_SLOTS", "3")  # all games at once
     runs = [(queue, Run(a, "queue", a.port, rig.default_save())),
+            (long_lines, Run(a, "long", a.port + 2, rig.default_save())),
             (story, Run(a, "story", a.port + 1, None))]
 
     def go(what, run):

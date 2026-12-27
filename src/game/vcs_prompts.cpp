@@ -1656,7 +1656,10 @@ namespace vcs::prompts
             g_inSubFont = g_subIn && (GPR_U32(ctx, 4) & kRamMask) == kSubFont;
             g_shadow = GPR_U32(ctx, 11) != 0;
             if (g_subMode == SubMode::Subtitle)
+            {
                 g_lineNamed = subnames::shown();
+                subnames::beforeText(rdram, ctx);
+            }
             // Subtitle shadow Off: the drop shadow pass of Oswald's text not drawn (print calls render twice, the shadow
             // first; nothing reads what it returns) - the help box keeps the game's
             if (g_inSubFont && g_shadow && g_subMode == SubMode::Subtitle && !g_subShadow.load(std::memory_order_relaxed))
