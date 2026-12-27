@@ -3196,8 +3196,11 @@ Found by a helper agent reading the decompiled code (its findings are also the h
   had bit 0 at 49 points over both islands at 1:00, and the draw log (F12) shows the lamps', the far lamps' and the cars'
   lights with `ztst=2` (the cars' were noted here as untested before: wrong). Bit 3, the cars' lights, adds a line of
   sight test (`FUN_0018FC88`) repeated every 2000 ms, its result in bit 4. With `VCS_HD_CORONADEBUG=3` the lamps behind
-  walls show, without it none did, in the same 12 views (3440x1440, FSR 4.1). Levels 3 to 5 draw in front of everything:
-  no evidence for a depth bug.
+  walls show, without it none did, in the six views tried with buildings in front of lamps (3440x1440, FSR 4.1). Nor does
+  FSR leave a trail: 18 poses downtown, each at the end of a run-up at 12 to 25 m/s and again standing still, have the
+  same glows with `VCS_UPSCALE=4` and `=0`. What looks like it: a lamp whose dark post is lost against a building far
+  behind it (seen from (-1028, -297), the post at (-1013, -274)). Levels 3 to 5 draw in front of everything: no evidence
+  for a depth bug.
 
 ### 9l. Parked cars: the car generators (2026-11-12)
 
