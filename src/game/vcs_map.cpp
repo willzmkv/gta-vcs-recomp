@@ -437,7 +437,18 @@ namespace vcs::map
 
     bool onFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (!g_asked.load(std::memory_order_relaxed) || !rdram || !ctx || !runtime)
+        if (!rdram || !ctx || !runtime)
+            return true;
+        if (const uint32_t options = rd32(rdram, kOptions); vcs_guest::inRam(options, 0x80u) && rd32(rdram, options + kTargetSet) &&
+            vcs_guest::inRam(rd32(rdram, kRadar), 0x1B10u) && gps::arrived(rdram))
+        {
+            Caller call(rdram, ctx, runtime);
+            if (call.ready())
+                clearTarget(rdram, call);
+            if (call.stopping())
+                return false;
+        }
+        if (!g_asked.load(std::memory_order_relaxed))
             return true;
         std::vector<Job> jobs;
         {

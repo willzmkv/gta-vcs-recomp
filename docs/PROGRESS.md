@@ -1347,7 +1347,10 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_HD_TWINS=1` | HD world: once a minute, how many of the replaced low-detail sectors have a detailed record at the same centre and radius (`[hdtwin]`) |
 | `VCS_HD_FADE=<seconds>` | HD world: the detail's fade in / out on the horizon (default 1; 0 none) |
 | `VCS_HD_CORONAS=0` | HD world: the street lamps' coronas stay the game's (~80 m) with the detailed city further on |
-| `VCS_HD_CORONADEBUG=1` | HD world: a few far lamp coronas' projection logged every 300 frames (`[hdcorona]`); `=2` quads 6x larger, `=3` in front of everything, `=4` marker vertex colours (what reaches the renderer), `=5` every far light that drops below 30 % of its alpha the frame before, with distance, light type and whether the game draws one there, and the corona table's use every 150 frames (`[hdcorona-dip]`) |
+| `VCS_HD_CORONADEBUG=1` | HD world: a few far lamp coronas' projection logged every 300 frames (`[hdcorona]`); `=2` quads 6x larger, `=3` in front of everything, `=4` marker vertex colours (what reaches the renderer), `=5` every far light that drops below 30 % of its alpha the frame before, with distance, light type and whether the game draws one there, and the corona table's use every 150 frames (`[hdcorona-dip]`); `=6` every far light's drawn half width, half height and alpha, every 10th frame (`[hdcorona6]`) |
+| `VCS_HD_CORONA_EASE=0` | HD world: a steady far lamp's corona keeps the capped far size up to where the game's own takes over (it jumped 2.6 times there; game-internals.md 9k) |
+| `VCS_CORONA_ASPECT=0` | the coronas' width as the game works it out: too wide in widescreen (game-internals.md 9k) |
+| `VCS_TRACE_CORONA=1` | every sprite `CCoronas::Render` draws: position, depth, half width before and after the widescreen correction, half height, alpha (`[corona]`) |
 | `VCS_HD_PKTDEBUG=1`, `VCS_HD_NODRAW=1`, `VCS_HD_DRAWMODE=1\|2\|3`, `VCS_HD_FREE_DELAY=n` | HD world (vcs_world_hd.cpp): cached packets put on the free ring / freed / CALLed after their free (`[hdworld-pkt]`); extra cells not drawn; bisection modes; arena reuse delay |
 | `VCS_GS_STATS=s` | GS state histogram |
 | `VCS_SELFTEST_FSR_BENCH=1` (with `VCS_SELFTEST=1`) | what FSR 3.1 / 4.1 alone cost on this card, per API and size, without the game (`selftest.cpp`) |
@@ -1416,7 +1419,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_TRACE_MOON=1` | the Moon's place, depth and size each frame: as the original cut it and as drawn now |
 | `VCS_RADAR_EXACT=0` | the radar's map and blips at whole pixels of 640x448, as the PS2 (default: sixteenths; game-internals.md, the radar) |
 | `VCS_TRACE_RADAR=n` | log n of the radar's map tiles and blips: the whole pixels Im2D was given and the game's floats (`tools/radar_check.py`) |
-| `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; the command says the ways as last worked out |
+| `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; with it on, the destination is taken off on arrival; the command says the ways as last worked out (closed: metres on alleys and yards) |
 | `VCS_MENU_MOUSE=0` | the game's pause menu without the mouse (Enter / Escape as Cross / Triangle stay; game/vcs_frontend.h) |
 | `VCS_PROMPTS=0..4` | Enhancements > Button prompts for this run: 0 Original, 1 Automatic, 2 PlayStation, 3 Xbox, 4 Keyboard & mouse (the menu shows it read-only) |
 | `VCS_PROMPTS_HOOKS=0` | none of the button prompts' hooks (the setting then does nothing; game/vcs_prompts.h) |

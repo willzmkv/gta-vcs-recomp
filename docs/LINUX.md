@@ -197,6 +197,16 @@ build folder is one of its own (`../vcs-agent-build-wincross`).
   games of the same check need two build folders, or they write one log.
 - **What it covers**: that it compiles, the game's logic, both renderers through vkd3d-proton and RADV. Not Windows' own heap, its
   graphics drivers, or the launcher's installation.
+- **Memory over 90 minutes** (2.0.0, D3D12, 1080p, 60 fps, the soak's spots changed every 30 s; the process' own memory, RssAnon,
+  2026-12-27): 1224 MB after 10 minutes, 1272 after 30, 1287 after 50, 1311 after 60, 1322 at the end; +2.5 MB a minute over minutes
+  10-25, then 0.6 (25-40), 0.9 (40-55), 0.2 (55-70) and 0.5 (70-90): the growth slows as the Linux build's does (PERFORMANCE.md), and
+  no leak was found - under Proton, which says nothing of Windows' own heap. The
+  build of 2026-12-24 beside it grew by 3.1 and 0.8 MB a minute over minutes 10-40 and froze at 42 minutes; its freeze report does not
+  say where, so whether it is one of the hangs fixed since (game-internals.md 9e) is not known.
+- **Shown runs on a nested KWin need a D-Bus session of their own** (`dbus-run-session --config-file` with a bus that has no service
+  folders): on the desktop's bus every KWin hears the same global shortcuts, so closing a window can close the test games as well.
+  Two runs ended in the same second as the user's own game, most likely this way: one `Window Close` through kglobalaccel closed both
+  of two nested KWins that shared a bus.
 
 First result (`exp/native-cxx`): the branch did not compile for Windows (`std::abs` without `<cstdlib>`, `display_pace.h`). With that
 fixed, on D3D12 and Vulkan: `radar_check`, `hud_check`, `gps_check`, `limits_check`, `fsr_check` pass and 25 minutes of driving in a

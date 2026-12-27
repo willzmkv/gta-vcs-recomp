@@ -16,4 +16,7 @@ namespace vcs::gps
 
     // Game thread: the routes as they are now, for the global menu's map (empty: off, inside, nowhere to go).
     std::vector<menu::MapRoute> routes(uint8_t *ram);
+
+    // Game thread: the player has reached the destination they set (never with the GPS off).
+    bool arrived(const uint8_t *ram);
 }

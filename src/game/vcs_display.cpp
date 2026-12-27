@@ -26,6 +26,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_hw.h"
+#include "util/env.h"
 #include <ps2_recompiled_functions.h>
 
 #include <algorithm>
@@ -371,8 +372,42 @@ namespace vcs
             }
         }
 
+        // CCoronas::Render (FUN_0027C418) sizes its sprites with CalcScreenCoors' width, which divides by the game's aspect
+        // global: 4:3 under Hor+, so every glow was drawn aspectWidening() times too wide (1.33 at 16:9, 1.78 at 21:9). Its
+        // half width ($f15) is corrected on the way into the sprite routines, by the pass's own return addresses; the
+        // entry check keeps a call the scheduler resumes from being narrowed twice (game-internals.md 9k).
+        void roundCorona(R5900Context *ctx, uint32_t entry)
+        {
+            if (ctx->pc != entry)
+                return;
+            const uint32_t ra = GPR_U32(ctx, 31);
+            if (ra != 0x0027C9D4u && ra != 0x0027CC90u && ra != 0x0027CA98u && ra != 0x0027CB44u)
+                return;
+            const float before = ctx->f[15];
+            ctx->f[15] = before * coronaWidthFactor();
+            static const bool trace = std::getenv("VCS_TRACE_CORONA") != nullptr;
+            if (trace)
+                std::fprintf(stderr, "[corona] ra %08x x %.1f y %.1f depth %.1f half %.2f -> %.2f x %.2f alpha %d\n", ra, ctx->f[12],
+                             ctx->f[13], ctx->f[14], before, ctx->f[15], ctx->f[16], GPR_S32(ctx, 7));
+        }
+
+        PS2Runtime::RecompiledFunction g_origCoronaSprite = nullptr, g_origCoronaSpriteOwn = nullptr;
+
+        PS2_GUEST_CC void coronaSprite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            roundCorona(ctx, 0x003A0D08u);
+            g_origCoronaSprite(rdram, ctx, runtime);
+        }
+
+        PS2_GUEST_CC void coronaSpriteOwn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            roundCorona(ctx, 0x003A12B0u);
+            g_origCoronaSpriteOwn(rdram, ctx, runtime);
+        }
+
         PS2_GUEST_CC void renderOneXluSprite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            roundCorona(ctx, 0x003A03A8u);
             // Skip vanilla Moon call inside CClouds::Render (drawn by drawFixedMoon instead),
             // matched strictly by unique return address 0x0018D1AC so scheduler unwinds cannot bypass it.
             if (g_moonFix && GPR_U32(ctx, 31) == 0x0018D1ACu)
@@ -411,6 +446,12 @@ namespace vcs
 
     float aspectWidening() { return g_widening.load(std::memory_order_relaxed); }
 
+    float coronaWidthFactor()
+    {
+        static const bool on = vcs_env::defaultOn("VCS_CORONA_ASPECT");
+        return on ? 1.0f / std::clamp(aspectWidening(), 0.5f, 4.0f) : 1.0f;
+    }
+
     // The reflection map is the 128x128 copy of the frame into FBP 420 that car paint samples (game-internals.md 6g): a
     // flat panel shows one of its texels, so the GS's four taps out of ~5 x 3.5 frame pixels make the panel jump as the
     // camera moves. Smooth reads the copy through the renderer's filter (gsHwSetTargetFilter); the bloom at FBP 420 is
@@ -430,17 +471,22 @@ namespace vcs
         runtime.replaceFunction(0x002804C8u, &cutsceneBars);
         if (const char *e = std::getenv("VCS_MOON_FIX"); e && *e == '0')
             g_moonFix = false;
+        g_origRenderOneXluSprite = runtime.lookupFunction(0x003A03A8u); // the Moon's, the sun's and the flares' sprite
+        if (g_origRenderOneXluSprite)
+            runtime.replaceFunction(0x003A03A8u, &renderOneXluSprite);
+        if ((g_origCoronaSprite = runtime.lookupFunction(0x003A0D08u)))
+            runtime.replaceFunction(0x003A0D08u, &coronaSprite);
+        if ((g_origCoronaSpriteOwn = runtime.lookupFunction(0x003A12B0u)))
+            runtime.replaceFunction(0x003A12B0u, &coronaSpriteOwn);
         if (g_moonFix)
         {
             g_origCloudsFogReset = runtime.lookupFunction(0x0039FED8u);
             g_origCalcScreenCoors = runtime.lookupFunction(0x0039FC48u);
             g_origRwRenderStateSet = runtime.lookupFunction(0x00175198u);
-            g_origRenderOneXluSprite = runtime.lookupFunction(0x003A03A8u);
             if (g_origCloudsFogReset && g_origCalcScreenCoors &&
                 g_origRwRenderStateSet && g_origRenderOneXluSprite)
             {
                 runtime.replaceFunction(0x0039FED8u, &cloudsFogReset);
-                runtime.replaceFunction(0x003A03A8u, &renderOneXluSprite);
             }
         }
         // VCS's render targets by what they are (game-internals.md 6g; docs/FULLY_NATIVE.md step 3d). The reflection map

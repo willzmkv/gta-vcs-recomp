@@ -11,6 +11,10 @@ namespace vcs
     void setAspectWidening(float r);
     float aspectWidening();
 
+    // What a corona's half width is multiplied by so its glow stays round in Hor+: 1 / aspectWidening(), exactly 1 at 4:3
+    // or with VCS_CORONA_ASPECT=0. For the game's own coronas (hooked here) and the far lamps' (vcs_world_hd_coronas.cpp).
+    float coronaWidthFactor();
+
     // Car reflections (no setting: Auto, main.cpp; VCS_REFLECTIONS for one run): how the reflection map (FBP 420, 128 wide) reads the frame. 0 Original (the GS's four
     // bilinear taps per map texel), 1 Smooth (a filter over each texel's whole footprint), 2 Auto (Smooth above 1x
     // internal resolution, Original at 1x). docs/game-internals.md 6g. Any thread, any time.

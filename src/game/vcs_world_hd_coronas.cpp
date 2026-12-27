@@ -19,10 +19,12 @@
 // work.
 #include "game/vcs_world_hd_coronas.h"
 
+#include "game/vcs_display.h"
 #include "game/vcs_world_hd.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
+#include "util/env.h"
 
 #include <algorithm>
 #include <atomic>
@@ -64,7 +66,7 @@ namespace vcs::world_hd_coronas
         // how far the lamps reach per setting (the detailed city's), and the fade over its last metres
         constexpr float kReach[] = {0.0f, 450.0f, 580.0f, 720.0f};
         constexpr float kEdgeFade = 100.0f;
-        // A far light's size (Project2DFX's distant lights, source/LODLights.ixx): at most kMaxSize metres (the game's
+        // The size of a far light (farSize below; Project2DFX's distant lights, source/LODLights.ixx): at most kMaxSize metres (the game's
         // neon signs register 3-5 m: too big from afar - the player, 2026-11-12), times a growth from 1 at kGrowFrom to
         // kGrowMax at kGrowTo, so a light 600 m away is still a few pixels without a floor on its screen size (the earlier
         // 3-pixel floor kept every far light the same size - pixel-snapped, shimmering).
@@ -500,6 +502,7 @@ namespace vcs::world_hd_coronas
             const uint32_t globals = rd32(kRenderGlobals);
             const float scale = valid(globals + kSizeScale) ? rdf(globals + kSizeScale) : 1.0f;
             const float cx = rdf(kCameraPos), cy = rdf(kCameraPos + 4u), cz = rdf(kCameraPos + 8u);
+            const float narrow = vcs::coronaWidthFactor(); // round in Hor+, as the game's own (vcs_display.cpp)
             uint32_t n = 0, drawn = 0;
             for (const Light &l : g_lights)
             {
@@ -521,7 +524,6 @@ namespace vcs::world_hd_coronas
                 const float lreach = l.traffic ? reach * kTrafficReach : reach;
                 a *= std::clamp((lreach - d) / (l.traffic ? kEdgeFade * 0.5f : kEdgeFade), 0.0f, 1.0f);
                 a *= 1.0f - (1.0f - kFarDim) * std::clamp((d - kDimFrom) / (lreach - kDimFrom), 0.0f, 1.0f);
-                const float growth = std::clamp(1.0f + (kGrowMax - 1.0f) * (d - kGrowFrom) / (kGrowTo - kGrowFrom), 1.0f, kGrowMax);
                 const int alpha = int(a * 255.0f);
                 if (g_debugLevel == 5 && l.type != 2 && l.type != 3 && l.type < 10)
                 {
@@ -534,8 +536,8 @@ namespace vcs::world_hd_coronas
                 // the sprite as CCoronas::Render sizes it: 448 / depth per metre, wider by 1.4285715 / the aspect, grown
                 // near the camera by kSizeGrow (0 in the city), the colour divided by the same
                 const float f = 1.0f + grow * std::min(w, 40.0f) * 0.025f;
-                const float h = 448.0f / w, ws = h * 1.4285715f / aspect;
-                const float size = std::min(l.size, kMaxSize) * growth * scale * (g_debugLevel >= 2 ? 6.0f : 1.0f); // (=2: big)
+                const float h = 448.0f / w, ws = h * 1.4285715f / aspect * narrow;
+                const float size = farSize(l.size, l.show, l.traffic || l.type > 1u, d, lreach) * scale * (g_debugLevel >= 2 && g_debugLevel < 6 ? 6.0f : 1.0f); // (=2: big)
                 float hw = size * ws * f, hh = size * h * f;
                 if (hh > 0.0f && hh < kMinHalf)
                 {
@@ -547,7 +549,7 @@ namespace vcs::world_hd_coronas
                 const float depth = w - kBias;
                 const float z24 = (zA * depth + zB) / (zC * depth);
                 uint32_t z = z24 > 0.0f ? uint32_t(int32_t(z24)) >> 4 : 0u;
-                if (g_debugLevel >= 3)
+                if (g_debugLevel >= 3 && g_debugLevel < 6)
                     z = 60000u; // (=3: in front of everything, to see where they land)
                 const int ir = int(float(l.r) / f) & 0xFF, ig = int(float(l.g) / f) & 0xFF, ib = int(float(l.b) / f) & 0xFF;
                 const uint8_t r = uint8_t((ir * alpha) >> 8), g = uint8_t((ig * alpha) >> 8), b = uint8_t((ib * alpha) >> 8);
@@ -586,6 +588,8 @@ namespace vcs::world_hd_coronas
                     ++n;
                 }
                 ++drawn;
+                if (g_debugLevel == 6 && (g_statFrames.load(std::memory_order_relaxed) % 10u) == 0u)
+                    std::fprintf(stderr, "[hdcorona6] %.1f %.1f %.1f type %u depth %.1f half %.2f x %.2f alpha %d\n", l.x, l.y, l.z, l.type, w, hw, hh, alpha);
                 if (g_debug && drawn <= 3u && (g_statFrames.load(std::memory_order_relaxed) % 300u) == 0u)
                     std::fprintf(stderr, "[hdcorona] lamp (%.1f %.1f %.1f) d %.0f -> screen %.1f %.1f depth %.1f half %.1f x %.1f z %u alpha %d rgb %d %d %d\n",
                                  l.x, l.y, l.z, d, sx, sy, w, hw, hh, z, alpha, ir, ig, ib);
@@ -729,6 +733,24 @@ namespace vcs::world_hd_coronas
                 g_texture = getRegU32(ctx, 5);
             g_stateSet(rdram, ctx, runtime);
         }
+    }
+
+    // At most kMaxSize metres, growing with distance; but a steady lamp (the avenue's: 4 m, shown to 300 m) has the game's
+    // own size where the game draws it too, and eases down to the far size from there to the reach. With the far size
+    // right up to the hand-over the glow grew 2.6 times beyond perspective between 300 and 150 m: small, then huge (the
+    // player, 2026-12-27).
+    float farSize(float size, float show, bool capped, float d, float reach)
+    {
+        static const bool ease = vcs_env::defaultOn("VCS_HD_CORONA_EASE");
+        capped = capped || !ease;
+        // (a steady lamp grows only past its show distance: the game's own does not grow)
+        const float from = capped ? kGrowFrom : std::max(kGrowFrom, show);
+        const float growth = std::clamp(1.0f + (kGrowMax - 1.0f) * (d - from) / (kGrowTo - kGrowFrom), 1.0f, kGrowMax);
+        const float small = std::min(size, kMaxSize);
+        if (capped)
+            return small * growth;
+        const float t = reach > show ? std::clamp((d - show) / (reach - show), 0.0f, 1.0f) : 0.0f;
+        return (size + (small - size) * t) * growth;
     }
 
     void install(PS2Runtime &runtime)

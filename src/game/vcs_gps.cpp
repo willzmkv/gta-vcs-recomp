@@ -2,7 +2,8 @@
 //
 // The roads are the traffic's path nodes, all in memory at once (docs/game-internals.md 12i). The way starts on the road next to
 // the player and ends on the one next to the target - the nearest piece of road, not the nearest node - and keeps to the
-// traffic's direction where a road has lanes one way only.
+// traffic's direction where a road has lanes one way only. What the traffic is kept out of - the alleys behind the houses, yards,
+// the beach - is for a start or an end that lies on it.
 //
 // The radar's line is drawn before its blip pass FUN_00113418: over the map, under the marks and the player's arrow. The game's
 // 2D has whole pixels of 640x448, in which a turning line would shake; drawHudStrip (vcs_hud.h) keeps the fractions.
@@ -42,6 +43,7 @@ namespace vcs::gps
         constexpr uint32_t kOptions = 0x0048F3D0u, kRadarMiddle = 0x004D3E68u, kRadarSin = 0x004D3E70u, kRadarCos = 0x004D3E74u;
         constexpr uint32_t kScaleX = 0x0048A0D8u, kScaleY = 0x0048A0DCu; // the 2D's units (480x272) to pixels
         constexpr float kArrived = 20, kShortLeg = 15, kOffRoute = 30;  // metres
+        constexpr float kOnRoad = 8, kStreetNear = 100, kLongAlley = 60, kEndNear = 80;
         constexpr uint32_t kOwnColour = 0xFF0000;                       // as the game paints the destination's mark
 
         enum Mode { Off, InVehicle, Always };
@@ -53,13 +55,14 @@ namespace vcs::gps
         {
             float x, y, z;
             uint32_t first, count;
-            bool water, off; // off: a road the traffic is kept out of
+            bool water, off, bridge; // off: a road the traffic is kept out of; bridge: between the islands (off as well)
         };
         struct Link
         {
             uint32_t to;
             float cost, length;
             bool against; // the traffic's direction
+            bool closed;  // no street: an alley, a yard, the beach
         };
         struct Roads
         {
@@ -83,7 +86,7 @@ namespace vcs::gps
                 const uint32_t at = nodes + i * 10;
                 const int z = int8_t(rd8(ram, at + 4)), flags = rd16(ram, at + 8);
                 out.nodes[i] = {int16_t(rd16(ram, at)) * 0.125f, int16_t(rd16(ram, at + 2)) * 0.125f, float(z < 0 ? z - 100 : z),
-                                rd16(ram, at + 6), uint32_t(flags & 0xF), (flags & 0x100) != 0, (flags & 0x20) != 0};
+                                rd16(ram, at + 6), uint32_t(flags & 0xF), (flags & 0x100) != 0, (flags & 0x20) != 0, (flags & 0x40) != 0};
             }
             for (Node &n : out.nodes)
             {
@@ -100,7 +103,8 @@ namespace vcs::gps
                     const bool itsNode = (rd16(ram, lane) & 0x3FFF) == to;
                     const bool against = !(itsNode ? toItsNode : back) && (itsNode ? back : toItsNode);
                     const float length = std::hypot(t.x - n.x, t.y - n.y);
-                    out.links.push_back({to, length * (against ? 8.0f : 1.0f) * (n.off || t.off ? 1.4f : 1.0f), length, against});
+                    const bool off = n.off || t.off, closed = off && !n.bridge && !t.bridge;
+                    out.links.push_back({to, length * (against ? 8.0f : 1.0f) * (closed ? 20.0f : off ? 1.4f : 1.0f), length, against, closed});
                 }
                 n.count = uint32_t(out.links.size()) - n.first;
             }
@@ -117,12 +121,12 @@ namespace vcs::gps
 
         // Roads run over each other: a height difference counts for more than the way across. A destination of the player's has
         // no height (0), a mark may have none yet (-100). The nearest first; then those up to `more` metres farther (an avenue's
-        // other side).
-        std::vector<Place> roadsNear(const Roads &roads, float x, float y, float z, float more)
+        // other side). Streets only, unless the place is on a closed road (not with `streets`) or no street is near.
+        std::vector<Place> roadsNear(const Roads &roads, float x, float y, float z, float more, bool streets)
         {
             std::vector<Place> out;
             const bool height = std::fabs(z) > 0.5f && z > -99;
-            float best = 1e30f;
+            float bests[2] = {1e30f, 1e30f}; // streets, closed roads
             for (uint32_t i = 0; i < roads.nodes.size(); ++i)
             {
                 const Node &a = roads.nodes[i];
@@ -137,6 +141,7 @@ namespace vcs::gps
                     const float px = a.x + dx * t, py = a.y + dy * t;
                     const float up = height ? std::max(0.0f, std::fabs(a.z + (b.z - a.z) * t - z) - 2) * 10 : 0.0f;
                     const float d = (px - x) * (px - x) + (py - y) * (py - y) + up * up;
+                    float &best = bests[link.closed];
                     if (const float off = std::sqrt(d); off <= best + more)
                     {
                         best = std::min(best, off);
@@ -144,6 +149,9 @@ namespace vcs::gps
                     }
                 }
             }
+            const bool closed = bests[1] < bests[0] && ((bests[1] <= kOnRoad && !streets) || bests[0] > kStreetNear);
+            const float best = bests[closed];
+            std::erase_if(out, [&](const Place &p) { return p.there->closed != closed; });
             std::sort(out.begin(), out.end(), [](const Place &a, const Place &b) { return a.off < b.off; });
             while (!out.empty() && out.back().off > best + more)
                 out.pop_back();
@@ -157,14 +165,15 @@ namespace vcs::gps
         struct Way
         {
             std::vector<MapPoint> points;
-            float length = 0, against = 0; // metres
+            float length = 0, against = 0, closed = 0; // metres; closed: on roads that are no street
             bool arrives = false;
         };
 
-        Way findWay(const Roads &roads, const map::Trip &trip, float x, float y, float z)
+        Way findWay(const Roads &roads, const map::Trip &trip, float x, float y, float z, bool streets = false)
         {
             Way way;
-            const std::vector<Place> starts = roadsNear(roads, trip.x, trip.y, trip.z, 0), ends = roadsNear(roads, x, y, z, 22);
+            const std::vector<Place> starts = roadsNear(roads, trip.x, trip.y, trip.z, 0, streets),
+                                     ends = roadsNear(roads, x, y, z, 22, streets);
             if (starts.empty() || ends.empty())
                 return way;
             const Place &from = starts.front();
@@ -192,7 +201,9 @@ namespace vcs::gps
                 if (c > cost[at])
                     continue;
                 const Node &node = roads.nodes[at];
-                if (const float d = std::hypot(node.x - x, node.y - y); d < nearestD)
+                const bool street = std::any_of(roads.links.begin() + node.first, roads.links.begin() + node.first + node.count,
+                                                [](const Link &l) { return !l.closed; });
+                if (const float d = std::hypot(node.x - x, node.y - y); street && d < nearestD)
                 {
                     nearestD = d;
                     nearest = at;
@@ -247,18 +258,24 @@ namespace vcs::gps
                     way.points.push_back({node.x, node.y});
                     if (i)
                         for (uint32_t k = roads.nodes[nodes[i - 1]].first, e = k + roads.nodes[nodes[i - 1]].count; k < e; ++k)
-                            if (roads.links[k].to == nodes[i] && roads.links[k].against)
-                                way.against += roads.links[k].length;
+                            if (roads.links[k].to == nodes[i])
+                            {
+                                way.against += roads.links[k].against ? roads.links[k].length : 0;
+                                way.closed += roads.links[k].closed ? roads.links[k].length : 0;
+                            }
                 }
             }
             if (way.arrives)
             {
                 way.points.push_back({to.x, to.y});
-                if (std::hypot(to.x - x, to.y - y) <= kShortLeg)
+                if (std::hypot(to.x - x, to.y - y) <= kOnRoad) // (farther, the line would run into the houses)
                     way.points.push_back({x, y});
             }
             for (size_t i = 1; i < way.points.size(); ++i)
                 way.length += std::hypot(way.points[i].x - way.points[i - 1].x, way.points[i].y - way.points[i - 1].y);
+            if (!streets && (!way.arrives || way.closed > kLongAlley)) // a long way between houses: from and to the street beside them
+                if (Way other = findWay(roads, trip, x, y, z, true); other.arrives && (!way.arrives || other.closed < way.closed))
+                    return other;
             return way;
         }
 
@@ -371,11 +388,12 @@ namespace vcs::gps
                     s.x = goal->x;
                     s.y = goal->y;
                     s.at = now;
-                    char text[200];
+                    char text[240];
                     const MapPoint first = s.way.points.empty() ? MapPoint{} : s.way.points.front();
                     const MapPoint last = s.way.points.empty() ? MapPoint{} : s.way.points.back();
-                    std::snprintf(text, sizeof(text), "points=%zu length=%.0f against=%.0f arrives=%d from=%.1f,%.1f to=%.1f,%.1f goal=%.1f,%.1f",
-                                  s.way.points.size(), s.way.length, s.way.against, s.way.arrives, first.x, first.y, last.x, last.y, goal->x, goal->y);
+                    std::snprintf(text, sizeof(text), "points=%zu length=%.0f against=%.0f closed=%.0f arrives=%d from=%.1f,%.1f to=%.1f,%.1f goal=%.1f,%.1f",
+                                  s.way.points.size(), s.way.length, s.way.against, s.way.closed, s.way.arrives, first.x, first.y, last.x, last.y,
+                                  goal->x, goal->y);
                     said = text;
                 }
                 else
@@ -533,6 +551,31 @@ namespace vcs::gps
         return out;
     }
 
+    bool arrived(const uint8_t *ram)
+    {
+        // The destinations the player has been away from, and from the way's end: one set right here is no arrival yet.
+        static uint32_t left = 0, leftEnd = 0;
+        if (g_mode.load(std::memory_order_relaxed) == Off || rd32(ram, kArea))
+            return false;
+        const map::Trip trip = map::trip(const_cast<uint8_t *>(ram));
+        const auto own = std::find_if(trip.goals.begin(), trip.goals.end(), [](const map::Goal &g) { return g.own; });
+        if (!trip.player || own == trip.goals.end())
+            return false;
+        const bool there = std::hypot(own->x - trip.x, own->y - trip.y) < kArrived;
+        if (!there)
+            left = own->mark;
+        bool atEnd = false;
+        if (g_own.have && g_own.mark == own->mark && g_own.way.arrives) // off the road: where the way ends, unless that is far from it
+        {
+            const MapPoint end = g_own.way.points.back();
+            atEnd = std::hypot(end.x - trip.x, end.y - trip.y) < kArrived;
+            if (!atEnd)
+                leftEnd = own->mark;
+            atEnd = atEnd && std::hypot(end.x - own->x, end.y - own->y) < kEndNear;
+        }
+        return (there && left == own->mark) || (atEnd && leftEnd == own->mark);
+    }
+
     void registerSettings()
     {
         settings::Spec s;
@@ -541,7 +584,7 @@ namespace vcs::gps
         s.section = "Radar";
         s.label = "GPS route";
         s.help = "A line along the roads to the destination you set on the map and to the mission's mark, on the radar and the "
-                 "map. In a vehicle: on the radar only while you are in one.";
+                 "map. In a vehicle: on the radar only while you are in one. The destination is taken off when you get there.";
         s.type = settings::Type::Choice;
         s.choices = {{"Off", Off}, {"In a vehicle", InVehicle}, {"Always", Always}};
         s.defaultValue = Off;
