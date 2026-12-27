@@ -9,6 +9,52 @@
 
 namespace ps2recomp
 {
+    // [gta-recomp] the jump-table bound check looked for further up (upstream ccc1655)
+    namespace
+    {
+        constexpr int kJumpTableBoundNearWindow = 30;
+        constexpr int kJumpTableBoundSearchLimit = 256;
+
+        // Destination GPR of the integer instructions that can sit between a jump-table bound check and
+        // the table load; anything else is treated as not touching the index register.
+        bool writesGpr(const Instruction &inst, uint32_t reg)
+        {
+            if (reg == 0u || !inst.modificationInfo.modifiesGPR)
+            {
+                return false;
+            }
+            switch (inst.opcode)
+            {
+            case OPCODE_SPECIAL:
+            case OPCODE_MMI:
+                return inst.rd == reg;
+            case OPCODE_JAL:
+                return reg == 31u;
+            default:
+                return inst.rt == reg;
+            }
+        }
+
+        // The delay slot of a branch-likely only runs when the branch is taken, so it cannot change a
+        // register on the fall-through path that reaches the jump-table load.
+        bool isBranchLikely(const Instruction &inst)
+        {
+            switch (inst.opcode)
+            {
+            case OPCODE_BEQL:
+            case OPCODE_BNEL:
+            case OPCODE_BLEZL:
+            case OPCODE_BGTZL:
+                return true;
+            case OPCODE_REGIMM:
+                return inst.rt == REGIMM_BLTZL || inst.rt == REGIMM_BGEZL ||
+                       inst.rt == REGIMM_BLTZALL || inst.rt == REGIMM_BGEZALL;
+            default:
+                return false;
+            }
+        }
+    }
+
     ControlFlowAnalyzer::ControlFlowAnalyzer(
         const std::vector<Section> &sections,
         const std::unordered_map<uint32_t, std::vector<uint32_t>> &configuredJumpTableTargetsByAddress,
@@ -121,12 +167,95 @@ namespace ps2recomp
             queueResumeEntryTarget(target);
         };
 
+        auto isSafePureLoop = [&](uint32_t target, uint32_t sourcePc) -> bool
+        {
+            if (target > sourcePc || (sourcePc + 4u - target) > 256u)
+            {
+                return false;
+            }
+
+            size_t count = 0;
+            bool hasCounterUpdate = false;
+            bool hasLoad = false;
+            for (const auto &loopInst : instructions)
+            {
+                if (loopInst.address < target || loopInst.address > sourcePc + 4u)
+                {
+                    continue;
+                }
+                ++count;
+                if (loopInst.isLoad)
+                {
+                    hasLoad = true;
+                }
+                if ((loopInst.opcode == OPCODE_ADDIU || loopInst.opcode == OPCODE_DADDIU) && loopInst.rt != 0)
+                {
+                    hasCounterUpdate = true;
+                }
+                else if (loopInst.opcode == OPCODE_SPECIAL && loopInst.rd != 0 &&
+                         (loopInst.function == SPECIAL_ADDU || loopInst.function == SPECIAL_SUBU ||
+                          loopInst.function == SPECIAL_DADDU || loopInst.function == SPECIAL_DSUBU))
+                {
+                    hasCounterUpdate = true;
+                }
+                if (loopInst.isCall || loopInst.isReturn || loopInst.isJump || loopInst.isMmio)
+                {
+                    return false;
+                }
+                if (loopInst.opcode == OPCODE_COP0)
+                {
+                    return false;
+                }
+                if (loopInst.opcode == OPCODE_SPECIAL)
+                {
+                    switch (loopInst.function)
+                    {
+                    case SPECIAL_JR:
+                    case SPECIAL_JALR:
+                    case SPECIAL_SYSCALL:
+                    case SPECIAL_BREAK:
+                    case SPECIAL_TGE:
+                    case SPECIAL_TGEU:
+                    case SPECIAL_TLT:
+                    case SPECIAL_TLTU:
+                    case SPECIAL_TEQ:
+                    case SPECIAL_TNE:
+                        return false;
+                    default:
+                        break;
+                    }
+                }
+                if (loopInst.opcode == OPCODE_REGIMM)
+                {
+                    switch (loopInst.rt)
+                    {
+                    case REGIMM_BLTZAL:
+                    case REGIMM_BGEZAL:
+                    case REGIMM_BLTZALL:
+                    case REGIMM_BGEZALL:
+                    case REGIMM_TGEI:
+                    case REGIMM_TGEIU:
+                    case REGIMM_TLTI:
+                    case REGIMM_TLTIU:
+                    case REGIMM_TEQI:
+                    case REGIMM_TNEI:
+                        return false;
+                    default:
+                        break;
+                    }
+                }
+            }
+            // Never throttle spin-wait polling loops (e.g. memory semaphore polls without an induction counter update).
+            return count > 0 && hasCounterUpdate && (!hasLoad || count > 6u);
+        };
+
         for (const auto &inst : instructions)
         {
             instructionAddresses.insert(inst.address);
+            // [gta-recomp] JALR is an indirect function call (resumes at address+8), not an intra-function switch.
             if (inst.opcode == OPCODE_SPECIAL &&
-                ((inst.function == SPECIAL_JR && inst.rs != 31) ||
-                 inst.function == SPECIAL_JALR))
+                inst.function == SPECIAL_JR &&
+                inst.rs != 31)
             {
                 hasIndirectRegisterJump = true;
                 indirectJumps.push_back(&inst);
@@ -142,6 +271,10 @@ namespace ps2recomp
             {
                 queueResumeEntryTarget(inst.address + 4u);
             }
+            else if (inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_JALR)
+            {
+                queueResumeEntryTarget(inst.address + 8u);
+            }
 
             bool isStaticJump = (inst.opcode == OPCODE_J || inst.opcode == OPCODE_JAL);
             if (inst.isBranch && inst.opcode != OPCODE_J && inst.opcode != OPCODE_JAL)
@@ -155,6 +288,10 @@ namespace ps2recomp
                 {
                     result.entryPoints.insert(target);
                     queueLoopResumeEntryTarget(target, inst.address);
+                    if (isSafePureLoop(target, inst.address))
+                    {
+                        result.safePureBackEdges.insert(inst.address);
+                    }
                 }
                 else
                 {
@@ -312,12 +449,14 @@ namespace ps2recomp
                             }
 
                             uint32_t unshiftedIndexReg = 0;
+                            int sllIndex = -1;
                             for (int i = adduIndex - 1; i >= 0 && i >= adduIndex - 10; --i)
                             {
                                 const auto &inst = instructions[i];
                                 if (inst.opcode == OPCODE_SPECIAL && inst.function == SPECIAL_SLL && (inst.rd == tableBaseReg || inst.rd == indexReg))
                                 {
                                     unshiftedIndexReg = inst.rt;
+                                    sllIndex = i;
                                     break;
                                 }
                             }
@@ -325,12 +464,35 @@ namespace ps2recomp
                             uint32_t numCases = 0;
                             if (unshiftedIndexReg != 0)
                             {
-                                for (int i = adduIndex - 1; i >= 0 && i >= adduIndex - 30; --i)
+                                for (int i = adduIndex - 1; i >= 0 && i >= adduIndex - kJumpTableBoundNearWindow; --i)
                                 {
                                     const auto &inst = instructions[i];
                                     if ((inst.opcode == OPCODE_SLTIU || inst.opcode == OPCODE_SLTI) && inst.rs == unshiftedIndexReg)
                                     {
                                         numCases = inst.immediate;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (numCases == 0 && sllIndex > 0)
+                            {
+                                // GCC can hoist the bound check far above the table load when it schedules a
+                                // long block in between. Past the near window, keep walking back only until
+                                // an instruction writes the index register, so a compare on an older value is
+                                // never taken as the bound. Start at the SLL: the index register is often
+                                // reused for the table base after it.
+                                for (int i = sllIndex - 1; i >= 0 && i >= sllIndex - kJumpTableBoundSearchLimit; --i)
+                                {
+                                    const auto &inst = instructions[i];
+                                    if ((inst.opcode == OPCODE_SLTIU || inst.opcode == OPCODE_SLTI) && inst.rs == unshiftedIndexReg)
+                                    {
+                                        numCases = inst.immediate;
+                                        break;
+                                    }
+                                    if (writesGpr(inst, unshiftedIndexReg) &&
+                                        !(i > 0 && isBranchLikely(instructions[i - 1])))
+                                    {
                                         break;
                                     }
                                 }

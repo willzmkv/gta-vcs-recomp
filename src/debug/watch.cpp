@@ -8,6 +8,7 @@
 //                                   (one field of every entry of a pool, e.g. 0xD20,0x1C8 for the peds' flags at +0x1C8)
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2_direct_arena.h"
 
 #include <atomic>
 #include <cstdio>
@@ -86,6 +87,8 @@ void ps2ReadWatchHit(uint32_t guestAddr, uint32_t size, const R5900Context *ctx)
 namespace vcs
 {
     bool armWatch(const char *spec);
+    bool armReadWatch(uint32_t lo, uint32_t hi);
+    void disarmWatch();
 
     void configureWatch(uint8_t *rdram)
     {
@@ -101,15 +104,23 @@ namespace vcs
         {
             unsigned long long lo = 0, hi = 0;
             if (std::sscanf(r, "%llx,%llx", &lo, &hi) == 2 && hi > lo)
-            {
-                g_ps2ReadWatch.lo = static_cast<uint32_t>(lo);
-                g_ps2ReadWatch.span = static_cast<uint32_t>(hi - lo);
-                g_ps2FastReadLimit = 0u; // every read through the checked path
-                std::fprintf(stderr, "[rwatch] armed 0x%08llx..0x%08llx\n", lo, hi);
-            }
+                armReadWatch(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi));
         }
         if (const char *env = std::getenv("VCS_WATCH"))
             armWatch(env);
+    }
+
+    bool armReadWatch(uint32_t lo, uint32_t hi)
+    {
+        if (hi <= lo)
+            return false;
+        g_ps2ReadWatch.lo = lo;
+        g_ps2ReadWatch.span = hi - lo;
+        g_ps2FastReadLimit = 0u; // every read through the checked path (or page trap when direct arena is on)
+        if (g_watchRam)
+            ps2directarena::setReadWatch(g_watchRam, lo, hi);
+        std::fprintf(stderr, "[rwatch] armed 0x%08x..0x%08x\n", lo, hi);
+        return true;
     }
 
     // "<lo>,<hi>[,<value>[,<mask>]]" as VCS_WATCH; also the rig's `watch` command (a watch armed mid-run, e.g. just
@@ -125,8 +136,23 @@ namespace vcs
         g_ps2WriteWatch.value = value;
         g_ps2WriteWatch.laneMask = n >= 4 ? static_cast<uint32_t>(mask) : 0u;
         g_ps2WriteWatch.span = static_cast<uint32_t>(hi - lo);
-        g_ps2FastWriteLimit = 0u; // every write through the checked path
+        g_ps2FastWriteLimit = 0u; // every write through the checked path (or page trap when direct arena is on)
+        if (g_watchRam)
+            ps2directarena::setWriteWatch(g_watchRam, g_ps2WriteWatch.lo, g_ps2WriteWatch.lo + g_ps2WriteWatch.span);
         std::fprintf(stderr, "[watch] armed 0x%08llx..0x%08llx%s\n", lo, hi, n >= 3 ? " (value match)" : "");
         return true;
+    }
+
+    void disarmWatch()
+    {
+        g_ps2ReadWatch = Ps2ReadWatch{};
+        g_ps2WriteWatch = Ps2WriteWatch{};
+        g_watchLo = 0u;
+        const char *fast32 = std::getenv("PS2X_FAST_RAM_32MB");
+        const uint32_t fullLimit = (fast32 && fast32[0] == '1') ? PS2_FAST_RAM_LIMIT : (PS2_RAM_SIZE - 16u);
+        g_ps2FastReadLimit = fullLimit;
+        g_ps2FastWriteLimit = fullLimit;
+        if (g_watchRam)
+            ps2directarena::clearWatches(g_watchRam);
     }
 }

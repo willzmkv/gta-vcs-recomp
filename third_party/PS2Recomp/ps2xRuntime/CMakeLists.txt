@@ -16,6 +16,7 @@ option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" O
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
 option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
+option(PS2X_DIRECT_ARENA "Use 4 GiB direct guest virtual arena without per-access limit branch" ON)
 
 if(PS2X_ENABLE_SCCACHE)
     find_program(PS2X_SCCACHE_PROGRAM sccache)
@@ -356,6 +357,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/ps2_render_worker.cpp
     src/lib/ps2_write_watch.cpp
+    src/lib/ps2_direct_arena.cpp
     src/lib/ps2_host_std.cpp
     src/lib/ps2_iop_native.cpp
     src/lib/vu/ps2_vu1_core.cpp
@@ -413,6 +415,12 @@ if(PS2X_STRICT_RETURN_DIAGNOSTICS)
     )
 endif()
 
+if(NOT PS2X_DIRECT_ARENA)
+    target_compile_definitions(ps2_runtime PUBLIC
+        PS2X_DIRECT_ARENA=0
+    )
+endif()
+
 target_compile_definitions(ps2_runtime PRIVATE
     PS2X_HAS_FFMPEG=$<BOOL:${PS2X_ENABLE_FFMPEG}>
 )
@@ -439,7 +447,9 @@ set(PS2X_RUNNER_MAIN "" CACHE FILEPATH "Replacement main() source for ps2EntryRu
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
     "${PS2X_RUNNER_SOURCE_DIR}/*.cpp"
 )
-list(APPEND RUNNER_SRC_FILES ${PS2X_RUNNER_EXTRA_SOURCES})
+# [gta-recomp][sa] Place the parent's extra sources (VU1 parts, non-unity host TUs) ahead of generated EE/registration
+# sources so non-PCH TUs start immediately and extra TUs precede register_functions*.cpp/main.cpp in Ninja scheduling.
+list(PREPEND RUNNER_SRC_FILES ${PS2X_RUNNER_EXTRA_SOURCES})
 
 set(RUNNER_MAIN_CPP "${PS2X_RUNNER_SOURCE_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")

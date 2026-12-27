@@ -41,6 +41,7 @@ namespace rhi
             {
             case Format::RGBA8: return DXGI_FORMAT_R8G8B8A8_UNORM;
             case Format::R32F: return DXGI_FORMAT_R32_FLOAT;
+            case Format::RG16F: return DXGI_FORMAT_R16G16_FLOAT;
             case Format::D32F: return DXGI_FORMAT_R32_TYPELESS; // DSV D32_FLOAT, SRV R32_FLOAT
             case Format::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
             case Format::BC1: return DXGI_FORMAT_BC1_UNORM;
@@ -204,6 +205,7 @@ namespace rhi
             case BlendFactor::InvSrc1Alpha: return D3D11_BLEND_INV_SRC1_ALPHA;
             case BlendFactor::Constant: return D3D11_BLEND_BLEND_FACTOR;
             case BlendFactor::InvConstant: return D3D11_BLEND_INV_BLEND_FACTOR;
+            case BlendFactor::DstColor: return D3D11_BLEND_DEST_COLOR;
             }
             return D3D11_BLEND_ONE;
         }
@@ -359,6 +361,12 @@ namespace rhi
                 adapter->GetDesc(&adapterDesc);
                 m_adapterName = narrow(adapterDesc.Description);
                 m_videoMemory = adapterDesc.DedicatedVideoMemory;
+                if (desc.offscreen)
+                {
+                    m_width = std::max(1u, desc.width);
+                    m_height = std::max(1u, desc.height);
+                    return true;
+                }
                 if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))))
                 {
                     error = "no IDXGIFactory2";
@@ -410,6 +418,12 @@ namespace rhi
             // ---- resources ----------------------------------------------------------------------------------------
             std::unique_ptr<Texture> createTexture(const TextureDesc &desc, const void *data, uint32_t rowPitch) override
             {
+                if (desc.usage & UsageStorage)
+                {
+                    std::fprintf(stderr, "[rhi] texture '%s' rejected (UsageStorage unsupported on D3D11)\n",
+                                 desc.name ? desc.name : "?");
+                    return nullptr;
+                }
                 auto t = std::make_unique<D3DTexture>(desc);
                 D3D11_TEXTURE2D_DESC td{};
                 td.Width = std::max(1u, desc.width);
@@ -557,6 +571,12 @@ namespace rhi
 
             std::unique_ptr<Texture> createTextureLevels(const TextureDesc &desc, const void *const *levels, uint32_t levelCount) override
             {
+                if (desc.usage & UsageStorage)
+                {
+                    std::fprintf(stderr, "[rhi] texture levels '%s' rejected (UsageStorage unsupported on D3D11)\n",
+                                 desc.name ? desc.name : "?");
+                    return nullptr;
+                }
                 TextureDesc sized = desc;
                 sized.width = std::max(1u, desc.width);
                 sized.height = std::max(1u, desc.height);
@@ -591,14 +611,31 @@ namespace rhi
 
             std::unique_ptr<Buffer> createBuffer(const BufferDesc &desc, const void *data) override
             {
+                if (hasUsage(desc.usage, BufferUsage::Storage) || hasUsage(desc.usage, BufferUsage::Indirect))
+                {
+                    std::fprintf(stderr, "[rhi] buffer '%s' rejected (Storage/Indirect unsupported on D3D11)\n",
+                                 desc.name ? desc.name : "?");
+                    return nullptr;
+                }
+                const bool isConstant = hasUsage(desc.usage, BufferUsage::Constant);
+                UINT bindFlags = 0;
+                if (hasUsage(desc.usage, BufferUsage::Vertex))
+                    bindFlags |= D3D11_BIND_VERTEX_BUFFER;
+                if (hasUsage(desc.usage, BufferUsage::Index))
+                    bindFlags |= D3D11_BIND_INDEX_BUFFER;
+                if (isConstant)
+                    bindFlags |= D3D11_BIND_CONSTANT_BUFFER;
+                if (!bindFlags || (isConstant && bindFlags != D3D11_BIND_CONSTANT_BUFFER))
+                {
+                    std::fprintf(stderr, "[rhi] buffer '%s' rejected (invalid BufferUsage)\n", desc.name ? desc.name : "?");
+                    return nullptr;
+                }
                 auto b = std::make_unique<D3DBuffer>(desc);
                 D3D11_BUFFER_DESC bd{};
-                bd.ByteWidth = static_cast<UINT>(desc.usage == BufferUsage::Constant ? (desc.size + 15u) & ~size_t(15) : desc.size);
+                bd.ByteWidth = static_cast<UINT>(isConstant ? (desc.size + 15u) & ~size_t(15) : desc.size);
                 bd.Usage = desc.dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
                 bd.CPUAccessFlags = desc.dynamic ? D3D11_CPU_ACCESS_WRITE : 0u;
-                bd.BindFlags = desc.usage == BufferUsage::Vertex  ? D3D11_BIND_VERTEX_BUFFER
-                               : desc.usage == BufferUsage::Index ? D3D11_BIND_INDEX_BUFFER
-                                                                  : D3D11_BIND_CONSTANT_BUFFER;
+                bd.BindFlags = bindFlags;
                 D3D11_SUBRESOURCE_DATA init{data, 0, 0};
                 if (FAILED(m_device->CreateBuffer(&bd, data ? &init : nullptr, &b->buffer)))
                 {
@@ -614,7 +651,12 @@ namespace rhi
                 auto &b = static_cast<D3DBuffer &>(buffer);
                 if (!b.desc().dynamic)
                 {
-                    m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
+                    if (!data || !size)
+                        return;
+                    if (hasUsage(b.desc().usage, BufferUsage::Constant))
+                        updateStaticConstantBuffer(b, data, size);
+                    else
+                        m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
                     return;
                 }
                 D3D11_MAPPED_SUBRESOURCE m{};
@@ -622,6 +664,90 @@ namespace rhi
                     return;
                 std::memcpy(m.pData, data, std::min(size, b.desc().size));
                 m_context->Unmap(b.buffer.Get(), 0);
+            }
+
+            void updateBufferRegion(Buffer &buffer, size_t offset, const void *data, size_t size) override
+            {
+                auto &b = static_cast<D3DBuffer &>(buffer);
+                if (b.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion requires non-dynamic buffer '%s'\n",
+                                 b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                if (!data || !size)
+                    return;
+                if (offset > b.desc().size || size > b.desc().size - offset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion out of range '%s' (off=%zu size=%zu cap=%zu)\n",
+                                 b.desc().name ? b.desc().name : "?", offset, size, b.desc().size);
+                    return;
+                }
+                endPass();
+                if (hasUsage(b.desc().usage, BufferUsage::Constant))
+                {
+                    if (offset == 0 && size == b.desc().size)
+                        updateStaticConstantBuffer(b, data, size);
+                    else
+                        std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion does not support partial Constant update '%s'\n",
+                                     b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                const D3D11_BOX box{static_cast<UINT>(offset), 0, 0, static_cast<UINT>(offset + size), 1, 1};
+                m_context->UpdateSubresource(b.buffer.Get(), 0, &box, data, 0, 0);
+            }
+
+            void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) override
+            {
+                auto &d = static_cast<D3DBuffer &>(dst);
+                auto &s = static_cast<D3DBuffer &>(src);
+                if (d.desc().dynamic || s.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 copyBuffer requires non-dynamic buffers\n");
+                    return;
+                }
+                if (!size)
+                    return;
+                if (dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
+                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 copyBuffer out of range (dst=%zu+%zu/%zu src=%zu+%zu/%zu)\n",
+                                 dstOffset, size, d.desc().size, srcOffset, size, s.desc().size);
+                    return;
+                }
+                endPass();
+                if (&d == &s && dstOffset == srcOffset)
+                    return;
+                const bool dstConst = hasUsage(d.desc().usage, BufferUsage::Constant);
+                const bool srcConst = hasUsage(s.desc().usage, BufferUsage::Constant);
+                if (dstConst || srcConst)
+                {
+                    if (dstConst != srcConst || dstOffset != 0 || srcOffset != 0 ||
+                        size != d.desc().size || size != s.desc().size)
+                    {
+                        std::fprintf(stderr, "[rhi] d3d11 copyBuffer requires full matching Constant buffers\n");
+                        return;
+                    }
+                    m_context->CopyResource(d.buffer.Get(), s.buffer.Get());
+                    return;
+                }
+                const D3D11_BOX box{static_cast<UINT>(srcOffset), 0, 0, static_cast<UINT>(srcOffset + size), 1, 1};
+                if (&d == &s && !(srcOffset + size <= dstOffset || dstOffset + size <= srcOffset))
+                {
+                    D3D11_BUFFER_DESC bd{};
+                    s.buffer->GetDesc(&bd);
+                    bd.ByteWidth = static_cast<UINT>(size);
+                    bd.Usage = D3D11_USAGE_DEFAULT;
+                    bd.CPUAccessFlags = 0;
+                    ComPtr<ID3D11Buffer> tmp;
+                    if (FAILED(m_device->CreateBuffer(&bd, nullptr, &tmp)))
+                        return;
+                    m_context->CopySubresourceRegion(tmp.Get(), 0, 0, 0, 0, s.buffer.Get(), 0, &box);
+                    const D3D11_BOX tmpBox{0, 0, 0, static_cast<UINT>(size), 1, 1};
+                    m_context->CopySubresourceRegion(d.buffer.Get(), 0, static_cast<UINT>(dstOffset), 0, 0, tmp.Get(), 0, &tmpBox);
+                    return;
+                }
+                m_context->CopySubresourceRegion(d.buffer.Get(), 0, static_cast<UINT>(dstOffset), 0, 0, s.buffer.Get(), 0, &box);
             }
 
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) override
@@ -646,6 +772,20 @@ namespace rhi
 
             std::unique_ptr<Pipeline> createPipeline(const PipelineDesc &desc) override
             {
+                bool unsupported = desc.bindless || desc.instanceStride != 0;
+                for (const VertexAttribute &a : desc.attributes)
+                {
+                    if (a.inputSlot != 0 || a.instanceRate)
+                    {
+                        unsupported = true;
+                        break;
+                    }
+                }
+                if (unsupported)
+                {
+                    std::fprintf(stderr, "[rhi] pipeline '%s' rejected (unsupported on D3D11)\n", desc.name ? desc.name : "?");
+                    return nullptr;
+                }
                 auto p = std::make_unique<D3DPipeline>();
                 // shader objects are shared by every pipeline made from the same bytecode
                 ComPtr<ID3D11VertexShader> &vs = m_vertexShaders[desc.vertex.data];
@@ -672,6 +812,7 @@ namespace rhi
                     }
                 }
                 D3D11_BLEND_DESC bd{};
+                bd.AlphaToCoverageEnable = desc.blend.alphaToCoverage ? TRUE : FALSE;
                 auto &rt = bd.RenderTarget[0];
                 rt.BlendEnable = desc.blend.enable;
                 rt.SrcBlend = blendFactor(desc.blend.srcColor);
@@ -865,6 +1006,20 @@ namespace rhi
                 m_context->DrawIndexed(indexCount, firstIndex, baseVertex);
             }
 
+            void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
+                                      uint32_t firstInstance) override
+            {
+                if (!m_pipeline || !indexCount || !instanceCount)
+                    return;
+                m_context->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+            }
+
+            void setBindlessSampler(uint32_t slot, Sampler *sampler) override
+            {
+                (void)slot;
+                (void)sampler;
+            }
+
             void pushMarker(const char *name) override
             {
                 if (m_annotation)
@@ -892,6 +1047,12 @@ namespace rhi
             {
                 if (!width || !height || (width == m_width && height == m_height))
                     return;
+                if (!m_swapchain)
+                {
+                    m_width = width;
+                    m_height = height;
+                    return;
+                }
                 m_context->OMSetRenderTargets(0, nullptr, nullptr);
                 m_backRtv.Reset();
                 m_context->Flush();
@@ -908,6 +1069,12 @@ namespace rhi
 
             void present(PresentMode mode) override
             {
+                if (!m_swapchain)
+                {
+                    m_context->Flush();
+                    drainDebugMessages();
+                    return;
+                }
                 const bool tearing = mode == PresentMode::Tearing && (m_swapFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
                 const HRESULT hr = m_swapchain->Present(mode == PresentMode::Vsync ? 1u : 0u, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
                 if ((hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) && !m_lostReported)
@@ -1104,6 +1271,21 @@ namespace rhi
                     return false;
                 }
                 return true;
+            }
+
+            void updateStaticConstantBuffer(D3DBuffer &b, const void *data, size_t copyBytes)
+            {
+                const size_t alignedSize = (b.desc().size + 15u) & ~size_t(15);
+                const size_t n = std::min(copyBytes, b.desc().size);
+                if ((b.desc().size & 15u) != 0u || n < alignedSize)
+                {
+                    std::vector<uint8_t> scratch(alignedSize, 0u);
+                    if (n)
+                        std::memcpy(scratch.data(), data, n);
+                    m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
+                    return;
+                }
+                m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
             }
 
             HWND m_hwnd = nullptr;

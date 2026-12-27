@@ -11,6 +11,7 @@
 #include "game/vcs_movie.h"
 
 #include "ps2_runtime.h"
+#include "render/presenter.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_audio_out.h"
 #include "runtime/ps2_disc_image.h"
@@ -23,6 +24,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,6 +51,35 @@ namespace vcs
     {
         constexpr uint32_t kMoviePlay = 0x0040D8B8u; // CMoviePlayer::Play(path, 0, frames before a skip is allowed)
         std::atomic<bool> g_skipIntro{false};
+        std::mutex g_filesMutex; // g_files
+        std::map<std::string, std::string> g_files; // setMovieFiles
+        std::atomic<bool> g_filesSet{false};
+
+        // a mod's wide movie of the disc's name ("cdrom0:\\MOVIES\\INTRO.PSS;1"); empty: none, or the game's shape is 4:3
+        std::vector<uint8_t> wideMovie(const std::string &path)
+        {
+            if (const char *off = std::getenv("VCS_WIDE_SPLASH"); (off && *off == '0') || present::displayAspect(true) <= 1.34f)
+                return {};
+            std::string name = path.substr(path.find_last_of("\\/:") + 1);
+            name = name.substr(0, name.find(';'));
+            for (char &c : name)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            // the logos play before the main thread's first frame has read the mods: they wait for it, a second at most
+            for (int i = 0; i < 500 && !g_filesSet.load(std::memory_order_acquire); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::string file;
+            {
+                const std::lock_guard<std::mutex> lock(g_filesMutex);
+                const auto it = g_files.find(name);
+                if (it == g_files.end())
+                    return {};
+                file = it->second;
+            }
+            std::ifstream in(std::filesystem::u8path(file), std::ios::binary);
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::fprintf(stderr, "[movie] %s from %s (%zu bytes)\n", name.c_str(), file.c_str(), bytes.size());
+            return bytes;
+        }
 
         // The PSS file, split into its video elementary stream and its sound.
         struct Pss
@@ -178,8 +212,8 @@ namespace vcs
         }
 
 #if VCS_MOVIES
-        // Plays one movie; false if it could not be read or decoded (then the game goes on as if it was skipped).
-        bool play(const std::string &path, uint32_t skipAfterFrames, PS2Runtime *runtime)
+        // The disc's movie; false: not there or not readable
+        bool fromDisc(const std::string &path, Pss &pss)
         {
             IPS2DiscImage *disc = ps2_disc::image();
             uint32_t lsn = 0, size = 0;
@@ -192,10 +226,19 @@ namespace vcs
             std::vector<uint8_t> file(size);
             if (!disc->readBytes(static_cast<uint64_t>(lsn) * 2048u, size, file.data()))
                 return false;
+            return demux(file, pss);
+        }
+
+        // Plays one movie; false if it could not be read or decoded (then the game goes on as if it was skipped).
+        bool play(const std::string &path, uint32_t skipAfterFrames, PS2Runtime *runtime)
+        {
             Pss pss;
-            if (!demux(file, pss))
+            const bool wide = [&] {
+                const std::vector<uint8_t> file = wideMovie(path);
+                return !file.empty() && demux(file, pss);
+            }();
+            if (!wide && !fromDisc(path, pss))
                 return false;
-            std::vector<uint8_t>().swap(file);
             const std::vector<int16_t> sound = soundFrames(pss.sound);
 
             const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
@@ -329,7 +372,8 @@ namespace vcs
                 if (skipped)
                     break;
                 // the PS2 showed the 512x448 picture across a 4:3 TV
-                ps2ShowMovieFrame(rgba.data(), frame->width, frame->height, 4.0f / 3.0f);
+                ps2ShowMovieFrame(rgba.data(), frame->width, frame->height,
+                                  wide ? static_cast<float>(frame->width) / static_cast<float>(frame->height) : 4.0f / 3.0f);
                 ++shown;
                 pushSound();
             }
@@ -374,6 +418,13 @@ namespace vcs
             SET_GPR_U64(ctx, 2, 0);
             ctx->pc = GPR_U32(ctx, 31);
         }
+    }
+
+    void setMovieFiles(std::map<std::string, std::string> files)
+    {
+        const std::lock_guard<std::mutex> lock(g_filesMutex);
+        g_files = std::move(files);
+        g_filesSet.store(true, std::memory_order_release);
     }
 
     void setSkipIntroMovies(bool skip) { g_skipIntro.store(skip, std::memory_order_relaxed); }

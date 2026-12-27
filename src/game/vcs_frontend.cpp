@@ -20,16 +20,22 @@
 // the Im2D primitives drawn inside it make up its box, in the 640x448 picture (what the player sees, text widths and
 // alignment included). The map is panned by its own offset (+0xE4 / +0xE8, menu units).
 #include "game/vcs_frontend.h"
+#include "util/env.h"
 
+#include "debug/rig.h"
+#include "game/vcs_sound.h"
+#include "game/vcs_stream.h"
 #include "platform/platform.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "render/presenter.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_host_std.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,13 +67,14 @@ namespace vcs::frontend
         constexpr uint32_t kBackground = 0x0048FE10u; // a page's backdrop (0, 0, 480, 272): the units' place on screen
 
         // the pad word as game/vcs_input.cpp builds it (pressed = 1)
-        constexpr uint16_t kUp = 0x0010, kRight = 0x0020, kDown = 0x0040, kLeft = 0x0080, kL1 = 0x0400, kR1 = 0x0800,
-                           kTriangle = 0x1000, kCross = 0x4000;
+        constexpr uint16_t kSelect = 0x0001, kStart = 0x0008, kUp = 0x0010, kRight = 0x0020, kDown = 0x0040, kLeft = 0x0080, kL1 = 0x0400, kR1 = 0x0800,
+                           kTriangle = 0x1000, kCross = 0x4000, kSquare = 0x8000;
         constexpr uint16_t kDirButton[4] = {kLeft, kRight, kUp, kDown}; // the menu's directions 0..3
         constexpr int kSelectList = 4;
 
         uint8_t *g_rdram = nullptr;
-        bool g_mouseOn = true; // VCS_MENU_MOUSE
+        bool g_mouseOn = true;  // VCS_MENU_MOUSE
+        bool g_mapClick = true; // VCS_MAP_CLICK (click on pause map -> center + pulse Square waypoint)
 
         bool inRam(uint32_t a, uint32_t n = 4) { return a >= 0x100000u && (a & kRamMask) + n <= 0x02000000u; }
         uint32_t rd32(uint32_t a)
@@ -438,6 +445,9 @@ namespace vcs::frontend
             bool cursorKnown = false;
             float cx = 0.0f, cy = 0.0f; // the cursor at the last frame
             uint32_t dragSlider = 0, dragMap = 0;
+            bool mapPressed = false;
+            float mapPressX = 0.0f, mapPressY = 0.0f;
+            float mapDragAccum = 0.0f;
             bool publishedOpen = true; // "menustate" last said the menu is open
         } g;
 
@@ -678,6 +688,166 @@ namespace vcs::frontend
             g_state = s;
         }
 
+        std::atomic<const char *> g_openTab{nullptr}; // openTab's request
+        int g_openTabFrames = 0;
+
+        // Start pressed until the menu is up, then its tab opened with Cross; false: nothing to do
+        bool openTabStep(const Menu &m)
+        {
+            const char *tab = g_openTab.load(std::memory_order_acquire);
+            if (!tab)
+                return false;
+            if (!m.open && ++g_openTabFrames <= 60)
+            {
+                g.out = g_openTabFrames % 4 == 1 ? kStart : 0;
+                return true;
+            }
+            if (m.open)
+                for (uint32_t item : pointers(m.root + 0x2C))
+                    if (itemName(item) == tab)
+                        g.goal = {m.root, item, Goal::Select, 0, 0, 120};
+            g_openTab.store(nullptr, std::memory_order_release);
+            g_openTabFrames = 0;
+            return false;
+        }
+
+        // ---- the global menu's errands (startErrand) -----------------------------------------------------------------
+        std::atomic<ErrandState> g_errandState{ErrandState::None};
+        std::atomic<int> g_errandAsked{-1}; // what * 8 + slot, taken by the game thread
+        struct Run // game thread
+        {
+            Errand what = Errand::Save;
+            int slot = 0;
+            bool opened = false;    // the menu came up
+            bool confirmed = false; // Yes was pressed
+            bool failed = false;    // one of its failure pages came
+            bool leaving = false;
+            bool asked = false;     // Save: the script that opens its page is started
+            int frames = 0;
+            std::string pressedOn;  // the page of the last Cross, and the frames since: it takes a few to change
+            int sincePress = 0;
+            std::chrono::steady_clock::time_point deadline{};
+        } g_run;
+
+        void endRun(bool ok, const char *why)
+        {
+            std::fprintf(stderr, "[menu] errand %d (slot %d) %s: %s\n", static_cast<int>(g_run.what), g_run.slot + 1, ok ? "done" : "failed", why);
+            g_errandState.store(ok ? ErrandState::Done : ErrandState::Failed, std::memory_order_release);
+        }
+
+        // the item to press on this page; null: nothing yet
+        const char *errandItem(const std::string &page, bool tabBar)
+        {
+            static const char *const kSaveSlots[8] = {"SaveSlot1", "SaveSlot2", "SaveSlot3", "SaveSlot4", "SaveSlot5", "SaveSlot6", "SaveSlot7", "SaveSlot8"};
+            Run &r = g_run;
+            if (tabBar)
+                return "Game_t";
+            if (page == "LOAD_PAGE")
+                return r.what == Errand::Load ? "LoadGame_MI" : r.what == Errand::Delete ? "DeleteGame_MI" : r.what == Errand::NewGame ? "NewGame_MI" : nullptr;
+            if ((page == "LOAD_GAME_SLOT_PAGE" && r.what == Errand::Load) || (page == "DELETE_GAME_SLOT_PAGE" && r.what == Errand::Delete) ||
+                (page == "SAVE_GAME_SLOT_PAGE" && r.what == Errand::Save))
+                return kSaveSlots[r.slot];
+            if (page == "SURE_SAVE_GAME_PAGE")
+                return "Yes"; // to the slots
+            if ((page == "YESNO_LOAD_GAME_PAGE" && r.what == Errand::Load) || (page == "YESNO_DELETE_GAME_PAGE" && r.what == Errand::Delete) ||
+                (page == "YESNO_SAVE_GAME_PAGE" && r.what == Errand::Save) || (page == "SURE_NEW_GAME_PAGE" && r.what == Errand::NewGame))
+                return "Yes";
+            if (page == "SAVE_RESULT" || page == "DELETE_SUCCESS" || page == "SAVE_CHEAT_WARN")
+                return "OK";
+            if (page == "DELETE_FAILED" || page == "SAVE_NOCARD" || page == "DELETE_NOCARD" || page == "LOAD_NOCARD" || page == "FAIL_LOAD_GAME_PAGE")
+            {
+                r.failed = true;
+                return page == "FAIL_LOAD_GAME_PAGE" ? "Ok" : "OK";
+            }
+            if (page == "YESNO_FORMAT_GAME_PAGE") // never from here
+            {
+                r.failed = true;
+                return "No";
+            }
+            return nullptr; // the ..._PROCESS pages: the card is at work
+        }
+
+        // one game frame of the errand running, into g.out; false: none is
+        bool errandStep(const Menu &m)
+        {
+            if (const int asked = g_errandAsked.exchange(-1, std::memory_order_acquire); asked >= 0)
+            {
+                g_run = {};
+                g_run.what = static_cast<Errand>(asked / 8);
+                g_run.slot = asked % 8;
+                g_run.deadline = ps2x::hostNow() + std::chrono::seconds(60);
+                g.goal = {};
+                g.taps.clear();
+                g.rest = false;
+            }
+            if (g_errandState.load(std::memory_order_relaxed) != ErrandState::Running)
+                return false;
+            Run &r = g_run;
+            g.out = 0;
+            ++r.frames;
+            ++r.sincePress;
+            if (ps2x::hostNow() > r.deadline)
+            {
+                endRun(false, "it took too long");
+                return true;
+            }
+            if (!m.open)
+            {
+                if (r.opened)
+                    endRun(r.confirmed && !r.failed, r.failed ? "a failure page" : r.confirmed ? "the menu closed after Yes" : "the menu closed before Yes");
+                else if (r.frames > 240)
+                    endRun(false, "the menu did not open");
+                else if (r.what != Errand::Save && r.frames > 4 && r.frames % 4 == 1) // (a few frames for the pause to end)
+                    g.out = kStart;
+                return true;
+            }
+            r.opened = true;
+            if (g.rest)
+            {
+                g.rest = false;
+                return true;
+            }
+            if (!g.goal.item)
+            {
+                const std::string page = m.active ? itemName(m.active) : std::string();
+                // after the Yes, a page to choose on again: done, out
+                r.leaving = r.leaving || ((r.confirmed || r.failed) && (m.tabBar || page == "LOAD_PAGE" || page.find("_SLOT_PAGE") != std::string::npos));
+                if (r.leaving)
+                {
+                    g.out = r.frames % 8 == 0 ? kStart : 0;
+                    return true;
+                }
+                if (page == r.pressedOn && r.sincePress < 60)
+                    return true;
+                const char *name = errandItem(page, m.tabBar);
+                if (!name)
+                    return true;
+                for (uint32_t item : pointers(m.active + 0x2C))
+                    if (itemName(item) == name)
+                        g.goal = {m.active, item, Goal::Select, 0, 0, 240};
+            }
+            const uint32_t item = g.goal.item;
+            g.out = goalStep(m);
+            g.rest = g.out != 0;
+            if (g.out == kCross && item)
+            {
+                r.pressedOn = itemName(m.active);
+                r.sincePress = 0;
+                r.confirmed = r.confirmed || (itemName(item) == "Yes" && r.pressedOn != "SURE_SAVE_GAME_PAGE");
+            }
+            return true;
+        }
+
+        // the save pages are opened by a script (ACTIVATE_SAVE_MENU, 0x0260), at the frame kick
+        void askForSavePage()
+        {
+            if (g_errandState.load(std::memory_order_relaxed) != ErrandState::Running || g_run.what != Errand::Save || g_run.asked ||
+                g_run.frames < 4 || rd8(0x004CD2ACu)) // CTimer's user pause: still up
+                return;
+            static constexpr uint8_t kCode[] = {0x60, 0x02, 0x23, 0x00}; // ACTIVATE_SAVE_MENU, TERMINATE_THIS_SCRIPT
+            g_run.asked = rig::startCodeScript(g_rdram, kCode, sizeof(kCode), "savemnu") != 0;
+        }
+
         void step(uint16_t user, bool sticks, bool blocked)
         {
             const Menu m = readMenu();
@@ -704,11 +874,21 @@ namespace vcs::frontend
                 g.taps.clear();
                 g.rest = false;
                 g.dragSlider = g.dragMap = 0;
+                g.mapPressed = false;
+                g.mapDragAccum = 0.0f;
                 g.escArmed = g.enterArmed = false;
                 g.cursorKnown = false;
                 if (!m.open)
                     g_drawn.clear();
             }
+            if (errandStep(m))
+            {
+                publish(m);
+                g.publishedOpen = m.open;
+                return;
+            }
+            if (!blocked && openTabStep(m))
+                return;
             if (!m.open || blocked)
             {
                 g.out = 0;
@@ -749,7 +929,34 @@ namespace vcs::frontend
             if (g_mouseOn && !user && !sticks && !hold)
             {
                 if (!left)
+                {
+                    // [vcs][sa] Short left click (< 4 px total travel) on the pause map centers on the clicked spot
+                    // and pulses Square (kSquare = 0x8000) to place/toggle the waypoint (VCS_MAP_CLICK=0 disables).
+                    if (g.mapPressed && g_mapClick && g.dragMap && g.dragMap == m.focused && focusClass == kMap &&
+                        g.mapDragAccum < 4.0f)
+                    {
+                        if (const Drawn *map = drawn(m.focused); map && map->box.any())
+                        {
+                            float ux = 1.0f, uy = 1.0f;
+                            unitsPerPixel(m.active, ux, uy);
+                            const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
+                            if (std::isfinite(reach) && reach < 2000.0f)
+                            {
+                                const float centerX = (map->box.x0 + map->box.x1) * 0.5f;
+                                const float centerY = (map->box.y0 + map->box.y1) * 0.5f;
+                                float nx = 240.0f, ny = 114.0f;
+                                computeMapClickOffset(rdf(g.dragMap + 0xE4), rdf(g.dragMap + 0xE8), g.mapPressX,
+                                                      g.mapPressY, centerX, centerY, ux, uy, reach, nx, ny);
+                                wrf(g.dragMap + 0xE4, nx);
+                                wrf(g.dragMap + 0xE8, ny);
+                                g.taps.push_back({kSquare, 2});
+                            }
+                        }
+                    }
+                    g.mapPressed = false;
+                    g.mapDragAccum = 0.0f;
                     g.dragSlider = g.dragMap = 0;
+                }
                 // pointing at an item gives it the focus (on the tab bar: shows its page, as the D-pad does)
                 if (moved && !left && !right && g.goal.act == Goal::Go)
                     if (const uint32_t item = hit(m.active, x, y); item && item != m.focused && item != g.goal.item)
@@ -761,7 +968,13 @@ namespace vcs::frontend
                     g.heldFrames = 0;
                     const Drawn *map = focusClass == kMap ? drawn(m.focused) : nullptr;
                     if (map && map->box.contains(x, y, 0.0f))
-                        g.dragMap = m.focused; // dragged: the map moves with the cursor
+                    {
+                        g.dragMap = m.focused; // dragged: the map moves with the cursor; short click: waypoint
+                        g.mapPressed = true;
+                        g.mapPressX = x;
+                        g.mapPressY = y;
+                        g.mapDragAccum = 0.0f;
+                    }
                     else if (const uint32_t item = hit(m.active, x, y))
                     {
                         g.goal = clickGoal(m.active, item, x);
@@ -783,15 +996,19 @@ namespace vcs::frontend
                         g.goal.level = level;
                 if (left && g.dragMap && g.dragMap == m.focused && (dx != 0.0f || dy != 0.0f))
                 {
-                    // in the range the D-pad scrolls it: the offset from the middle (240, 114) at most the zoom (+0xF0)
-                    // over its smallest (+0x104) - measured at three zooms; past it the game draws the map wrong
-                    float ux = 1.0f, uy = 1.0f;
-                    unitsPerPixel(m.active, ux, uy);
-                    const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
-                    if (std::isfinite(reach) && reach < 2000.0f)
+                    g.mapDragAccum += std::fabs(dx) + std::fabs(dy);
+                    if (!g_mapClick || g.mapDragAccum >= 4.0f)
                     {
-                        wrf(g.dragMap + 0xE4, std::clamp(rdf(g.dragMap + 0xE4) + dx * ux, 240.0f - reach, 240.0f + reach));
-                        wrf(g.dragMap + 0xE8, std::clamp(rdf(g.dragMap + 0xE8) + dy * uy, 114.0f - reach, 114.0f + reach));
+                        // in the range the D-pad scrolls it: the offset from the middle (240, 114) at most the zoom (+0xF0)
+                        // over its smallest (+0x104) - measured at three zooms; past it the game draws the map wrong
+                        float ux = 1.0f, uy = 1.0f;
+                        unitsPerPixel(m.active, ux, uy);
+                        const float reach = std::max(0.0f, rdf(g.dragMap + 0xF0) - rdf(g.dragMap + 0x104));
+                        if (std::isfinite(reach) && reach < 2000.0f)
+                        {
+                            wrf(g.dragMap + 0xE4, std::clamp(rdf(g.dragMap + 0xE4) + dx * ux, 240.0f - reach, 240.0f + reach));
+                            wrf(g.dragMap + 0xE8, std::clamp(rdf(g.dragMap + 0xE8) + dy * uy, 114.0f - reach, 114.0f + reach));
+                        }
                     }
                 }
                 if (rightPress && over)
@@ -998,18 +1215,220 @@ namespace vcs::frontend
 
     uint32_t drawingItem(uint32_t sp) { return g_inMenu && g_item && sp < g_itemSp ? g_item : 0u; }
 
+    namespace
+    {
+        struct MasterTabState
+        {
+            uint32_t page = 0;
+            struct Entry
+            {
+                uint32_t item = 0;
+                int32_t origX = 0;
+            };
+            std::vector<Entry> orig;
+            std::array<float, 2> rowWidth{};
+            std::array<bool, 2> rowSpaced{};
+        } g_masterTabs;
+        bool g_tabsSpacingEnabled = true;
+
+        int32_t itemX(uint32_t item) { return static_cast<int32_t>(rd32(item + 0x10)); }
+        void setItemX(uint32_t item, int32_t x) { wr32(item + 0x10, static_cast<uint32_t>(x)); }
+        const Drawn *drawnNow(uint32_t item)
+        {
+            for (const Drawn &d : g_drawing)
+                if (d.item == item)
+                    return &d;
+            return nullptr;
+        }
+
+        // Space MASTER bar tabs in 480x272 virtual coords when translated strings collide (e.g. PT-BR/Spanish),
+        // unless disabled via VCS_MENU_TABS=0 or replaced by a mod supplying MASTER.PSP.
+        void spaceMasterTabs()
+        {
+            if (!g_rdram || !rd8(kManagerBuilt) || !menuUp())
+                return;
+            const uint32_t root = rd32(kManager);
+            if (!inRam(root))
+                return;
+            const bool skip = !g_tabsSpacingEnabled || vcs::hasStreamOverride("MASTER.PSP");
+            if (skip)
+            {
+                if (g_masterTabs.page == root)
+                {
+                    for (const auto &e : g_masterTabs.orig)
+                        if (inRam(e.item))
+                            setItemX(e.item, e.origX);
+                    g_masterTabs = {};
+                }
+                return;
+            }
+            if (g_masterTabs.page != root)
+            {
+                g_masterTabs = {};
+                g_masterTabs.page = root;
+                for (uint32_t it : pointers(root + 0x2C))
+                    g_masterTabs.orig.push_back({it, itemX(it)});
+            }
+
+            const auto findEntry = [&](const char *name) -> std::pair<uint32_t, int32_t> {
+                for (const auto &e : g_masterTabs.orig)
+                    if (itemName(e.item) == name && rd8(e.item + 0x24))
+                        return {e.item, e.origX};
+                return {0, 0};
+            };
+            const auto adjustRow = [&](int rowIdx, std::initializer_list<const char *> names, float minX, float maxX) {
+                std::vector<uint32_t> items;
+                std::vector<int32_t> origXs;
+                std::vector<const Drawn *> boxes;
+                for (const char *n : names)
+                {
+                    const auto [it, ox] = findEntry(n);
+                    // Read current frame's g_drawing (not stale g_drawn) so bias matches itemX(it) without lag.
+                    const Drawn *d = it ? drawnNow(it) : nullptr;
+                    if (!it || !d || !d->box.any())
+                        return;
+                    items.push_back(it);
+                    origXs.push_back(ox);
+                    boxes.push_back(d);
+                }
+                if (items.size() < 2)
+                    return;
+                constexpr float kToVirtual = 480.0f / 640.0f;
+                float curMinGap = 1e9f, origMinGap = 1e9f, totalW = 0.0f;
+                std::vector<float> vw(items.size()), bias(items.size()), origLeft(items.size());
+                for (size_t i = 0; i < items.size(); ++i)
+                {
+                    vw[i] = (boxes[i]->box.x1 - boxes[i]->box.x0) * kToVirtual;
+                    bias[i] = boxes[i]->box.x0 * kToVirtual - static_cast<float>(itemX(items[i]));
+                    origLeft[i] = static_cast<float>(origXs[i]) + bias[i];
+                    totalW += vw[i];
+                    if (i + 1 < items.size())
+                        curMinGap = std::min(curMinGap, (boxes[i + 1]->box.x0 - boxes[i]->box.x1) * kToVirtual);
+                }
+                for (size_t i = 0; i + 1 < items.size(); ++i)
+                    origMinGap = std::min(origMinGap, origLeft[i + 1] - (origLeft[i] + vw[i]));
+
+                if (origMinGap >= 6.0f)
+                {
+                    for (size_t i = 0; i < items.size(); ++i)
+                        if (itemX(items[i]) != origXs[i])
+                            setItemX(items[i], origXs[i]);
+                    g_masterTabs.rowSpaced[rowIdx] = false;
+                    return;
+                }
+                if (g_masterTabs.rowSpaced[rowIdx] && curMinGap >= 6.0f && std::fabs(totalW - g_masterTabs.rowWidth[rowIdx]) < 6.0f)
+                    return;
+
+                const float avail = maxX - minX;
+                const float gap = std::clamp((avail - totalW) / static_cast<float>(items.size() - 1), 3.0f, 16.0f);
+                const float span = totalW + gap * static_cast<float>(items.size() - 1);
+                float cur = std::clamp(0.5f * (minX + maxX - span), minX, std::max(minX, maxX - span));
+                for (size_t i = 0; i < items.size(); ++i)
+                {
+                    setItemX(items[i], static_cast<int32_t>(std::lround(cur - bias[i])));
+                    cur += vw[i] + gap;
+                }
+                g_masterTabs.rowWidth[rowIdx] = totalW;
+                g_masterTabs.rowSpaced[rowIdx] = true;
+            };
+            adjustRow(0, {"Map_t", "Brief_t", "Game_t", "Stats_t"}, 90.0f, 388.0f);
+            adjustRow(1, {"Controls_t", "Audio_t", "Display_t"}, 112.0f, 388.0f);
+        }
+    }
+
+    namespace
+    {
+        constexpr uint32_t kUserPause = 0x004CD2ACu, kCodePause = 0x004CD11Cu; // CTimer's (game-internals.md 4), bytes
+        std::atomic<bool> g_pauseWanted{false};
+        bool g_pauseHeld = false; // game thread
+        std::atomic<bool> g_newMenu{false}, g_startPressed{false};
+
+        // the game runs and can be paused from here: not while it starts, over a pause of its own, or in a cutscene, whose
+        // speech would go on without the picture
+        bool pausable()
+        {
+            if (!g_rdram || menuUp() || !rd8(kManagerBuilt) || rd8(kUserPause) || rd8(kCodePause))
+                return false;
+            const uint32_t cutscene = rd32(0x0048F820u);
+            return !(cutscene >= 0x10000u && cutscene < 0x01FFFF00u && rd32(cutscene + 0x1Cu));
+        }
+
+        // Start would open the game's menu now: FUN_003b5138's conditions, then FUN_003b4b30's (game-internals.md 6m)
+        bool startOpensMenu()
+        {
+            const uint32_t m = kManager;
+            if ((rd32(0x006F4D14u) != 0 && rd32(0x00487424u) == 0) || rd32(m + 0x68) != 0 || rd32(0x00487A60u) != 0 ||
+                (rd8(0x005147A8u + 0x97u) & 0x02u) != 0) // CPad 0's +0x96, bit 0x200
+                return false;
+            return rd32(m + 0x54) != 0 ? rd32(m + 0x60) != 0 : rd32(m + 0x3C) == 0;
+        }
+
+        void updateHeldPause()
+        {
+            // an errand: the pause is the game's own menu's meanwhile, unheard
+            const bool errand = g_errandState.load(std::memory_order_relaxed) == ErrandState::Running;
+            static bool muted = false;
+            if (errand != muted)
+                vcs::muteSound(muted = errand);
+            const bool want = g_pauseWanted.load(std::memory_order_relaxed) && !errand;
+            if (want == g_pauseHeld || !g_rdram)
+                return;
+            if (want && !pausable())
+                return; // tried again next frame
+            if (want || !menuUp())
+                g_rdram[kUserPause] = want ? 1 : 0;
+            g_pauseHeld = want;
+            vcs::holdSound(want);
+        }
+    }
+
+    void setNewMenu(bool on) { g_newMenu.store(on, std::memory_order_relaxed); }
+    bool newMenuWanted() { return g_startPressed.exchange(false, std::memory_order_relaxed); }
+    void openTab(const char *tab) { g_openTab.store(tab, std::memory_order_release); }
+
+    uint16_t takeStart(uint16_t buttons, bool blocked)
+    {
+        static bool was = false, taken = false; // game thread
+        const bool down = (buttons & kStart) != 0;
+        if (down && !was && !blocked && !(buttons & kSelect) && g_newMenu.load(std::memory_order_relaxed) && pausable() &&
+            startOpensMenu())
+        {
+            taken = true;
+            g_startPressed.store(true, std::memory_order_relaxed);
+        }
+        was = down;
+        taken = taken && down;
+        return taken ? static_cast<uint16_t>(buttons & ~kStart) : buttons;
+    }
+
+    void startErrand(Errand what, int slot)
+    {
+        g_errandAsked.store(static_cast<int>(what) * 8 + std::clamp(slot, 0, 7), std::memory_order_release);
+        g_errandState.store(ErrandState::Running, std::memory_order_release);
+    }
+    ErrandState errandState() { return g_errandState.load(std::memory_order_acquire); }
+    void endErrand() { g_errandState.store(ErrandState::None, std::memory_order_release); }
+
+    void holdPause(bool on) { g_pauseWanted.store(on, std::memory_order_relaxed); }
+
     void onFrameKick()
     {
+        updateHeldPause();
+        askForSavePage();
         g_inMenu = false;
         g_item = 0;
         hideWidescreenRow();
+        spaceMasterTabs();
     }
 
     void install(PS2Runtime &runtime)
     {
         g_rdram = runtime.memory().getRDRAM();
+        const char *tabsEnv = std::getenv("VCS_MENU_TABS");
+        g_tabsSpacingEnabled = !(tabsEnv && tabsEnv[0] == '0');
         const char *env = std::getenv("VCS_MENU_MOUSE");
         g_mouseOn = !(env && env[0] == '0');
+        g_mapClick = vcs_env::defaultOn("VCS_MAP_CLICK");
         const char *hide = std::getenv("VCS_HIDE_WIDESCREEN"), *wide = std::getenv("VCS_WIDESCREEN");
         g_hideWidescreen = !(hide && hide[0] == '0') && !(wide && *wide && *wide != '0');
         if (g_mouseOn)
@@ -1062,5 +1481,13 @@ namespace vcs::frontend
                 return reply("error usage: menumouse <x> <y> | menumouse window <x> <y> | menumouse off");
             reply("ok");
         });
+    }
+
+    void computeMapClickOffset(float curX, float curY, float clickX, float clickY, float centerX, float centerY,
+                               float ux, float uy, float reach, float &outX, float &outY) noexcept
+    {
+        const float r = std::max(0.0f, reach);
+        outX = std::clamp(curX + (centerX - clickX) * ux, 240.0f - r, 240.0f + r);
+        outY = std::clamp(curY + (centerY - clickY) * uy, 114.0f - r, 114.0f + r);
     }
 }

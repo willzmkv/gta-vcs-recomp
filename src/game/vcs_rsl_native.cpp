@@ -1,6 +1,7 @@
 // Native RSL packet emitters - see game/vcs_rsl_native.h.
 #include "game/vcs_rsl_native.h"
 
+#include "game/vcs_memory.h"
 #include "game/vcs_rsl_world.h"
 #include "ps2_runtime.h"
 
@@ -18,7 +19,6 @@ namespace vcs::rslnative
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
         constexpr uint32_t kFlush = 0x002F8710u;
         constexpr uint32_t kPacketBuffer = 0x520F90u; // +0x14 half, +0x18 cursor, +0x1C down pointer (game-internals.md 6i)
-        constexpr uint32_t kHalfBytes = 0xE6670u;
         constexpr uint32_t kDirty = 0x4882A0u;      // dirty bits
         constexpr uint32_t kGsQueue = 0x729510u;    // queued GS registers: {value u64, register u64}
         constexpr uint32_t kGsQueueCount = 0x488308u;
@@ -62,16 +62,86 @@ namespace vcs::rslnative
 
         uint64_t g_fallbackCfae0 = 0; // flushes the original ran for bit 0x4 (the rest: plug-in callbacks)
 
+        // FUN_001CFAE0(dst, *(context+0x134), *(0x4882AC), *(0x4882B0)): 1 CNT qwc=3 tag + 48 bytes (game-internals.md 6i)
+        void emitCfae0(const uint8_t *rdram, uint32_t context, Output &out)
+        {
+            const uint32_t a1 = rd32(rdram, context + 0x134u);
+            const uint32_t a2 = rd32(rdram, 0x4882ACu);
+            const uint32_t a3 = rd32(rdram, 0x4882B0u);
+            uint32_t pop = 0;
+            for (uint32_t m = a2; m != 0u; m >>= 1)
+                pop += (m & 1u);
+
+            uint32_t w[12]{};
+            if (a3 == 0u)
+            {
+                const uint32_t t4 = (0x400u - a1) >> 1;
+                const uint32_t step = (t4 - 2u) / (pop + 3u);
+                uint32_t cur = 1u;
+                for (uint32_t i = 0; i < 6u; ++i)
+                {
+                    if (a2 & (1u << i))
+                    {
+                        w[4u + i] = cur;
+                        cur += step;
+                    }
+                    else
+                    {
+                        w[4u + i] = 1u;
+                    }
+                }
+                w[0] = 0x03000000u | a1;
+                w[1] = 0x02000000u | t4;
+                w[2] = 0u;
+                w[3] = 0x6C02002Fu;
+                w[10] = 0x0000FFFFu;
+                w[11] = cur;
+            }
+            else
+            {
+                const uint32_t start = a1 + 1u;
+                const uint32_t step = ((0x3F5u - a1) / (pop + 6u)) & 0xFFFFFFFEu;
+                uint32_t cur = start;
+                for (uint32_t i = 0; i < 6u; ++i)
+                {
+                    if (a2 & (1u << i))
+                    {
+                        w[4u + i] = cur;
+                        cur += step;
+                    }
+                    else
+                    {
+                        w[4u + i] = 1u;
+                    }
+                }
+                const uint32_t end = (0x400u - cur) >> 1;
+                w[0] = 0x03000000u | cur;
+                w[1] = 0x02000000u | end;
+                w[2] = 0u;
+                w[3] = 0x6C02002Fu;
+                w[10] = 0u;
+                w[11] = 4u;
+            }
+
+            put64(out, 0x10000003u);
+            put64(out, 0x1000000000000000ull);
+            std::memcpy(out.bytes + out.size, w, sizeof(w));
+            out.size += static_cast<uint32_t>(sizeof(w));
+        }
+
         // FUN_002F8710 without its callback branches (game-internals.md 6i); false: the original must run
         bool build(const uint8_t *rdram, Output &out)
         {
             const uint32_t dirty = rd32(rdram, kDirty);
-            if (dirty & 0x4u)
+            const uint32_t context = rd32(rdram, 0x4882A4u);
+            if ((context & 0xF0000000u) != 0u)
+                return false;
+            static const bool nativeCfae0 = !(std::getenv("VCS_RSL_CFAE0") && *std::getenv("VCS_RSL_CFAE0") == '0');
+            if ((dirty & 0x4u) && !nativeCfae0)
             {
                 ++g_fallbackCfae0;
                 return false; // FUN_001CFAE0
             }
-            const uint32_t context = rd32(rdram, 0x4882A4u);
             // step 5f: the +0x50 callbacks on bit 0x10 that are known (game-internals.md 6i "The state flush"), emitted
             // natively below in the original's place: {callback, node +0x34, +0x54}
             uint32_t plugins[16][3];
@@ -80,8 +150,8 @@ namespace vcs::rslnative
             if (dirty & 0x11u)
             {
                 // the render context's plug-in list (+0x114, ends at +0xB0, next at +0x64): any callback the flush would
-                // call (+0x48 and +0x4C on a context change, +0x50 on bit 0x10) means the original runs - but for the two
-                // +0x50 ones VCS has (0x1CEF90 -> FUN_001CEF18, 0x40F798 -> FUN_0040F6C8), written here
+                // call (+0x48 and +0x4C on a context change, +0x50 on bit 0x10) means the original runs - but for the
+                // +0x50 ones VCS has (0x1CEF90 -> FUN_001CEF18, 0x40F798 -> FUN_0040F6C8, plus 0x2F4080 / 0x2A9538), written here
                 const uint32_t end = context + 0xB0u;
                 uint32_t node = rd32(rdram, context + 0x114u);
                 for (int n = 0; node != end; ++n, node = rd32(rdram, node + 0x64u))
@@ -96,6 +166,18 @@ namespace vcs::rslnative
                         plugins[pluginCount][2] = rd32(rdram, node + 0x54u);
                         ++pluginCount;
                         continue;
+                    }
+                    if (nativePlugins && cb50 == 0x002F4080u)
+                    {
+                        const uint32_t src = rd32(rdram, node + 0x54u);
+                        if ((src & 0xF0000000u) == 0u && (rd32(rdram, src + 0x24u) & 1u) == 0u)
+                            continue;
+                    }
+                    if (nativePlugins && cb50 == 0x002A9538u)
+                    {
+                        const uint32_t src = rd32(rdram, node + 0x54u);
+                        if ((src & 0xF0000000u) == 0u && rd32(rdram, src + 0x18u) == 0u)
+                            continue;
                     }
                     if ((dirty & 0x1u) ? (rd32(rdram, node + 0x48u) | rd32(rdram, node + 0x4Cu)) != 0u : rd32(rdram, node + 0x50u) != 0u)
                     {
@@ -132,6 +214,8 @@ namespace vcs::rslnative
                 put64(out, (uint64_t(rd32(rdram, 0x4882A8u)) << 32) | 0x50000000u);
                 put64(out, 0x1000000000000000ull);
             }
+            if (dirty & 0x4u)
+                emitCfae0(rdram, context, out);
             for (uint32_t i = 0; i < pluginCount; ++i) // step 5f: the +0x50 callbacks, in the list's order
             {
                 const uint32_t vu = plugins[i][1], src = plugins[i][2];
@@ -251,12 +335,7 @@ namespace vcs::rslnative
             cursor = rd32(rdram, kPacketBuffer + 0x18u);
             if ((cursor & 0xF0000000u) != 0u || (cursor & 0xFu) != 0u)
                 return false;
-            // FUN_00476770: bytes used in the current half
-            const int32_t base = static_cast<int32_t>(kPacketBuffer + rd32(rdram, kPacketBuffer + 0x14u) * kHalfBytes + 0x20u);
-            const int32_t used = ((static_cast<int32_t>(cursor) - (base - 0x10)) >> 4) * 0x10 +
-                                 ((base + static_cast<int32_t>(kHalfBytes)) - static_cast<int32_t>(rd32(rdram, kPacketBuffer + 0x1Cu)));
-            const int32_t space = static_cast<int32_t>(kHalfBytes) - used;
-            return space >= static_cast<int32_t>(bytes + 0x400u);
+            return vcs::memory::packetSpace(rdram, kPacketBuffer) >= bytes + 0x400u;
         }
 
         void commitState(uint8_t *rdram, const Output &out);

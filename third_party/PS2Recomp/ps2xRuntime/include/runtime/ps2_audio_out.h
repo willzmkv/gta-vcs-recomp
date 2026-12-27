@@ -15,6 +15,7 @@ uint64_t ps2AudioUnderrunCount();  // underruns since start
 void ps2AudioSetVolume(float master, float movies);
 void ps2AudioSetOutputMode(int mode);
 void ps2AudioSetMuted(bool muted);
+bool ps2AudioMuted(); // [gta-recomp][sa] last mute state set
 
 // [gta-recomp] Movie sound (a game's movies played natively): 48 kHz stereo frames mixed into the output 1:1, on top of
 // the SPU2. ps2AudioMovieActive: false when there is no audio output (muted / hidden runs) - the player keeps time
@@ -33,3 +34,19 @@ uint32_t ps2AudioMoviePush(const int16_t *stereo, uint32_t frames);
 uint64_t ps2AudioMoviePlayed();
 uint32_t ps2AudioMovieQueued();
 void ps2AudioMovieReset();
+
+// [gta-recomp][sa] Live SPU2 wave dump (protected by g_dumpMutex; also triggered by PS2X_AUDIO_DUMP).
+bool ps2AudioDumpStart(const char *path);
+uint32_t ps2AudioDumpStop();
+
+// [gta-recomp][sa] Milliseconds of sound the SPU2 has produced beyond the wall clock since its first sample
+// (negative = behind). Used by PS2Runtime::advanceIopEeCycles (PS2X_IOP_CAP) to prevent audio buffer overflow.
+double ps2AudioProducedAheadMs();
+
+// [gta-recomp][sa] Pure pacing rate helper: computes target resample rate for `queuedFrames` vs `targetFrames`.
+double ps2AudioComputeWantedRate(double queuedFrames, double targetFrames, bool legacy) noexcept;
+
+// [gta-recomp][sa] Read-only tap on the finished 48 kHz interleaved stereo mix (after volume/mode/width) on the audio
+// thread for native MP4 recording (src/game/vcs_record.cpp). Must not block. nullptr removes it.
+using Ps2AudioTap = void (*)(const int16_t *stereo, uint32_t frames);
+void ps2AudioSetTap(Ps2AudioTap tap);

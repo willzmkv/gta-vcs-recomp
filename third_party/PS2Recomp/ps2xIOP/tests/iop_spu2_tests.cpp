@@ -217,12 +217,65 @@ namespace
         check(libsdDefaults > 1000.0, "a core 0 voice is heard with libsd's default volumes (core 1 AVOL 0x7FFF)");
         check(noAvol < 1.0, "core 1 AVOL 0 silences core 0 (BVOL does not carry it)");
     }
+
+    // [gta-recomp][sa] Verify 24-bit Core0->Core1 headroom + zero-latency -1 dBFS soft limiter (PS2X_AUDIO_LIMITER).
+    void testLimiterAnd24BitMix()
+    {
+        auto renderOverload = [](bool limiterOn, uint16_t core1Mvol) -> int32_t {
+            IopSpu2 spu;
+            spu.setLimiterEnabled(limiterOn);
+            uint64_t cycle = 0;
+            for (uint32_t core : {0u, 1u})
+                wr(spu, core, 0x19A, 0xC000);
+            // Hot looping ADPCM block (nibble 0x5 -> ~0x5000 per voice) on Core 0, keyed on across 4 voices
+            // simultaneously so Core 0 sum (~81920) exceeds 16-bit signed range (32767) by > 2.5x.
+            writeBlock(spu, 0, 0x5000, 0x07, 0x5);
+            for (uint32_t v = 0; v < 4u; ++v)
+            {
+                wr(spu, 0, v * 0x10u + 0x0u, 0x3FFF);
+                wr(spu, 0, v * 0x10u + 0x2u, 0x3FFF);
+                wr(spu, 0, v * 0x10u + 0x4u, 0x1000);
+                wr(spu, 0, v * 0x10u + 0x6u, 0x000F);
+                wr(spu, 0, v * 0x10u + 0x8u, 0x0000);
+                wrHiLo(spu, 0, 0x1C0u + v * 0xCu, 0x5000u);
+            }
+            wr(spu, 0, 0x188, 0x000Fu); // VMIXL voices 0..3
+            wr(spu, 0, 0x190, 0x000Fu); // VMIXR voices 0..3
+            wr(spu, 0, 0x198, 0x0FF0u); // Core 0 voices dry & wet
+            wr(spu, 1, 0x198, 0x0FFCu); // Core 1 external (Core 0) dry
+            spu.write16(0x760u, 0x3FFF); // Core 0 MVOL
+            spu.write16(0x762u, 0x3FFF);
+            spu.write16(0x788u, core1Mvol); // Core 1 MVOL
+            spu.write16(0x78Au, core1Mvol);
+            spu.write16(0x790u, 0x7FFF); // Core 1 AVOL
+            spu.write16(0x792u, 0x7FFF);
+            wr(spu, 0, 0x1A0, 0x000Fu); // KON voices 0..3
+            const auto out = run(spu, cycle, 2400);
+            int32_t peak = 0;
+            for (int16_t s : out)
+                peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(s)));
+            return peak;
+        };
+
+        const int32_t peakLim = renderOverload(true, 0x3FFF);
+        const int32_t peakRaw = renderOverload(false, 0x3FFF);
+        // Core 1 MVOL=0x1000 (0.25x): 24-bit Core0->Core1 headroom passes ~81920*0.25 (~20k), whereas 16-bit
+        // Core0 clamp caps at 32767*0.25 (~8.2k).
+        const int32_t headroom24 = renderOverload(true, 0x1000);
+        const int32_t headroom16 = renderOverload(false, 0x1000);
+        std::printf("     overload peak: limiter-on=%d (<=29204), limiter-off=%d; headroom@0.25x: 24bit=%d 16bit=%d\n",
+                    peakLim, peakRaw, headroom24, headroom16);
+        check(peakLim > 10000 && peakLim <= 29204, "soft limiter caps overload cleanly at -1 dBFS (<= 29204)");
+        check(peakRaw > 29204, "limiter-off preserves legacy 16-bit hardware clamp (> 29204)");
+        check(headroom24 > 15000 && headroom16 < 9000, "Core 0 -> Core 1 preserves 24-bit headroom before final mix");
+    }
 }
 
 int main()
 {
     testDryAndGauss();
     testCore0IntoCore1();
+    testLimiterAnd24BitMix();
     testReverb();
     testPmonNoise();
     std::printf("%d failure(s)\n", g_failures);

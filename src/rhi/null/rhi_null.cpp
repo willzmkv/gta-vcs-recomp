@@ -68,6 +68,8 @@ namespace rhi
                 return std::make_unique<NullBuffer>(desc);
             }
             void updateBuffer(Buffer &, const void *, size_t) override {}
+            void updateBufferRegion(Buffer &, size_t, const void *, size_t) override {}
+            void copyBuffer(Buffer &, size_t, Buffer &, size_t, size_t) override {}
 
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &) override { return std::make_unique<NullSampler>(); }
             std::unique_ptr<Pipeline> createPipeline(const PipelineDesc &) override { return std::make_unique<NullPipeline>(); }
@@ -85,6 +87,8 @@ namespace rhi
             void draw(uint32_t, uint32_t) override {}
             void drawInstanced(uint32_t, uint32_t, uint32_t) override {}
             void drawIndexed(uint32_t, uint32_t, int32_t) override {}
+            void drawIndexedInstanced(uint32_t, uint32_t, uint32_t, int32_t, uint32_t) override {}
+            void setBindlessSampler(uint32_t, Sampler *) override {}
             void pushMarker(const char *) override {}
             void popMarker() override {}
 

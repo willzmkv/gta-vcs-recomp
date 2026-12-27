@@ -8,9 +8,11 @@
 // Keep Instance in sync with render::Instance in render/draw.h.
 //
 // One source for both backends: fxc compiles it for Direct3D 11, glslang (tools/hlsl_spirv.py, VCS_SPIRV) for Vulkan,
-// where the frame constants are push constants and the viewport is flipped (render/vulkan/renderer_vulkan.cpp).
+// where the frame constants are push constants and the viewport is flipped (render/vulkan/renderer_vulkan.cpp). The
+// game's menu compiles it a third time (VCS_GAME, src/render/kit_renderer.cpp): a constant buffer on every backend and
+// four vertices per primitive, hence the corner from the vertex id's low bits.
 
-#ifdef VCS_SPIRV
+#if defined(VCS_SPIRV) && !defined(VCS_GAME)
 [[vk::push_constant]] cbuffer Frame // no register: a push constant block has no binding
 #else
 cbuffer Frame : register(b0)
@@ -22,6 +24,9 @@ cbuffer Frame : register(b0)
 
 Texture2D<float> glyph_atlas : register(t0);
 Texture2D<float4> image_atlas : register(t1);
+#ifdef VCS_GAME
+Texture2D<float4> map_picture : register(t2); // the menu's map, with its smaller copies
+#endif
 SamplerState atlas_sampler : register(s0);
 
 static const uint KIND_RECT = 0;
@@ -79,7 +84,7 @@ VSOut vs_main(uint vertex_id : SV_VertexID, Instance inst)
     float2 hi = min(inst.rect.zw + grow, ceil(inst.clip.zw));
     hi = max(hi, lo); // fully clipped: a degenerate quad
 
-    float2 corner = float2(vertex_id & 1, vertex_id >> 1); // triangle strip order
+    float2 corner = float2(vertex_id & 1, (vertex_id >> 1) & 1); // triangle strip order
     float2 p = lerp(lo, hi, corner);
 
     VSOut o;
@@ -277,6 +282,12 @@ float4 shade(VSOut i)
         float border = i.params.x;
         float inner = saturate(0.5 - (d + border));
         float4 tex = image_atlas.SampleLevel(atlas_sampler, i.uv, 0);
+#ifdef VCS_GAME
+        if (i.params.z > 0.0) // a distance field: its outline at alpha 0.5, z pixels from alpha 0 to 1
+            tex = saturate((tex.a - 0.5) * i.params.z + 0.5);
+        else if (i.params.w > 0.0) // the map: the copy to read, from 1
+            tex = map_picture.SampleLevel(atlas_sampler, i.uv, i.params.w - 1.0);
+#endif
         float4 fill_pm = float4(tex.rgb * i.color0.rgb, tex.a) * i.color0.a;
         float4 border_pm = float4(i.border_color.rgb * i.border_color.a, i.border_color.a);
         return lerp(border_pm, fill_pm, border > 0 ? inner : 1.0) * outer;

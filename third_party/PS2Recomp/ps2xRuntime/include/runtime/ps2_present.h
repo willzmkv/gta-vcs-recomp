@@ -24,10 +24,31 @@ void ps2SetPresentOnGameFrames(bool on);
 // called by the frame lead, before the host frame that is to show it (none may be on their way then). `paced`: the host
 // frames sleep to a cap - a backlog's tick starts nothing, so the next one starts in time again; otherwise (the GPU or
 // the CPU sets the pace) the frame waiting keeps the GPU fed, and the tick goes when it is taken.
-void ps2HostTick(bool lead = false, bool paced = false);
+bool ps2HostTick(bool lead = false, bool paced = false);
 void ps2NoteFramesTaken(uint32_t frames);
+void ps2SetFramesQueued(uint32_t queued);
 bool ps2WaitHostTick();
 void ps2SetHostPacedFrames(bool on);
+
+// [gta-recomp][sa] Deduplication parameters for host-loop window presents (VSync/Uncapped/Immediate).
+struct PS2PresentDedupInput
+{
+    bool dedupEnabled = true;
+    bool repeatEnabled = true;
+    bool hwRenderer = true;
+    bool movieActive = false;
+    bool movieUpdated = false;
+    bool winResized = false;
+    bool burstCapture = false;
+    bool frameStats = false;
+    bool lastBatchBlank = false;
+    uint32_t framesTaken = 0u;
+    double sinceLastPresentMs = 0.0;
+    double sinceLastNewPictureMs = 0.0;
+    double dedupMs = 50.0;
+    double repeatMs = 8.0;
+};
+bool ps2ShouldPresentHostTick(const PS2PresentDedupInput &in);
 
 // Movie pictures (a game's movies played natively, e.g. VCS's STINGS / INTRO): shown in the window instead of the game
 // picture, at display aspect `aspect`, until ps2EndMovieFrames. rgba: width x height, rows top-down, R G B A bytes.

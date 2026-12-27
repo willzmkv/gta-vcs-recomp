@@ -9,9 +9,12 @@
 #include "game/vcs_aim.h"
 #include "game/vcs_carcam.h"
 #include "game/vcs_dualsense.h"
+#include "game/vcs_footcam.h"
 #include "game/vcs_freecam.h"
 #include "game/vcs_frontend.h"
+#include "game/vcs_mousecap.h"
 #include "platform/platform.h"
+#include "util/env.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_audio_out.h"
 #include "runtime/ps2_control.h"
@@ -104,6 +107,7 @@ namespace vcs::input
         // ---- The game (game-internals.md 12, 12b) --------------------------------------------------------------------
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
         constexpr uint32_t kPlayerPed = 0x004E4910u;   // CWorld::Players[0].m_pPed
+        constexpr uint32_t kPlayerRemote = kPlayerPed + 4u; // CWorld::Players[0].m_pRemoteVehicle (FUN_002d5188 / FUN_0024a458)
         constexpr uint32_t kPedVehicle = 0x480u;       // the vehicle it is in (0 on foot)
         constexpr uint32_t kPedState = 0x8C4u;         // 0x37 driving
         constexpr uint32_t kEntityModel = 0x56u;       // an entity's model id (u16)
@@ -152,9 +156,19 @@ namespace vcs::input
         constexpr uint32_t kGameClock = 0x004CD104u; // CTimer::m_snTimeInMilliseconds
         constexpr uint32_t kWallTailMs = 300;        // ... kept so this long after the mouse's last turn
 
+        bool remoteDriveEnabled()
+        {
+            static const bool enabled = [] {
+                const char *v = std::getenv("VCS_REMOTE_DRIVE");
+                return !(v && v[0] == '0');
+            }();
+            return enabled;
+        }
+
         struct GameState
         {
             bool driving = false;
+            bool remote = false;     // piloting an RC vehicle (Players[0].m_pRemoteVehicle != 0)
             bool onFoot = false;     // no vehicle at all (getting in or out - states 0x3F / 0x3D - has one already)
             bool footCamera = false; // the on-foot follow camera, turned by the player (no script camera, controls on)
             bool paused = false;     // the pause menu or the game's own pause
@@ -168,12 +182,16 @@ namespace vcs::input
                 return s;
             const uint32_t ped = rd32(kPlayerPed);
             const uint32_t vehicle = ped ? rd32(ped + kPedVehicle) : 0u;
-            s.driving = vehicle && rd32(ped + kPedState) == 0x37;
-            s.onFoot = ped && !vehicle;
+            const uint32_t remote = ped ? rd32(kPlayerRemote) : 0u;
+            const bool drivingSeat = vehicle && rd32(ped + kPedState) == 0x37;
+            s.remote = remote != 0u && !drivingSeat && remoteDriveEnabled();
+            s.driving = drivingSeat || s.remote;
+            s.onFoot = ped && !vehicle && !s.remote;
             if (s.driving)
             {
+                const uint32_t activeVehicle = drivingSeat ? vehicle : remote;
                 uint16_t model;
-                std::memcpy(&model, g_rdram + ((vehicle + kEntityModel) & kRamMask), 2);
+                std::memcpy(&model, g_rdram + ((activeVehicle + kEntityModel) & kRamMask), 2);
                 s.forks = model == kForkliftModel;
             }
             int16_t disabled;
@@ -195,7 +213,7 @@ namespace vcs::input
             float mouseLook = 0.0025f; // radians per mouse count (the on-foot camera, turned directly)
             float carLook = 0.0025f;   // ... the camera behind a vehicle (Car camera sensitivity on top)
             bool mouseInvertY = false;
-            bool freeAimMouse = false, freeAimPad = false; // free aim (game/vcs_aim.h) on the keyboard / mouse, the gamepad
+            bool freeAimMouse = true, freeAimPad = false; // free aim (game/vcs_aim.h) on the keyboard / mouse, the gamepad
             bool aimAssist = true;     // the gamepad's free aim locks on first (pad.aim_assist)
             bool mouseWheel = true;                        // the wheel changes weapons on foot and zooms scopes
             bool swapSticks = false, invertX = false, invertY = false;
@@ -206,15 +224,26 @@ namespace vcs::input
             bool triggerShoot = false; // on foot: R2 fires, L2 aims, the D-pad changes weapon
             bool vLayout = false;      // GTA V's buttons (pad.v_layout): touchpad camera; driving R3 looks behind, the
                                        // D-pad left / right the radio, down the sub-missions; on foot R2 fires guns only
+            bool aimToggle = false;    // controls.aim_mode == 1: toggle free aim on press instead of holding
         };
 
         std::mutex g_mapMutex;
         Map g_map;
         bool g_enabled = true; // VCS_INPUT_MAP
+        bool g_diagWalk = true; // VCS_DIAG_WALK
+        bool g_padPressure = true; // VCS_PAD_PRESSURE
+        bool g_mouseSmoothOn = true; // VCS_MOUSE_SMOOTH
+        float g_mouseSmoothMs = 0.0f; // VCS_MOUSE_SMOOTH_MS (0 = adaptive dtAvg)
         std::atomic<bool> g_backgroundPause{false}; // game.background = Pause and the window is behind others
         std::atomic<uint64_t> g_lastReport{0};       // buttons | rx << 16 | ry << 24 | lx << 32 | ly << 40 ("padstate")
+        std::atomic<uint32_t> g_lastPressure{0};     // cross | square << 8 | l2 << 16 | r2 << 24 ("padstate")
         std::atomic<uint32_t> g_reads{0};            // pad reads so far ("padstate")
         std::atomic<int> g_lastDevice{static_cast<int>(Device::Keyboard)}; // lastDevice()
+        std::mutex g_mouseCapMutex;
+        vcs::mousecap::State g_mouseCap;
+        bool g_mouseCapLastMenu = false;
+        bool g_mouseCapLastFocused = false;
+        bool g_mouseCapLastCaptured = false;
 
         std::string keyId(const Control &c, int slot) { return std::string("keys.") + c.id + (slot ? "2" : ""); }
         std::string padId(const Control &c) { return std::string("pad.") + c.id; }
@@ -250,6 +279,7 @@ namespace vcs::input
             m.triggerDrive = settings::value("pad.trigger_drive") != 0;
             m.triggerShoot = settings::value("pad.trigger_shoot") != 0;
             m.vLayout = settings::value("pad.v_layout") != 0;
+            m.aimToggle = settings::value("controls.aim_mode") == 1;
             m.walk = settings::value("keys.walk_speed") / 100.0f;
             std::lock_guard<std::mutex> lock(g_mapMutex);
             g_map = m;
@@ -345,6 +375,9 @@ namespace vcs::input
             aim::Output aim;           // free aim's say over R1 / L3 / the right stick, for the frame's reads
             std::chrono::steady_clock::time_point hipUntil{}; // free aim held this long after the last shot from the hip
             bool aimHeld = false;      // the target button was held at the last game frame
+            bool aimToggled = false;   // controls.aim_mode == Toggle: current toggled aim state
+            bool aimToggleWas = false; // controls.aim_mode == Toggle: previous keyR1 edge
+            MouseSmoother smoother{};  // physical mouse exponential smoother (VCS_MOUSE_SMOOTH)
             bool wheelWas[2] = {};     // a wheel notch (up, down) was down at the last game frame
             bool padRadioWas[2] = {};  // GTA V's buttons: the D-pad left / right was down at the last game frame
             int wheelSteps = 0;        // weapon changes still to press (+ next / R2, - previous / L2), one a frame;
@@ -355,7 +388,12 @@ namespace vcs::input
             int radioFrames = 0;       // ... and the game frames since the last press
             bool footTurn = false;     // the mouse is turning the on-foot camera (walls: the stick's path, below)
             uint32_t footTurned = 0;   // ... last at this game time, ms
+            float moved = 0.0f;        // mouse counts seen this frame (switches back from gamepad to mouse)
+            std::chrono::steady_clock::time_point footMouseAt{}; // last non-zero mouse motion time
         } g_mouse;
+        bool g_footKeyboard = true;
+        float g_footMouse = 0.0f;
+        std::atomic<float> g_uncapturedMoved{0.0f}; // cursor deltas while uncaptured (pause menu / mouseCamera off)
 
         std::mutex g_injectedMutex;
         float g_injectedX = 0.0f, g_injectedY = 0.0f; // "mouse <dx> <dy>" (tests): counts, as from the mouse
@@ -372,6 +410,8 @@ namespace vcs::input
             return g < 0 ? -a : a;
         }
         float stickFloat(int raw) { return raw == 0 ? 0.0f : (raw + 0.5f) / (raw > 0 ? 127.0f : 128.0f); }
+        // Target deflection `t` (-1..1) mapped through the inverse of PS2 FUN_002842e8 so the game reads round(t * 127).
+        float stickTarget(float t) { return stickFloat(rawFor(static_cast<int>(std::lround(std::clamp(t, -1.0f, 1.0f) * 127.0f)))); }
 
         bool readPad(uint8_t *data)
         {
@@ -393,11 +433,21 @@ namespace vcs::input
             bool padUsed = false, keysUsed = false; // the player's device this read (lastDevice)
             if (padConnected(physical) && !freeCamera)
             {
-                // a button, or a stick / trigger past half way: the gamepad is in use (a resting stick's drift is not)
+                // Any button, radial stick deflection past deadzone + margin, or trigger past m.trigger: gamepad is in use
                 for (int b = 0; b < GAMEPAD_BUTTON_COUNT && !padUsed; ++b)
                     padUsed = padButton(static_cast<GamepadButton>(b));
-                for (int a = 0; a < AXIS_COUNT && !padUsed; ++a)
-                    padUsed = std::fabs(padAxis(static_cast<GamepadAxis>(a))) > 0.5f;
+                if (!padUsed)
+                {
+                    const float dzL = std::clamp(std::max(0.35f, m.deadzoneLeft + 0.15f), 0.35f, 0.70f);
+                    const float dzR = std::clamp(std::max(0.35f, m.deadzoneRight + 0.15f), 0.35f, 0.70f);
+                    const float lxRaw = padAxis(AXIS_LEFT_X), lyRaw = padAxis(AXIS_LEFT_Y);
+                    const float rxRaw = padAxis(AXIS_RIGHT_X), ryRaw = padAxis(AXIS_RIGHT_Y);
+                    const float trig = std::max(0.25f, m.trigger);
+                    padUsed = (lxRaw * lxRaw + lyRaw * lyRaw > dzL * dzL) ||
+                              (rxRaw * rxRaw + ryRaw * ryRaw > dzR * dzR) ||
+                              padAxis(AXIS_LEFT_TRIGGER) > trig ||
+                              padAxis(AXIS_RIGHT_TRIGGER) > trig;
+                }
                 for (size_t i = 0; i < kControlCount; ++i)
                     if (kControls[i].target == Target::Button && padSource(m.pad[i], m.trigger))
                     {
@@ -427,9 +477,10 @@ namespace vcs::input
             // stick).
             const GameState game = gameState();
             const bool blocked = ps2control::gameInputBlocked() || freeCamera;
+            const bool gameplayPad = !blocked && !game.paused && !frontend::open();
             // "Shoot with the triggers": L2 is the aim button on foot, so free aim must key off it too (it reaches the
             // report as R1 in the trigger-shoot block below). Set before the aim update reads padR1.
-            if (m.triggerShoot && game.onFoot && !blocked && padAxis(AXIS_LEFT_TRIGGER) > m.trigger)
+            if (m.triggerShoot && game.onFoot && gameplayPad && padAxis(AXIS_LEFT_TRIGGER) > m.trigger)
                 padR1 = true;
             const bool alt = !blocked && (ps2control::keyDown(KEY_LEFT_ALT) || ps2control::keyDown(KEY_RIGHT_ALT));
             auto drivingKey = [&](int key) {
@@ -461,11 +512,13 @@ namespace vcs::input
                 else
                     walk = true;
             }
+            const bool keyLeftX = neg[0] != pos[0], keyLeftY = neg[1] != pos[1];
             float *axes[4] = {&lx, &ly, &rx, &ry};
             for (int a = 0; a < 4; ++a)
                 if (neg[a] != pos[a])
                     *axes[a] = neg[a] ? -1.0f : 1.0f;
-            if (walk)
+            const bool diagWalk = g_diagWalk && walk && lx != 0.0f && ly != 0.0f;
+            if (walk && !diagWalk)
             {
                 const float mag = std::sqrt(lx * lx + ly * ly);
                 if (mag > m.walk)
@@ -474,8 +527,40 @@ namespace vcs::input
                     ly *= m.walk / mag;
                 }
             }
+            if (g_diagWalk)
+            {
+                if (diagWalk)
+                {
+                    // PS2 FUN_002842e8 zeroes |v| <= 42 per axis: a radial diagonal Walk split (default 0.45 -> +-40/41)
+                    // zeroes both axes. Match cardinal post-curve magnitude radially via stickTarget(), keeping cardinal
+                    // Walk bytes untouched for raw pad checks.
+                    const float mag = std::sqrt(lx * lx + ly * ly);
+                    const float lim = std::max(0.0f, (m.walk * 128.0f - 42.0f) * (127.0f / 85.0f)) / 127.0f;
+                    const float r = std::min(mag, lim);
+                    if (r > 0.0f)
+                    {
+                        lx = stickTarget(lx / mag * r);
+                        ly = stickTarget(ly / mag * r);
+                    }
+                    else
+                    {
+                        lx = 0.0f;
+                        ly = 0.0f;
+                    }
+                }
+                else if (!walk)
+                {
+                    // Compensate PS2's per-axis +-42 square deadzone on analog gamepad left stick so diagonal walks
+                    // and shallow angles past m.deadzoneLeft aren't eaten or snapped to cardinals.
+                    if (!keyLeftX && lx != 0.0f)
+                        lx = stickTarget(lx);
+                    if (!keyLeftY && ly != 0.0f)
+                        ly = stickTarget(ly);
+                }
+            }
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
             // what the player presses meanwhile takes over
+            buttons = frontend::takeStart(buttons, blocked); // the global menu in its place
             buttons |= frontend::padButtons(buttons, lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f, blocked);
 
             // the mouse camera, on top of the right stick: worked out once per game frame (the game reads the pad three
@@ -492,15 +577,23 @@ namespace vcs::input
                 float dx = 0.0f, dy = 0.0f;
                 takeMouseMotion(dx, dy);
                 if (!physical)
+                {
                     dx = dy = 0.0f;
+                    g_mouse.smoother.clear();
+                }
+                else
+                {
+                    g_mouse.smoother.step(dx, dy, dt > 0.0f ? dt * 1000.0f : 8.33f, g_mouseSmoothOn, g_mouseSmoothMs);
+                }
                 {
                     std::lock_guard<std::mutex> lock(g_injectedMutex);
                     dx += g_injectedX;
                     dy += g_injectedY;
                     g_injectedX = g_injectedY = 0.0f;
                 }
-                // a hand on the mouse moves it more than a nudge of the desk does
-                keysUsed = keysUsed || std::fabs(dx) + std::fabs(dy) > 12.0f;
+                // A hand on the mouse moves it intentionally (gentle glide or fast flick)
+                g_mouse.moved = std::fabs(dx) + std::fabs(dy);
+                keysUsed = keysUsed || g_mouse.moved >= 6.0f;
                 const bool on = m.mouseCamera && !blocked;
                 // up (+) for a mouse moved forward (SDL: y grows downwards); the game looks up for a stick pulled
                 // back (y > 0)
@@ -517,13 +610,22 @@ namespace vcs::input
                 g_mouse.aim = {};
                 if (m.freeAimMouse || m.freeAimPad || aim::aiming())
                 {
+                    // controls.aim_mode == Toggle: press target button once to toggle aim on/off (auto-clears off-foot/paused/no-gun).
+                    const bool keyR1Edge = keyR1 && !g_mouse.aimToggleWas;
+                    g_mouse.aimToggleWas = keyR1;
+                    if (!m.aimToggle || !m.freeAimMouse || blocked || game.paused || !game.onFoot || !aim::gunInHand())
+                        g_mouse.aimToggled = false;
+                    else if (keyR1Edge)
+                        g_mouse.aimToggled = !g_mouse.aimToggled;
+                    const bool effectiveKeyR1 = m.aimToggle ? g_mouse.aimToggled : keyR1;
+
                     // the hold is for shots from the hip only: letting go of the target button ends the aim at once
-                    if (keyR1 || g_mouse.aimHeld)
+                    if (effectiveKeyR1 || g_mouse.aimHeld)
                         g_mouse.hipUntil = {};
                     else if (m.freeAimMouse && keyCircle && aim::gunInHand())
                         g_mouse.hipUntil = now + std::chrono::milliseconds(600);
-                    g_mouse.aimHeld = keyR1;
-                    const bool mouseWant = m.freeAimMouse && (keyR1 || now < g_mouse.hipUntil);
+                    g_mouse.aimHeld = effectiveKeyR1;
+                    const bool mouseWant = m.freeAimMouse && (effectiveKeyR1 || now < g_mouse.hipUntil);
                     const bool padWant = m.freeAimPad && padR1;
                     aim::Input in;
                     in.want = !blocked && (mouseWant || padWant);
@@ -557,7 +659,7 @@ namespace vcs::input
                     const float turn = -dx * look;
                     float beta = std::fmod(rdf(cam + 0x7C) + turn, 6.2831855f);
                     if (rd32(rd32(kPlayerPed) + 0x858))
-                        beta = std::remainder(rdf(cam + 0x7C) + turn, 6.2831855f);
+                        beta = std::clamp(rdf(cam + 0x7C) + turn, -3.1415926f, 3.1415926f);
                     else if (beta < 0.0f)
                         beta += 6.2831855f;
                     wrf(cam + 0x7C, beta);
@@ -642,9 +744,8 @@ namespace vcs::input
                     if (on && dt > 0.0f && dt < 0.25f)
                     {
                         // the mouse's speed as the game's stick value, past its dead third
-                        auto tilt = [](float t) { return stickFloat(rawFor(static_cast<int>(std::lround(std::clamp(t, -1.0f, 1.0f) * 127.0f)))); };
-                        g_mouse.x = tilt(dx / dt * m.mouseScale);
-                        g_mouse.y = tilt(up / dt * m.mouseScale);
+                        g_mouse.x = stickTarget(dx / dt * m.mouseScale);
+                        g_mouse.y = stickTarget(up / dt * m.mouseScale);
                     }
                 }
 
@@ -667,7 +768,7 @@ namespace vcs::input
                         wheelBound = wheelBound || k == KEY_WHEEL_UP || k == KEY_WHEEL_DOWN;
                 // GTA V's buttons (pad.v_layout): while driving the D-pad's left / right is the previous / next station,
                 // a press each - the wheel's notch up / down below (the wheel's own notches only when the wheel is on)
-                const bool padRadioOn = m.vLayout && game.driving;
+                const bool padRadioOn = m.vLayout && game.driving && !game.remote && gameplayPad;
                 if (padRadioOn && (!m.mouseWheel || wheelBound))
                     notch[0] = notch[1] = false;
                 for (int w = 0; w < 2; ++w)
@@ -695,7 +796,7 @@ namespace vcs::input
                 }
                 if (((!m.mouseWheel || wheelBound) && !padRadioOn) || g_mouse.aim.camera || aim::aiming())
                     g_mouse.wheelSteps = 0;
-                else if (game.driving)
+                else if (game.driving && !game.remote)
                 {
                     // the radio (GitHub issue 90): a notch down is the next station - the game's own L1 - and a notch up
                     // the one before. The game only steps forwards: each L1 clicks and counts, and 30 frames after the
@@ -706,19 +807,26 @@ namespace vcs::input
                     if (g_mouse.wheelSteps && !pressedLast)
                     {
                         const uint32_t vehicle = rd32(rd32(kPlayerPed) + kPedVehicle);
-                        const uint32_t at = (vehicle + kVehicleRadio) & kRamMask;
-                        // (a vehicle whose station is none of these has no radio to step back: the plain L1)
-                        if (g_mouse.wheelSteps < 0 && g_rdram[at] < kRadioPositions)
+                        if (!vehicle)
                         {
-                            if (g_mouse.radioVehicle != vehicle || g_rdram[at] != g_mouse.radioSet)
-                                g_mouse.radioWas = g_rdram[at]; // the first step back since the game last retuned
-                            g_mouse.radioVehicle = vehicle;
-                            g_mouse.radioSet = static_cast<uint8_t>((g_rdram[at] + kRadioPositions - 2u) % kRadioPositions);
-                            g_rdram[at] = g_mouse.radioSet;
+                            g_mouse.wheelSteps = 0;
                         }
-                        g_mouse.radioFrames = 0; // any press starts the game's 30 frames again
-                        g_mouse.wheelButton = kL1;
-                        g_mouse.wheelSteps += g_mouse.wheelSteps > 0 ? -1 : 1;
+                        else
+                        {
+                            const uint32_t at = (vehicle + kVehicleRadio) & kRamMask;
+                            // (a vehicle whose station is none of these has no radio to step back: the plain L1)
+                            if (g_mouse.wheelSteps < 0 && g_rdram[at] < kRadioPositions)
+                            {
+                                if (g_mouse.radioVehicle != vehicle || g_rdram[at] != g_mouse.radioSet)
+                                    g_mouse.radioWas = g_rdram[at]; // the first step back since the game last retuned
+                                g_mouse.radioVehicle = vehicle;
+                                g_mouse.radioSet = static_cast<uint8_t>((g_rdram[at] + kRadioPositions - 2u) % kRadioPositions);
+                                g_rdram[at] = g_mouse.radioSet;
+                            }
+                            g_mouse.radioFrames = 0; // any press starts the game's 30 frames again
+                            g_mouse.wheelButton = kL1;
+                            g_mouse.wheelSteps += g_mouse.wheelSteps > 0 ? -1 : 1;
+                        }
                     }
                 }
                 else if (zoomMode(mode))
@@ -744,8 +852,13 @@ namespace vcs::input
             }
             // the right stick (the gamepad's, or the camera keys) on the camera behind a vehicle hands it back to the
             // game at once, should the mouse have held it a moment before (game/vcs_carcam.h)
-            if ((rx != 0.0f || ry != 0.0f) && game.driving)
-                carcam::stickMoved();
+            if (rx != 0.0f || ry != 0.0f)
+            {
+                if (game.driving)
+                    carcam::stickMoved();
+                else
+                    footcam::stickMoved();
+            }
             rx += g_mouse.x;
             ry += g_mouse.y;
             buttons |= g_mouse.wheelButton;
@@ -771,7 +884,7 @@ namespace vcs::input
             // "Driving with the triggers" (pad.trigger_drive): while the player drives, R2 accelerates (Cross) and L2
             // brakes / reverses (Square), so the adaptive triggers (game/vcs_dualsense.cpp) have something to resist;
             // look left / right (R2 / L2 on the PS2) move to the D-pad so nothing is lost.
-            if (m.triggerDrive && game.driving && !blocked)
+            if (m.triggerDrive && game.driving && gameplayPad)
             {
                 // Only clear the gamepad's own bits so keyboard bindings and the mouse wheel keep working.
                 buttons &= static_cast<uint16_t>(~(padBits & ~(keyBits | g_mouse.wheelButton) & (kL2 | kR2 | kLeft | kRight)));
@@ -796,13 +909,13 @@ namespace vcs::input
             // Getting in or out of a vehicle (neither on foot nor driving) with a trigger scheme on: the triggers held
             // (for the throttle to come, or still from a shot) are nothing - not a shot, not a weapon change (the
             // player's report, 2026-11-12: holding them while getting in fired the gun's trigger feel)
-            if ((m.triggerShoot || m.triggerDrive) && !game.onFoot && !game.driving)
+            if ((m.triggerShoot || m.triggerDrive) && !game.onFoot && !game.driving && gameplayPad)
                 buttons &= static_cast<uint16_t>(~(padBits & ~keyBits & (kL2 | kR2)));
 
             // "Shoot with the triggers" (pad.trigger_shoot): on foot R2 fires (Circle), L2 aims (R1), and weapon
             // next / previous (R2 / L2 on the PS2) move to the D-pad - the modern GTA IV / V layout. On a vehicle it
             // does nothing (driving has its own trigger scheme).
-            if (m.triggerShoot && game.onFoot && !blocked)
+            if (m.triggerShoot && game.onFoot && gameplayPad)
             {
                 // Only clear the gamepad's own bits so keyboard bindings (L2/R2, D-pad) and the mouse wheel keep working.
                 buttons &= static_cast<uint16_t>(~(padBits & ~(keyBits | g_mouse.wheelButton) & (kL2 | kR2 | kLeft | kRight)));
@@ -831,7 +944,7 @@ namespace vcs::input
             // above), its down starts a sub-mission (R3 on the PS2: taxi, vigilante...); on foot R2 fires guns only
             // (above). L3 is the horn and R1 the handbrake already, as in GTA V. On the default bindings of those
             // buttons (the physical button is read here).
-            if (m.vLayout && !blocked)
+            if (m.vLayout && gameplayPad)
             {
                 if (padButton(GAMEPAD_TOUCHPAD))
                     buttons |= kSelect;
@@ -866,8 +979,26 @@ namespace vcs::input
             if (!blocked)
                 for (int k : {KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_MOUSE_LEFT, KEY_MOUSE_RIGHT})
                     keysUsed = keysUsed || ps2control::keyDown(k);
+            // Smooth or uncaptured mouse motion (pause menu, mouseCamera off, or gentle panning) switches prompts + camera to K&M
+            const float uncapMoved = (!blocked && !mouseCaptured()) ? g_uncapturedMoved.exchange(0.0f, std::memory_order_relaxed) : 0.0f;
+            const float frameMouse = g_mouse.moved + uncapMoved;
+            if (frameMouse > 0.0f)
+            {
+                if (g_mouse.footMouseAt.time_since_epoch().count() && now - g_mouse.footMouseAt > std::chrono::milliseconds(400))
+                    g_footMouse = 0.0f;
+                g_mouse.footMouseAt = now;
+                g_footMouse += frameMouse;
+                if (frameMouse >= 6.0f || g_footMouse >= 8.0f)
+                    keysUsed = true;
+            }
             if (padUsed != keysUsed) // both at once: as it was
+            {
                 g_lastDevice.store(static_cast<int>(padUsed ? Device::Gamepad : Device::Keyboard), std::memory_order_relaxed);
+                g_footKeyboard = keysUsed;
+                g_footMouse = 0.0f;
+            }
+            g_mouse.moved = 0.0f;
+            footcam::enable(m.mouseCamera && g_footKeyboard);
 
             const uint16_t word = static_cast<uint16_t>(~buttons);
             data[2] = static_cast<uint8_t>(word & 0xFF);
@@ -876,6 +1007,84 @@ namespace vcs::input
             data[5] = toByte(ry);
             data[6] = toByte(lx);
             data[7] = toByte(ly);
+            // [vcs][sa] Analog trigger pressure (0..255) into DualShock 2 pressure bytes data[8..19], signalled via
+            // data[20] = 1 (read by Pad.cpp). Digital keys/buttons leave their slot 0 so Pad.cpp emits 0xFF.
+            // VCS_PAD_PRESSURE=0 disables.
+            if (g_padPressure && !blocked && padConnected(physical))
+            {
+                auto toPressure = [](float v) -> uint8_t {
+                    const long p = std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f);
+                    return static_cast<uint8_t>(std::clamp<long>(p, 1L, 255L));
+                };
+                auto pressIndex = [](uint16_t mask) -> int {
+                    switch (mask)
+                    {
+                    case kRight: return 0;
+                    case kLeft: return 1;
+                    case kUp: return 2;
+                    case kDown: return 3;
+                    case kTriangle: return 4;
+                    case kCircle: return 5;
+                    case kCross: return 6;
+                    case kSquare: return 7;
+                    case kL1: return 8;
+                    case kL2: return 9;
+                    case kR1: return 10;
+                    case kR2: return 11;
+                    default: return -1;
+                    }
+                };
+                const float lt = std::clamp(padAxis(AXIS_LEFT_TRIGGER), 0.0f, 1.0f);
+                const float rt = std::clamp(padAxis(AXIS_RIGHT_TRIGGER), 0.0f, 1.0f);
+                bool anyAnalog = false;
+                auto applyAnalog = [&](uint16_t mask, float axis, float thresh) {
+                    if ((buttons & mask) == 0u || (keyBits & mask) != 0u || axis <= thresh)
+                        return;
+                    const int idx = pressIndex(mask);
+                    if (idx >= 0)
+                    {
+                        data[8 + idx] = std::max(data[8 + idx], toPressure(axis));
+                        anyAnalog = true;
+                    }
+                };
+                if (m.triggerDrive && game.driving && gameplayPad)
+                {
+                    applyAnalog(kCross, rt, m.trigger);
+                    applyAnalog(kSquare, lt, m.trigger);
+                }
+                else if (m.triggerShoot && game.onFoot && gameplayPad)
+                {
+                    const float firePoint = aim::firearmInHand() ? dualsense::firePoint() : 0.0f;
+                    const float fireAt = firePoint > 0.0f ? firePoint : m.trigger;
+                    if (!m.vLayout || aim::firearmInHand())
+                        applyAnalog(kCircle, rt, fireAt);
+                    applyAnalog(kR1, lt, m.trigger);
+                }
+                else
+                {
+                    for (size_t i = 0; i < kControlCount; ++i)
+                    {
+                        if (kControls[i].target != Target::Button || kControls[i].driving)
+                            continue;
+                        if (m.pad[i] == kPadLT)
+                            applyAnalog(kControls[i].mask, lt, m.trigger);
+                        else if (m.pad[i] == kPadRT)
+                            applyAnalog(kControls[i].mask, rt, m.trigger);
+                    }
+                }
+                if (anyAnalog)
+                    data[20] = 1u;
+            }
+            auto effectivePress = [&](uint16_t mask, int idx) -> uint8_t {
+                if ((buttons & mask) == 0u)
+                    return 0u;
+                return (data[20] != 0u && data[8 + idx] != 0u) ? data[8 + idx] : 0xFFu;
+            };
+            const uint32_t pressPack = static_cast<uint32_t>(effectivePress(kCross, 6)) |
+                                       (static_cast<uint32_t>(effectivePress(kSquare, 7)) << 8) |
+                                       (static_cast<uint32_t>(effectivePress(kL2, 9)) << 16) |
+                                       (static_cast<uint32_t>(effectivePress(kR2, 11)) << 24);
+            g_lastPressure.store(pressPack, std::memory_order_relaxed);
             g_reads.fetch_add(1, std::memory_order_relaxed);
             g_lastReport.store(static_cast<uint64_t>(word) | static_cast<uint64_t>(data[4]) << 16 | static_cast<uint64_t>(data[5]) << 24 |
                                    static_cast<uint64_t>(data[6]) << 32 | static_cast<uint64_t>(data[7]) << 40,
@@ -1025,7 +1234,7 @@ namespace vcs::input
                          "game's aiming circle, instead of locking on; shots go through the circle. You move while aiming "
                          "as you do locked on with that gun. Fists, melee and scoped weapons lock on as on the PS2.";
                 s.type = Type::Toggle;
-                s.defaultValue = 0;
+                s.defaultValue = 1;
                 s.onChange = onChange;
                 settings::add(s);
 
@@ -1052,6 +1261,47 @@ namespace vcs::input
                 s.lockedValue = 0;
                 s.lockedNote = "Disabled because a keyboard binding uses Wheel up or Wheel down (right-click that binding to clear it).";
                 s.onChange = onChange;
+                settings::add(s);
+
+                s = {};
+                s.key = "mouse.recapture";
+                s.page = kKeys;
+                s.section = "Mouse";
+                s.label = "Recapture mouse automatically";
+                s.help = "Takes the mouse back automatically after Alt+Tab or closing a menu (when no mouse button is held). "
+                         "Off: requires a left click each time.";
+                s.type = Type::Toggle;
+                s.defaultValue = 1;
+                s.env = "VCS_MOUSE_RECAPTURE";
+                settings::add(s);
+
+                s = {};
+                s.key = "controls.aim_mode";
+                s.page = kKeys;
+                s.section = "Mouse";
+                s.label = "Aim mode";
+                s.help = "Hold: aim while the target button is held (default). Toggle: click once to enter or leave free aim.";
+                s.type = Type::Choice;
+                s.choices = {{"Hold", 0}, {"Toggle", 1}};
+                s.defaultValue = 0;
+                s.env = "VCS_AIM_MODE";
+                s.onChange = onChange;
+                settings::add(s);
+
+                s = {};
+                s.key = "controls.steady_camera";
+                s.page = kKeys;
+                s.section = "Mouse";
+                s.label = "Steady camera";
+                s.help = "Reduces camera motion sickness by suppressing automatic follow-camera swing on foot and auto-return behind vehicles.";
+                s.type = Type::Toggle;
+                s.defaultValue = 0;
+                s.env = "VCS_STEADY_CAMERA";
+                s.onChange = [](int v) {
+                    const bool on = v != 0;
+                    footcam::setSteady(on);
+                    carcam::setSteady(on);
+                };
                 settings::add(s);
             }
 
@@ -1127,6 +1377,29 @@ namespace vcs::input
         settings::add(s);
 
         s = {};
+        s.key = "controls.global_menu_key";
+        s.page = kKeys;
+        s.section = "Menus";
+        s.label = "Pause menu, second key";
+        s.help = "Opens and closes the new pause menu, as Escape does. Its map, stats and save pages still open the game's own.";
+        s.type = Type::Key;
+        s.group = "keys";
+        s.defaultValue = KEY_F1;
+        settings::add(s);
+
+        s = {};
+        s.key = "controls.new_pause_menu";
+        s.page = kKeys;
+        s.section = "Menus";
+        s.label = "New pause menu";
+        s.help = "On: Escape (Start on a gamepad) opens the new pause menu. Off: it opens the game's own, as on the PS2.";
+        s.type = Type::Toggle;
+        s.defaultValue = 1;
+        s.env = "VCS_NEW_PAUSE_MENU";
+        s.onChange = [](int v) { frontend::setNewMenu(v != 0); };
+        settings::add(s);
+
+        s = {};
         s.key = "controls.freecam_key";
         s.page = kKeys;
         s.section = "Menus";
@@ -1153,26 +1426,27 @@ namespace vcs::input
         // Control presets: one click sets the driving / shooting scheme (the trigger options and gamepad free aim) to
         // match a GTA game. They only move those few settings; the button map, sticks and the rest stay as they are, so
         // "Custom" is simply whatever you set by hand afterwards.
-        auto preset = [](int drive, int shoot, int freeAim) {
+        auto preset = [](int drive, int shoot, int freeAim, int aimAssist) {
             settings::set("pad.trigger_drive", drive);
             settings::set("pad.trigger_shoot", shoot);
             settings::set("pad.free_aim", freeAim);
+            settings::set("pad.aim_assist", aimAssist);
         };
         struct Preset
         {
             const char *key, *label, *help;
-            int drive, shoot, freeAim;
+            int drive, shoot, freeAim, aimAssist;
         };
         const Preset presets[] = {
             {"pad.preset_vcs", "Original (GTA III / VC / SA / VCS)",
              "The classic PS2 layout, shared by Grand Theft Auto III, Vice City, San Andreas and Vice City Stories: "
              "Cross accelerates and Square brakes, Circle fires and R1 locks on. The triggers look around in a car and "
              "change weapon on foot.",
-             0, 0, 0},
+             0, 0, 0, 1},
             {"pad.preset_modern", "Modern (GTA IV / GTA V)",
-             "The modern layout: R2 accelerates / fires and L2 brakes / aims, with free aim on the right stick (no "
-             "lock-on). Look around and change weapon move to the D-pad. Best with a DualSense's adaptive triggers.",
-             1, 1, 1},
+             "The modern layout: R2 accelerates / fires and L2 brakes / aims, with free aim on the right stick (with GTA V "
+             "aim assist). Look around and change weapon move to the D-pad. Best with a DualSense's adaptive triggers.",
+             1, 1, 1, 1},
         };
         for (const Preset &p : presets)
         {
@@ -1184,9 +1458,31 @@ namespace vcs::input
             s.help = p.help;
             s.type = Type::Action;
             s.button = "Use this scheme";
-            s.onChange = [preset, p](int) { preset(p.drive, p.shoot, p.freeAim); };
+            s.onChange = [preset, p](int) { preset(p.drive, p.shoot, p.freeAim, p.aimAssist); };
             settings::add(s);
         }
+
+        // Keeps vcs.ini's pad.preset synchronized with Launcher's preset dropdown without hiding individual toggles.
+        s = {};
+        s.key = "pad.preset";
+        s.page = kPad;
+        s.section = "Presets";
+        s.label = "Control preset";
+        s.type = Type::Integer;
+        s.min = 0;
+        s.max = 2;
+        s.defaultValue = 1;
+        s.hidden = true;
+        s.read = [] {
+            const int td = settings::value("pad.trigger_drive"), ts = settings::value("pad.trigger_shoot"),
+                      fa = settings::value("pad.free_aim"), aa = settings::value("pad.aim_assist");
+            if (td == 0 && ts == 0 && fa == 0)
+                return 1;
+            if (td == 1 && ts == 1 && fa == 1 && aa == 1)
+                return 2;
+            return 0;
+        };
+        settings::add(s);
 
         for (const Control &c : kControls)
         {
@@ -1217,7 +1513,7 @@ namespace vcs::input
             {"pad.deadzone_right", "Right stick deadzone", "The same for the right stick (the camera).", 0, 40, 12},
             {"pad.camera_speed", "Camera speed", "How fast the right stick turns the camera (above 100% full speed comes before "
                                                  "full tilt).",
-             25, 300, 100},
+             10, 400, 100},
             {"pad.trigger", "Trigger press point", "How far LT / RT go down before they press (L2 / R2 are buttons on the PS2).",
              5, 95, 30},
         };
@@ -1345,8 +1641,18 @@ namespace vcs::input
     void install(PS2Runtime &runtime)
     {
         g_rdram = runtime.memory().getRDRAM();
-        const char *env = std::getenv("VCS_INPUT_MAP");
-        g_enabled = !(env && env[0] == '0');
+        g_enabled = vcs_env::defaultOn("VCS_INPUT_MAP");
+        g_diagWalk = vcs_env::defaultOn("VCS_DIAG_WALK");
+        g_padPressure = vcs_env::defaultOn("VCS_PAD_PRESSURE");
+        g_mouseSmoothOn = vcs_env::defaultOn("VCS_MOUSE_SMOOTH");
+        if (const auto ms = vcs_env::optDouble("VCS_MOUSE_SMOOTH_MS"); ms && std::isfinite(*ms))
+            g_mouseSmoothMs = std::clamp(static_cast<float>(*ms), 0.0f, 50.0f);
+        if (!g_diagWalk)
+            std::fprintf(stderr, "[input] diagonal left-stick compensation off (VCS_DIAG_WALK=0)\n");
+        if (!g_padPressure)
+            std::fprintf(stderr, "[input] analog trigger pressure off (VCS_PAD_PRESSURE=0)\n");
+        if (!g_mouseSmoothOn)
+            std::fprintf(stderr, "[input] mouse smoothing off (VCS_MOUSE_SMOOTH=0)\n");
         rebuild();
         if (g_enabled)
             PSPadBackend::setReader(&readPad);
@@ -1356,11 +1662,15 @@ namespace vcs::input
         // far; tools/controls_check.py)
         ps2control::addCommand("padstate", [](const std::string &, ps2control::Reply reply) {
             const uint64_t r = g_lastReport.load(std::memory_order_relaxed);
-            char text[128];
-            std::snprintf(text, sizeof(text), "ok buttons=%04x rx=%u ry=%u lx=%u ly=%u reads=%u", static_cast<unsigned>(~r & 0xFFFF),
-                          static_cast<unsigned>(r >> 16 & 0xFF), static_cast<unsigned>(r >> 24 & 0xFF),
-                          static_cast<unsigned>(r >> 32 & 0xFF), static_cast<unsigned>(r >> 40 & 0xFF),
-                          g_reads.load(std::memory_order_relaxed));
+            const uint32_t p = g_lastPressure.load(std::memory_order_relaxed);
+            char text[192];
+            std::snprintf(text, sizeof(text),
+                          "ok buttons=%04x rx=%u ry=%u lx=%u ly=%u reads=%u pcross=%u psquare=%u pl2=%u pr2=%u",
+                          static_cast<unsigned>(~r & 0xFFFF), static_cast<unsigned>(r >> 16 & 0xFF),
+                          static_cast<unsigned>(r >> 24 & 0xFF), static_cast<unsigned>(r >> 32 & 0xFF),
+                          static_cast<unsigned>(r >> 40 & 0xFF), g_reads.load(std::memory_order_relaxed),
+                          static_cast<unsigned>(p & 0xFFu), static_cast<unsigned>((p >> 8) & 0xFFu),
+                          static_cast<unsigned>((p >> 16) & 0xFFu), static_cast<unsigned>((p >> 24) & 0xFFu));
             reply(text);
         });
         // mouse <dx> <dy> -> ok: mouse motion (counts; y grows downwards) for the next pad read, physical input or not
@@ -1406,6 +1716,13 @@ namespace vcs::input
                 }
             reply("error usage: gamepad on|off | gamepad <button> <0|1> | gamepad <lx|ly|rx|ry|lt|rt> <value>");
         });
+        ps2control::addCommand("mousecap", [](const std::string &, ps2control::Reply reply) {
+            const int64_t nowMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(ps2x::hostNow().time_since_epoch()).count();
+            std::lock_guard<std::mutex> lock(g_mouseCapMutex);
+            reply("ok " + vcs::mousecap::captureLine(g_mouseCap, g_mouseCapLastCaptured, g_mouseCapLastFocused,
+                                                     g_mouseCapLastMenu, settings::value("mouse.recapture") != 0, nowMs));
+        });
     }
 
     void onHostFrame(bool menuOpen)
@@ -1416,7 +1733,65 @@ namespace vcs::input
             camera = g_map.mouseCamera || g_map.freeAimMouse;
         }
         // the cursor shows over the game's pause menu (game/vcs_frontend.h), as over ours
-        setMouseCaptured(((g_enabled && camera) || freecam::flying()) && !menuOpen && !frontend::open() && ps2control::physicalInputOn());
+        static const bool useMouseCapSm = vcs_env::defaultOn("VCS_MOUSE_CAP_SM");
+        const bool menuUp = menuOpen || frontend::open();
+        const bool allowed = (g_enabled && camera) || freecam::flying();
+        bool capture = false;
+        if (!useMouseCapSm)
+        {
+            capture = allowed && !menuUp && ps2control::physicalInputOn();
+        }
+        else
+        {
+            vcs::mousecap::In in;
+            in.focused = windowFocused();
+            in.menu = menuUp;
+            in.hidden = ps2control::hiddenMode() || !ps2control::physicalInputOn();
+            in.allowed = allowed;
+            in.escPressed = keyPressed(KEY_ESCAPE);
+            in.leftPressed = keyPressed(KEY_MOUSE_LEFT);
+            in.buttonsHeld = mouseDown(MOUSE_LEFT) || mouseDown(MOUSE_RIGHT) || mouseDown(MOUSE_MIDDLE);
+            in.recapture = settings::value("mouse.recapture") != 0;
+            in.nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(ps2x::hostNow().time_since_epoch()).count();
+            std::lock_guard<std::mutex> lock(g_mouseCapMutex);
+            g_mouseCapLastMenu = menuUp;
+            g_mouseCapLastFocused = in.focused;
+            vcs::mousecap::captureStep(g_mouseCap, in);
+            if (!g_mouseCap.want && in.focused && !in.menu && !in.hidden && in.allowed &&
+                (keyPressed(KEY_WHEEL_UP) || keyPressed(KEY_WHEEL_DOWN)))
+                ++g_mouseCap.wheelIgnored;
+            capture = g_mouseCap.want;
+        }
+        setMouseCaptured(capture);
+        {
+            std::lock_guard<std::mutex> lock(g_mouseCapMutex);
+            g_mouseCapLastCaptured = mouseCaptured();
+        }
+        {
+            static int uncapSettle = 0;
+            static float prevCurX = 0.0f, prevCurY = 0.0f;
+            float curX = 0.0f, curY = 0.0f;
+            if (!menuOpen && ps2control::physicalInputOn() && !capture && platform::mousePosition(curX, curY))
+            {
+                if (uncapSettle >= 2)
+                {
+                    const float d = std::fabs(curX - prevCurX) + std::fabs(curY - prevCurY);
+                    if (d > 0.0f)
+                    {
+                        float expected = g_uncapturedMoved.load(std::memory_order_relaxed);
+                        while (!g_uncapturedMoved.compare_exchange_weak(expected, expected + d, std::memory_order_relaxed))
+                        {
+                        }
+                    }
+                }
+                else
+                    ++uncapSettle;
+                prevCurX = curX;
+                prevCurY = curY;
+            }
+            else
+                uncapSettle = 0;
+        }
         frontend::onHostFrame();
 
         // the window in the background (Game > In the background): a hidden test run never is
@@ -1437,6 +1812,8 @@ namespace vcs::input
         while (g_backgroundPause.load(std::memory_order_relaxed) && !runtime->isStopRequested())
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+
+    bool backgroundPaused() noexcept { return g_backgroundPause.load(std::memory_order_relaxed); }
 
     void stopVibration() { gamepadRumble(0.0f, 0.0f); }
 

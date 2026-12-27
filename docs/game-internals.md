@@ -127,6 +127,14 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
   1 ms a frame - game time (script waits, timers, the in-game clock) ran 1.5% slow at 30 fps and ~4% at 80 fps
   (measured: game clock vs wall clock, `m_snTimeInMilliseconds`). And the 0.5 minimum step makes the game run fast
   above 100 fps. Independent timing feeds whole milliseconds of ticks and lifts the minimum (below).
+- **Frames under 1 ms stop the clock (found 2026-12-26)**: `divu ticks, 147456` at 0x2F49D0 and the scaled conversion both
+  give 0 below 147456 ticks, and the previous count (0x488298) moves on regardless. While a new game loads, the main loop
+  runs without the limiter: with original timing and `Population distance` at 18% or less it reached ~1100 fps
+  (~131000 ticks a frame), `m_snTimeInMilliseconds` stood at ~0.2 s and the first mission's script (`ch_jerr`, IP 0x3D894)
+  waited forever behind a full loading bar. 25% and up made the frames long enough. Seen on Linux; the arithmetic is the
+  same on Windows, not tested there. `timerUpdate` (`vcs_framerate.cpp`) gives such a frame's ticks (0x4CD564) back to
+  the count before the next Update; frames of 1 ms and more are counted as before. Check: `tools/distance_check.py`
+  (it starts a new game at 0%).
 - **Display flip FUN_003706c8** (right after the limiter's wait): toggles the buffer index (+0x44 of the struct at
   *0x488E88), reads CSR, writes PMODE, SMODE2, DISPLAY1/2, DISPFB1/2. The limiter's first loop waits VBlanks until
   the previous display list is done (+0xC of 0x520F90 back to -1; set by the DMA end); with our DMA completing at
@@ -350,6 +358,60 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
     half that. The pitch torques per second by caller (springs, dampers, the front brake) match between 30 and 144, and
     the stopping time moves smoothly with the step: explicit integration of a stiff suspension at the PS2's 1/30 s, like
     the jump heights above - not a per-frame term. Not corrected.
+  - **Pushing vehicles on foot** (`gothamor#205`; `CPhysical::ApplyCollision` `FUN_0034B128`, `0x34CD5C..0x34D60C`): found via
+    `watch` on a pushed car's `+0x140..+0x14C` (sole push writer `ApplyMoveForce` `FUN_00347D20`, `ra=0x34D5E0`) and reading
+    the decompile alongside `FramerateVigilante.VC`. Normal collisions return early at `0x34C504` / `0x34CD54`; when `obj1`
+    lacks flag bit `0x2000` (`ped+0x48` carries `0x2000`, `veh+0x48` has `& 0xE == 4` without `0x2000`), `0x34C8F8` falls
+    through to `0x34CD5C..0x34D60C` (`0.3` / `0.8` * `0x4CD2D1` push impulse) and calls `ApplyMoveForce` / `ApplyTurnForce`
+    (`0x0034D4A8` / `0x0034D4C8` for `obj2`, `0x0034D5E0` / `0x0034D604` for `obj1`) once per frame without `ms_fTimeStep`.
+    At 120 fps Vic shoved a parked Sentinel **17.15 m** in 5 s (`max 3.95 m/s`) against **0.014-0.047 m** at 30 fps. **Fixed**
+    (`vcs_physics_timing.cpp` 6.): hooks on `ApplyMoveForce` (`0x00347D20`) and `ApplyTurnForce` (`0x00347E78`) scale those
+    four return sites by `frameScale` (after: **0.001-0.032 m** across `60..240 fps`; `probe_crash` confirmed real
+    car-vs-car crashes use `0x34E310`/`0x34E70C`, unaffected, `target_peak_m_s` `9.5-10.7 m/s` at `30..240 fps`).
+  - **Skimmer / boat planing lift `dt^2` bug** (`gothamor#205`; `CBoat::ProcessControl` `FUN_0019FDA0`, `0x1A1260..0x1A1358`):
+    found via per-caller `m_vecMoveSpeed` tracing on a Skimmer (model `278` = `0x116`, `vtable 0x48FCD8`, on water at
+    `SEA_SPOT (-675, -75)`): while buoyancy (`0x1A0F38`), thrust (`0x3EB638`), and drag (`0x1A3A8C`) scaled with `dt`, the
+    planing lift call `ApplyMoveForce` at `0x001A1358` (`ra=0x001A1360`) delivered `+0.000174` / frame at 120 fps vs
+    `+0.003586` at 30 fps (20.6x weaker/frame, 5.15x/s). Decompilation showed `FUN_0036A090` (`0x1A06DC`) writes buoyancy
+    already multiplied by `CTimer::ms_fTimeStep` into `0x28($sp)`, and `0x1A127C..0x1A12AC` reads `0x28($sp)` and
+    multiplies by `ms_fTimeStep` (`0x4CD110`) a second time. Without early lift the Skimmer remained deep (`+0x48C ~ 0.08`)
+    under quadratic drag at `5.4-6.4 m/s` (`takeoff_s = null`); normal boats (`model 258`) also lost ~6.5 m/s top speed
+    (`35.0` vs `41.7 m/s`). **Fixed** (`vcs_physics_timing.cpp` 7.): `applyMoveForce` divides calls from `0x001A1360` by
+    `frameScale` (`> 1e-4f`). After (`30 / 120 / 144 / 240 fps`): level Skimmer reaches `46.6-49.8 m/s` and lifts off
+    in `4.8-6.3 s`; stick-back Skimmer lifts off in `4.1-4.3 s` and climbs `+61.2..+66.5 m` (`pitch ~89 deg`); boat `258`
+    reaches `40.9-41.7 m/s` at every frame rate (`VCS_PHYSICS_TIMESTEP=0` reproduces the original `6.37 m/s` stall).
+  - **Angular air damping, burnout steer pivot, bike uprighting, airborne free-wheel spin, and bike braking/suspension
+    compliance** (2026-11-25, `FramerateVigilante` SA/VC audit in `src/game/vcs_physics_timing.cpp` 8-10 + follow-up;
+    all behind `VCS_PHYSICS_TIMESTEP=0`):
+    - *Angular air resistance* (`CPhysical::ApplyAirResistance` `0x00348628`): on the `airRes <= 0.1f` branch (`0x348740`),
+      `m_vecTurnSpeed` (`+0x70..+0x78`) was multiplied by literal `0.99f` per frame (`powf(0.99f, step / ps2step)` now).
+    - *Unscaled `ApplyTurnForce` (`0x00347E78`) sites*: `0x00152FF8` (`FUN_00152E18` burnout steer pivot when
+      `*(s16*)(veh+0x714) != 0`), `0x0033CDA0` (`CBike::ProcessControl` fallen bike uprighting `-0.1`), and
+      `0x0033CE34` (`CBike::ProcessControl` dismounted bike roll torque `-0.15`), scaled by `frameScale`.
+    - *Airborne free-wheel spin*: `CAutomobile` (`FUN_00152E18`, `+0x6FC..+0x708`: `*0.95` / `-0.1` / `+0.05` when
+      wheel contact `veh+0x690+4*w <= 0` and not `modelInfo+0xD0 & 0x2000000`) and `CBike` (`FUN_00337208`, `+0x598 *= 0.95`
+      / `+0x59C += +0.1 / -0.2` and unscaled wheel rotation integration `+0x590/+0x594`), using `powf(0.95f, scale)` and
+      `frameScale` (skipped on bikes for `STATUS_SIMPLE` or when `ProcessWheel` `$t3` wrote `+0x598/+0x59C`). Note:
+      `CBike::PreRender` (`FUN_0033F010`, `0x341244..0x3413FC`) overwrites `+0x598/+0x59C` whenever `bike+0x560..+0x56C > 0`.
+    - *Bike suspension symplectic spring->damper cross-term* (`0x00348128` `CPhysical::ApplyGravity`, `0x0034E1D8`
+      `CPhysical::ApplySpring`, `0x0034E348` `CVehicle::ApplySuspensionDamper`): accumulating spring impulse (`+0x140`,
+      `+0x70`) and adding `(1 / frameScale - 1) * dV` on bikes during `suspDamper` preserves the `1/30 s` suspension
+      compliance and nose-dive under braking.
+    - *`CVehicle::ProcessWheel` bike lateral demand* (`FUN_003E7618`, `0x3E77E8`): `$f25 = -dot(v_contact, right) / n` is
+      not scaled by `timeStep` while `adh` (`$f24`) and `brake` (`$f23 <= adh`) scale by `timeStep`, causing high-FPS
+      braking turns to trip `state = 2` (`0.7x` lateral skid + yaw wobble spinout). Scaling the lateral component of
+      `*speed` orthogonal to `fwd` by `frameScale` strictly when `ctx->f[13] <= adh` (leaving `brake > adh`, e.g.
+      handbrake `20000.0` where `$f26 = -v_fwd / n` is also unscaled and normalized jointly onto `adh`, untouched) aligns
+      `S` braking, `S + D` counter-steering, and `Space` handbrake turns across `30 / 60 / 144 fps`.
+    - *Ped jump apex & airborne anti-stuck jitter boost* (`src/game/vcs_physics_timing.cpp`, `VCS_JUMP_FIX=0`):
+      - `kPlayerAirStuckPush` (`0x00233114` in `FUN_00232de8`): compares `*(ped + 0x108)` (displacement integrated over
+        `g_prevFrameStep`) against `0.02f * currStep`; frame-step jitter (a short frame followed by a longer one)
+        tripped the unscaled `(0, 3.0, 0.05)` mid-air surge boost, flinging Vic extra meters forward. Re-checking
+        `distMoved >= 0.02f * prevStep` and scaling by `frameScale` eliminates the mid-air surge.
+      - `kJumpTakeoffImpulse` (`0x002128C4` in `CTaskSimpleJump`): `ApplyGravity` subtracts `0.008 * step` before
+        integrating `z += vz * step`, raising high-FPS jump apex/airtime relative to `1/30 s`. Scaling the takeoff
+        impulse from the second-to-first `ms_fTimeStep` moment ratio (`g_avgStep2 / g_avgStep1` updated per frame in
+        `onPhysicsFrame`) matches PS2 30 fps apex and airtime (`560 ms` vs `561 ms`).
 - **Moving platforms: `1 / max(step, 1.0)`** (found 2026-10-31 from GitHub issue 10: Vic fell out of the ferris wheel
   at 60 fps, not at 30). Objects that the game places itself each frame get the move speed `(new position - old) * 1 /
   max(ms_fTimeStep, 1.0)`, so that a ped standing on them moves with them. On the PS2 the step is 1.67 and the 1.0 never
@@ -411,6 +473,17 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
   - timestamps (stored, compared with frame - 1: "seen last frame"): FUN_00383028 .. 003868c0, 003ac9c8 - harmless.
   - The four outside the 2D pass (identified 2026-11-14, below): FUN_001419d0 / 0033dca0 gate wheel spray / sand
     particles, 003f29d8 a hull splash, 002af6e0 the HUD bar flash's countdown.
+  - **Emergency lights / siren horn-tap history** (2026-11-24, `gothamor#209`): `CPad::Update` (`0x002843D8`, single
+    caller `CPad::UpdatePads` `0x00284390`) advances `m_nCurrentHornHistory` (`CPad+0xA2`, `0..7`) and stores
+    `GetHorn` (`0x00285E08`) into `m_bHornHistory[8]` (`CPad+0x9A..0xA1`) once per frame (`CPad 0 = 0x005147A8`). Both
+    `CAutomobile::ProcessControl` (`0x0013A0A0` at `0x13E5EC`) and `CBike::ProcessControl` (`0x00337208` at `0x33BF9C`)
+    check `CVehicle::UsesSiren` (`0x003E9768`) and inspect three ring slots (`cur`, `(cur + 7) & 7`, `(cur + 1) & 7`):
+    releasing within `< 7` frames (`hist[cur] == 0 && prev != 0 && old == 0`, ~233 ms at 30 fps) toggles bit `0x200000` at
+    `veh+0x268` (`m_bSirenOrAlarm`), while holding `>= 7` frames (`cur != 0 && prev != 0 && old != 0`) sets `veh+0x2B4 = 1`
+    for the continuous horn. Above 30 fps (e.g. 48.6 ms at 144 fps), quick taps exceeded 7 frames and failed to toggle
+    the lights. `src/game/vcs_siren_timing.cpp` hooks `0x002843D8` and `CPad::Clear` (`0x00283788` at `ra == 0x002843BC`
+    after `CPad::Update(pad0, 0)`) to pace `pad0+0x9A..0xA2` on `CTimer`'s unscaled ms clock (`0x00488280`, ~230 ms hold
+    threshold; `VCS_SIREN_TIMING=0` = before).
 - **Effects that run per frame** (survey 2026-11-14, after the motion blur's trails were found to be per frame (6g);
   `tools/eedecomp.py` of the readers of the frame counter, the step and the particle entry, decompiles in
   `build/analysis/decomp/particle_*.c` / `fx_*.c`; static unless said. x4.8 = 144 fps against the PS2's 30):
@@ -534,10 +607,27 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
       rescales as the camera nears or leaves it, and turning the camera away leaves the slots in use behind it until
       they expire - all the PS2's own. A sheet is at the camera's height for ~1.5 s of its 4 s (8 m up, -12 m/s),
       then under the ground.
-    - **Pulsing above 30 fps (fixed 2026-11-14)**: the start roll is per frame. At 30 fps the slots' 1-in-16 waits
-      (~0.5 s each) spread the streaks out within ~20 s of rain starting (until then the PS2's rain pulses too: all 35
-      start together); at 144 fps the waits are ~0.1 s, so they stay together for minutes - ~1.5 s of rain, ~3 s of
-      none. `vcs_effects_timing.cpp` 13: the roll fails between PS2 frame ticks (PROGRESS.md has the numbers).
+    - **Pulsing / disappearing rain streaks (`willzmkv#100`, fixed 2026-11-25)**: confirmed against the reporter's
+      1080p60 clip (`~61-69 fps`, Fort Baxter, v1.0.06) and Ghidra decompilation (`FUN_003E52C8`, `FUN_003E4BD0`,
+      `FUN_001EAD88`, `FUN_003E47B8`):
+      - **No UV scroll instruction:** raster `*0x4FE7B8` is used only in `FUN_003E52C8` -> `FUN_003E4BD0` (static
+        billboard quad UVs `[0..scaleX, 0..scaleY]`; `0x711710/14/18` only ever written `0.0`), and `*0x4FE7BC`
+        (`RAINDROP_2D`) only in `CParticle::Render` (`FUN_001EAD88`, static screen sprites).
+      - **Root cause:** `FUN_003E52C8` sets additive blending `(8, 2), (9, 2)` and steps 35 slots for `4096 ms`
+        (`vz = -12`, ~1.5 s near camera then ~2.6 s underground). Even with `kRainSpawn` (`0x3E577C`) gated to 30 Hz PS2
+        ticks, `p = 1/16` per tick (`~0.5 s` mean delay) fills nearly all 35 empty slots in a tight ~1 s wave whenever
+        rain starts or resumes after a >4 s pause/interior/cutscene. All ~34 streaks plunge past the camera together
+        as a bright additive white sheet, vanish underground (`near = 0..2`) for ~2.5 s, and repeat with a ~4.5 s period
+        for >30 s even at 30 Hz (`STEP 30`: `0..34`, `sd=10.2`; `STEP 100`: `0..34`, `sd=10.6`, `le2=13/66`).
+      - **Fix:** `vcs_effects_timing.cpp` 13 hooks `kRenderRainStreaks` (`0x003E52C8u`, `renderRainStreaks`, disabled via
+        `VCS_RAIN_STAGGER=0` or `VCS_EFFECTS_TIMING=0`) to balance newly spawned and synchronized excess slots across
+        eight `512 ms` phase bins over the `4096 ms` cycle (`startMs != 0`). Measured across `30 / 100 / 144` steps/s,
+        dry->rain recovery, and Hurricane (Vulkan): `mean ~12` near-camera streaks, `sd 1.3-1.9`, `min 7-10`,
+        `max 15-17`, `le2 = 0`, `ge25 = 0`.
+    - **HUD flash & radio logo counters** (`gothamor#180`, fixed 2026-11-24, `vcs_effects_timing.cpp` 13):
+      - `FUN_0018BBE0` (called from `0x21F730`, followed unconditionally by `FUN_00104AF8` at `0x21F74C`) ticks 1-per-frame byte/word counters: `0x486162` (settle `10->0`), `obj+0x5F0` (delay `1->0`), `0x486161` (fade `5->0`), and `0x486160` (show `60->0`), resetting to `(0, 5, 10)` whenever `FUN_0031C310(*(0x48F374))` (`uiObj+0x2A78 != 0`, e.g. a help box) is active. Held off 30 Hz PS2 ticks (`!c.tick`), skipping restore if `uiObj+0x2A78 != 0`.
+      - `FUN_0031E3F8` (followed unconditionally by `FUN_0031FDF0` at `0x31C7A4`) decrements `0x488640` (`50->0`, breath/armour flash) and `FUN_0031FFF0` (followed unconditionally by `FUN_00320710` at `0x31C7C8`) decrements `0x488654` (`100->0`, HUD value-change flash). Both held off 30 Hz PS2 ticks (`!c.tick`).
+    - **Cutscene end fade-out & high-FPS step floor** (`gothamor#180`, 2026-11-24): `CutsceneMgr::Update` (`FUN_00428470` at `0x428914`) calls `FUN_0030C984` (`cvt.w.s` -> truncating `ps2FpuCvtWS`) on `ms_fTimeStep * 20.0f` when `mgr+0x34 == 2 && mgr+0x9C != 0`, subtracting the truncated int from `mgr+0x98` (1000 ms fade-out). `vcs_effects_timing.cpp` carries any fractional remainder when `step < 50/30`; `vcs_framerate.cpp`'s `timerEnsure` lowers the step floor from `50/240` (`0.208333f`) to `0.001f` (matching `overrides.toml`; `VCS_EXACT_STEP=0` restores `50/240`) so cutscenes above 240 fps advance at exact real time instead of clamping.
   - **Fine** (time-based): the Purple Haze drift (`0x481CE0` / `E4` are sin / cos of the ms clock, FUN_001676C8),
     coronas (CCoronas::Update `FUN_0027C308`, CRegisteredCorona::Update `FUN_0027BFF8`: step-scaled; only a 3-frame
     snap after the look direction changes), the sun and moon, camera and music fades (`FUN_0037B620` / `0037B778`), bullet
@@ -678,6 +768,16 @@ at 4:3, where they are the original picture): off, the whole of `FUN_002804c8` i
   fence - waiting for the render worker to finish all queued GS work, for SIGNAL / FINISH - was ~25% of the game
   thread uncapped). FIELD is set at VBlank by the EE scheduler, so that read skips the fence
   (`PS2Runtime::addCsrReadWithoutFence`, src/game/vcs_display.cpp; `VCS_CSR_FENCE=1` = as before).
+- **No per-frame `VIF1_STAT` / `GIF_STAT` RW poll loop (`PS2X_IO_FENCE_LOG=1`, `2026-12-14`)**: unlike SA's
+  `rwDmaQueue`, VCS's `FUN_002723e8` starts channel D1 (`0x10009000`) directly without polling `VIF1_STAT` / `GIF_STAT`
+  per frame (`PS2X_RENDER_THREAD_LOG=1` measured `0` gameplay `gif-reg`/`vif1-reg` fences over `5545` cruise frames in
+  Little Havana). The only `VIF1_STAT`/`GIF_STAT`/`GIF_CTRL` accesses in `SLUS-21590` sit in `sceGsResetPath`
+  (`FUN_00447548`: writes `VIF1_FBRST` `0x10003C10` at `0x00447558`, `VIF1_ERR` `0x10003C20` at `0x00447564`, and
+  `GIF_CTRL` `0x10003000` at `0x004475DC`, called with `ra=0x0040D800` / `0x003705A4`) and `sceGsSyncPath` (`FUN_004475e8`:
+  reads `VIF1_STAT` `0x10003C00` at `0x00447620` & `3` and `GIF_STAT` `0x10003020` at `0x0044764C` & `0xC00`, called from
+  `FUN_003e2ce8` at `0x003E2E78`/`0x003E2F40`/`0x003E2F58` (`ra=0x003E2E80`/`0x003E2F48`/`0x003E2F60`) and `FUN_003e3318`). `src/game/vcs_overrides.cpp` registers
+  `addIoReadAtPc` for `0x00447620` and `0x0044764C` returning `0u` (`VCS_DMA_POLL_FENCE=1` restores original fences;
+  `sceGsResetPath` writes remain synchronous).
 - **Scratchpad**: the per-frame render state lives at `0x70002020+` (e.g. FUN_002b8ed0, the busiest draw function,
   stores ~10 words there per call through `$s0 = 0x70002020`). The recompiler resolves those addresses as constants;
   the runtime's Load / Store for them are inline since 2026-10-25 (they were out-of-line calls taking a mutex).
@@ -893,6 +993,18 @@ checked against the VU's kicks and memory (174,110 packets over the reference sc
 except clipped environment-pass packets (63 in two minutes); clipped 0x02c0 / variant-C packets go through the C++
 clipper read back from VU memory (`vcsclip::clipFromOutput`).
 
+- **Frente 2 VU1 survey & `@untimed` (`2026-12-14`, `PS2X_HLE_SURVEY=1` + `PS2X_HLE_STATS=1`)**: boot/flyover
+  (`t25_survey.log`) and Downtown rain (`t25_rain.log`, `weather 2` at `-748, 88`) already run **100% native** (`0` VU1
+  calls/s; `0.0` `GS-path` draws vs `514..516` native draws + `56..146` packed draws — rain renders via `hle:0x0030` /
+  `path2`). In `fire_check.py`, the only residual VU1 caller (`3` calls/s, `0.7k` verts/s, `0.54 ms/s`, `0.1 GS-path`)
+  is `pc 0x0030` hash `0xd0629d8e`, identified against `SLUS_215.90` as base image `0x2ac130..0x2ae130`
+  (`0x0000..0x2700`) + `0x2f13d0` (`0x2700..0x2bf0`, 158 pairs) + `0x2d08f0` (`0x2bf0..0x2f70`, 112 pairs; compiled as
+  `@untimed_segs vcs_0030_d0629d8e`), alongside `@untimed vcs_setup_2b50` (`0x3abaa0` + `0x3ac2a0`, `0x2b50..0x3720`,
+  378 pairs). `0x2700` / `0x2bf0` normalise light/env vectors with EFU `ERLENG` (`0x73`, latency 24) + `WAITP` (`0x7B`)
+  + `MFP` (`0x64`) + `FMAND` (`0x1A`), so `Vu1Untimed::lower` implements `ERLENG` (`0x73`) and `residentEntry` gates on
+  `c.startPc` falling inside `[vuAddress, vuAddress + bytes)` so setup calls (`0x0148`) never enter a sub-block
+  anchored at `0x2b50`.
+
 ### 6e. GS usage (VCS_GS_STATS, title / intro)
 
 - ~95% triangle strips; also triangles, fans, sprites, points. CT32 colour (some CT16 for effects);
@@ -991,7 +1103,7 @@ end, Im2D primitives drawn with the depth test off get the HUD's z (`VCS_HUD_RW=
   FUN_00471400, then **FUN_003b53f8 (the menu / pause-menu draw)** (through 0x3b568c / 0x3b56d8 and 0x3cdfbc to the
   page drawing), then FUN_003e0b10 (a full-screen overlay). In the pause menu no 3D is drawn and CHud::Draw is not
   called: the frame is the copy of FBP 140 into FBP 0, then 2D only into FBP 140 (backdrop, map, icons, text, the
-  overlay). The map's player arrow blinks.
+  overlay). The map's player arrow blinks. Both the pause menu (`FUN_003B53F8`) and the loading screen (`FUN_0021E170`) set `frame.menu = true`; by contrast, gameplay/mission fades (e.g., `'Vigilante'` start blackout ~1.27 s / 76+ `!had3d` frames) clear 3D with `frame.menu = false`, so `decideShape` (`gs_hw.cpp`) must keep `m_showing3d = true` once `m_everHad3d` is set whenever `!frame.menu` instead of dropping to `4:3` on a frame or `1.0 s` timer.
 - **HUD textures**: the clock and money digits (orange and green, with outlines) and the wanted star are one
   128x64 atlas with 16-texel cells side by side; the ammo count and text use a 256x256 font atlas. All HUD textures
   are bilinear-filtered (TEX1 MMAG / MMIN linear) and drawn smaller than their texels (a clock digit: 15 x 21.5
@@ -1055,19 +1167,24 @@ frame). It is called from many load paths (`0x346BAC`, `0x3C817C`, `0x45F3E4`, `
 is being loaded). **There is no title menu**: with an empty card the game goes from the loading screens straight into
 the opening sequence (the reference scenes' "flyover"), where Start does nothing; the frontend menu is the pause menu.
 
+**Loading screens in widescreen** (2026-12-24, `src/game/vcs_splash.cpp`; read from the generated code): `FUN_0021E170(a0 =
+message, 0: no progress bar; a2 = the picture's name, "loadsc7", 0: the last one)`. Its one call of the sprite routine
+`0x3DFF20` returns to `0x21E300`; the bar `0x21DFB0(f12 = 0..1)` is drawn in 480x272 units over the 4:3 picture: 32,246 ..
+147,254, white under (237,130,180), a black edge one unit out, a shadow (alpha 204) at 34,248 .. 151,258. The disc's pictures
+(`SPLASH/LOADSC0..11.XTX`, 512x512) are 4:3 with heads at the top edge and the logo in the corner: they can be neither cut
+nor stretched to a wide screen. With a mod's `SPLASH/LOADSC<n>.png` the window shows that one through the movies' path
+(`ps2ShowMovieFrame`) with the bar drawn on it, and the hooks leave out the game's splash and bar, so the frames beneath
+are black. It ends at the first frame kicked that is not a loading screen's.
+A message "MULTI GAME" (`0x4AC680`) has the function draw the bar without the picture - the PSP's multiplayer; of the calls
+whose arguments could be read in the ELF none passes it, and the hook leaves that screen to the game.
+
 **Scope mask** (2026-11-06, the user's request to check the sniper scope at 16:9): the 2D pass `FUN_0021F348` draws a
 black mask before `CHud::Draw` (0x21f768) when the HUD's +0x2C28 is set (SET_BINOCULARS_MODE) or the weapon is 0x12,
 0x1E, 0x1F or 0x27 in camera mode 7, 8, 0x27, 0x28, 0x2E or 0x2F (5a's table). Each bar is a rect built by
 `FUN_002BF1D8` (+0 left, +4 bottom, +8 right, +0xC top - stored from f12, f15, f14, f13) and filled by `FUN_003E0B10(rect,
 colour, 1)` (one Im2D call). Top / bottom: 0..40 and 232..272 for the camera (0x27) or binoculars, off screen otherwise.
 Sides: rect(0, 240 - s1) and rect(240 + s1, 480), s1 210 (170 with 5a's preference) - the fills returning to 0x21f6f0 /
-0x21f728. The scope itself (`FUN_00323018`, from CHud::Draw) is four textured quadrant quads around (240, 136), half-width
-280 for the sniper rifle: past the 4:3 screen. In widescreen the side bars and the scope were both squeezed into the
-middle 4:3 and clipped to it, so the 3D world showed in the strips beside them (seen with the sniper rifle and the
-camera at 16:9: those strips reached 253 of 255). `vcs_hud.cpp` widens the two side bars to the screen edges and draws
-them unsqueezed (anchor Stretch): left 0 .. 240 + (right - 240) s, right 240 + (left - 240) s .. 480, s the HUD squeeze
-- the inner edge stays where the squeezed bar's was. 4:3 and HUD Stretch (s = 1) are untouched; `VCS_SCOPE_FILL=0` =
-before. Regression check: `tools/regress.py` step "scopemask" (fails with `VCS_SCOPE_FILL=0`).
+0x21f728. The scope itself (`FUN_00323018` - `0x323FE8`, called only from `CHud::Draw` at `0x31C6B4`/`0x31C844`/`0x31C870`) draws textured quadrant quads, sprites (`FUN_003DFF80` `ra=0x3DFFC0` caller `[sp+8]`, `FUN_003A03A8` `ra=0x3A07A8` caller `[sp+0x98]`), and crosshair/frame fills (`FUN_003E0B10`) around `(240, 136)` (e.g. sniper/laser quadrants `-53..693`, camera rounded frame `2..637`, binoculars `-1..641`). Previously `resolveAnchors` saw these non-full-width overlays as `Part::Other`, merged them with the corner HUD elements (clock, weapon, ammo, armor, cash, help box) via Union-Find, and snapped the whole merged HUD back to `GSHwAnchorCentre` (4:3) whenever aiming (`gothamor#156`). `vcs_hud.cpp` now tags draws inside `[0x00323018, 0x00323FE8)` as `Part::Scope` (excluded from Union-Find by `apart(p)` and anchored `GSHwAnchorCentre` unless `full(p)` fills the width; `VCS_SCOPE_HUD=0` = before) so scopes/viewfinders stay centred and circular while corner HUD elements stay at 16:9 screen edges. `vcs_hud.cpp` also widens the two side bars to the screen edges and draws them unsqueezed (anchor Stretch): left 0 .. 240 + (right - 240) s, right 240 + (left - 240) s .. 480, s the HUD squeeze - the inner edge stays where the squeezed bar's was. 4:3 and HUD Stretch (s = 1) are untouched; `VCS_SCOPE_FILL=0` = before. Regression check: `tools/regress.py` step "scopemask" (fails with `VCS_SCOPE_FILL=0`).
 
 **Tunnel vision** (2026-11-10, GitHub issue 93: GON_C3 "Purple Haze"'s haze left the sides of a 16:9 picture clear):
 `SET_TUNNEL_VISION_INTENSITY` (0x0488, one int, 0 off .. 255; the mission's values are in `$G15B2[12]`) turns on a dark
@@ -1084,6 +1201,15 @@ cluster moved in from the right edge with it (`[hud-anchor] x 0..640 ... prims 3
 Im2D calls whose sprite routine was called from FUN_00323FE8 (the saved return address) as a screen effect
 (`Part::Screen`): never grouped, anchor Stretch. `VCS_HAZE_FILL=0` = before. Found with `VCS_TRACE_HUDANCHOR`,
 `VCS_TRACE_IM2D` + `VCS_TRACE_IM2D_STACK`, then `tools/eedecomp.py 0x324100`. Check: `tools/haze_check.py`.
+
+**Mission titles / subtitles during transitions** (2026-11-24, GitHub issue 99: a mission's bottom-right title snapped from
+16:9 to 4:3 on fade-out and the first cutscene frames while 3D stayed 16:9): `FUN_0021f900` (called by `FUN_0021e950` at
+0x21ecd0 and `FUN_0021d9e0` at 0x21dab4) calls `CHud::DrawAfterFade` (`FUN_0031ca80` at 0x21f930, `a0 = *(0x48F374)`) to draw
+subtitles and buffered HUD / mission-title text after the screen fade quad (`FUN_0021d068`). On fade-out and cutscene-entry
+frames, `FUN_0021e950` skips `FUN_0021f348` and `FUN_0021d9e0` omits `CHud::Draw` (`0x31c628`) completely, so `vcs_hud.cpp`
+never saw `g_inHud = true` on those frames; `recordPrimitive` in `gs_hw.cpp` fell back to `GSHwAnchorCentre` (`pivot = 320`),
+shifting `[362..616]` inward to `[708..1077]` instead of `[867..1237]` at 1280x720. Hooking `0x0031ca80` in `src/game/vcs_hud.cpp`
+sets `g_inHud = true` and `g_inRadar = false` when `!g_inMenu && !g_inLoading` (`VCS_HUD_AFTER_FADE=0` = before).
 
 ### 6g. How a frame is put together (draw-list dumps, 2026-10-23)
 
@@ -1684,8 +1810,8 @@ close (~20m–30m) even with View Distance extended to 350%–1000%. Reverse-eng
     4. Clear entity bit 36 (`bDistanceFade`, bit 4 of `ent + 0x4C`), preventing return 2.
     5. Fall back to `rd32(atomics)` if the indexed atomic pointer is null.
   - In `largestLodDistance` (`0x003A5380`), add velocity-aware prefetch bonus `std::max(60.0f, speed * 3.5f) * (viewFactor - 1.0f)` so CStreaming loads props and foliage in the camera direction well in advance without flooding the queue.
-  - In `storeCarLightShadow` (`0x002E1140`), `renderHeadLightBeams` (`0x002E23A0`), and `process2dEffects` (`0x003C35A8`):
-    - Require `rd32(veh + 0x384u) != 0` (valid driver) so parked cars never store headlight beam shadows, never have active beam slots in `0x0051E510`, and never process 2DFX light coronas.
+  - In `process2dEffects` (`0x003C35A8`):
+    - Require `rd32(veh + 0x384u) != 0` (valid driver) so parked cars never process 2DFX light coronas. (Earlier notes also hooked `0x002E1140` / `0x002E23A0` as `storeCarLightShadow` / `renderHeadLightBeams`, which are actually `CExplosion::AddExplosion` / `CExplosion::Update` in `0x0051E510`; suppressing them dropped driverless car-explosion audio in `#113`, so `0x003C35A8` alone handles parked-car coronas unless `VCS_LEGACY_EXPLOSION_SUPPRESSION=1` is set.)
   - **Never hook `FUN_0035E590`**: in `FUN_0035E590`, `$f12` is the Z coordinate of the seabed ground plane (`-100.0f`), not a distance. Tampering with it projects rays 20km away and explodes sector scanning to all 2,500 sectors, crippling the CPU and flooding CStreaming.
   - Authenticity: when `viewFactor == 1.0f` (0 on slider, 100% default), zero flags are modified and authentic PS2 culling is strictly preserved.
 ### 6l. Fire and explosions (2026-11-04, GitHub issue 4)
@@ -1760,6 +1886,54 @@ through the rig (`peek`, the item lists below dumped page by page) and `tools/ee
   smallest zoom, 392 and 576: x -236.6..715.9 and y -362.6..589.9 at 576); written past that, the map's tiles are drawn
   wrong (the 3D world shows through). Cross toggles the legend, Square the target (the crosshair).
 
+**What opening it does, and when Start may (2026-12-23, decompiled: `FUN_003b5138`, `FUN_003b4b30`, `FUN_003b4fd8`).** Start is
+taken when `0x6F4D14` is 0 or `0x487424` is not, manager +0x68 is 0, `0x487A60` is 0 and CPad 0's +0x96 has bit 0x200 clear; the
+open routine then wants +0x3C = +0x54 = 0, or +0x54 and +0x60 both set. It plays sound 0xAA, puts the music manager in mode 0
+(`FUN_002FA908(0x520D60, 0)`) and quiets the sound engine: measured, the output is exactly 0 while the menu is up. Closing gives
+the mode kept at +0x7C back. The pause flag `0x4CD2AC` alone does none of that: the clock stops, radio and ambience go on. The
+global menu therefore holds the native sound driver's own time (`vcs::holdSound`), after a 0.2 s fade.
+
+**The card's pages, driven from outside (2026-12-23, `vcs::frontend::startErrand`; every page's items read from RAM).** Game_t ->
+LOAD_PAGE (`LoadGame_MI`, `NewGame_MI`, `DeleteGame_MI`) -> LOAD_ / DELETE_GAME_SLOT_PAGE (`SaveSlot1`..`8`, `Cancel`) ->
+YESNO_LOAD_ / YESNO_DELETE_GAME_PAGE or SURE_NEW_GAME_PAGE (`Yes`, `No`) -> DELETE_SUCCESS (`OK`); a script's
+ACTIVATE_SAVE_MENU -> SURE_SAVE_GAME_PAGE -> SAVE_GAME_SLOT_PAGE -> YESNO_SAVE_GAME_PAGE -> SAVE_RESULT (`OK`, for success and
+failure alike). Failures: DELETE_FAILED, SAVE_ / DELETE_ / LOAD_NOCARD (`OK`), FAIL_LOAD_GAME_PAGE (`Ok`); also
+YESNO_FORMAT_GAME_PAGE and SAVE_CHEAT_WARN (`OK`); the ..._PROCESS pages have no items to press.
+
+**What Brief and Stats list (2026-12-23, `src/game/vcs_records.cpp`; `eedecomp.py` of each).** Both are the scroll list class: +0xE0 what
+it lists (1 the statistics' names, 2 their values, 3 the previous briefs), +0xF4 how many lines, `FUN_001574e0(item, line)` one line's text.
+- `FUN_0028b2c0(line)` writes a statistic's name to `0x4FF3C8` and its value to `0x4FF5C8` (UTF-16, 256 each); past the last line
+  it returns their number. About 50 lines are always there (days, kills, distances: `0x4CD104`-`0x4CD4B8`), the others only
+  once there is something in them (races `0x741A70`.. with lap times `0x741AA0`.., best times `0x4CD210`.. in seconds, 0x7FFFFFFF: none).
+  A heading has no value; the best stunt's name and value are two lines; what belongs to a heading starts with spaces.
+- The previous briefs: 20 of 8 words at `0x72CB70`, **the newest first** (`FUN_003af768` adds, `FUN_003af980` empties), a null text
+  ends them: text, six numbers for its `~1~`s (-1: none), a string for its `~a~`. The list's line 0 is the oldest.
+- **What a brief is, and who says it (2026-12-24, `vcs_records.cpp`, `vcs_speakers.cpp`).** A brief keeps no kind and no speaker. The
+  caller of `FUN_003af768` tells: `$ra` 0x31C1E8 is the help box; the others are the message queue (0x3AF21C and 0x3AF5EC when a message
+  is put up, 0x3B03A0 a countdown's every frame, 0x3B0970), which holds speech and objectives alike. Speech comes into the queue
+  (`FUN_003af160`) from the mission audio's subtitle, `$ra` 0x1C6F14 and 0x1C6EBC; a cutscene's lines do not, so the text's key decides: the
+  key is found again by the text's address in the tables (main, then the mission's), and `src/game/speakers.inc` has the keys that are spoken
+  with their speaker (2194 keys, 272 without a name; made from the disc's texts and scripts, no text in it).
+- The criminal rating: `FUN_0028b0d0` the number, `FUN_0028a6b0` the text key for it (`RATNG1`..`57`, 8 bytes each at `0x4B0DC0`).
+- `FUN_003fb1a8(object, key)` finds a text (`0x48A2A0` the object; these routines make one when it is null - not to be left to them).
+
+**The pause menu's pictures (2026-12-23).** They are one texture dictionary (`xet`, the format `tools/txd2xtx.py` reads), stored
+compressed inside the already compressed image: `PS2/GAME.DTZ` is a zlib stream (6,591,952 bytes inflated), and at 0x581330 of
+that image a second zlib stream inflates to the dictionary's 0x97BCC bytes. The game inflates it each time the menu opens
+(to 0x00CB7A80), so its textures are in RAM only while the menu is up. Among its
+textures: `frontend_background` (256x256, 8 bit, 19 colours: dark palms on purple, the bottom 44 rows black behind the tab
+bar), `gta3_pause_map` (512x512, 4 bit), `radio_1` - `radio_9`, `topstrip`, `fe_controller_new` and the control layouts'
+arrows. A stream at 0x57BE4C holds a smaller dictionary without them. Found by reading the open menu's texture in RAM and
+searching the disc for its texels; the bytes from the disc and from RAM are identical. `tools/menu_art.py --dump DIR` writes them
+all as PNG.
+
+**Changing the language in play (2026-12-24, `src/game/vcs_text_language.cpp`).** `0x4CD17C` says which file the text is read from (0
+ENGLISH, 1 FRENCH, 2 GERMAN, 3 ITALIAN, 4 SPANISH). `FUN_003fa960(text)` reads MAIN, `FUN_003fadb0(text, name)` a mission's table.
+`FUN_002af4e8(menu, language)` is the pause menu's own change: it reads both again, also in a mission; of the menu object it only needs the byte
++0x4C (the language shown). The disc also has `AMERICAN.GXT`, never read by the game: English with 25 texts fewer than `ENGLISH.GXT`. When
+`ENGLISH.GXT` holds a translation (a patched disc), it is where English comes from; those 25 stay in the disc's language.
+**A text's address is kept** by whoever asked for it (the message on screen, Brief): text put in place by a mod must stay where it is.
+
 ### 6n. Button prompts: control tokens, the font's button glyphs, the menu's button pictures (2026-11-07)
 
 Found for button prompts by input device (keyboard / Xbox glyphs): `tools/eedecomp.py` of the routines named here, a
@@ -1768,6 +1942,17 @@ through the rig (font objects, the menu's help-bar items, and every `C<n><ACTION
 `vcs.exe`'s `prompts text <KEY>` command). **`build/analysis/text/american.txt` is not the PS2's text**: 26 of the 244
 control texts differ from the game's table in RAM (C*VEWE2 is "~S~ + ~X~" there and "R1 button" in the game, C*DOARM
 "L1 and R1" / "L2 and R2", C*FLUP "left analog stick up" / "up directional button" ...) - read text from the game.
+
+**The game's language (2026-12-24).** The preferences object (`FUN_004769A0()`) holds it at +4: 0 .. 4, the text loader
+`FUN_003FA960`'s jump table at 0x4C2E50 (again at 0x3FADB0 and 0x3FAEF0) being ENGLISH, FRENCH, GERMAN, ITALIAN and SPANISH.GXT;
+`AMERICAN.GXT` is on the disc and never loaded. 0x2AF57C writes it (the menu layouts' `HOOK_LANGUAGE_MODE`, FEL_ENG ..). A
+translation sits over one of those files, so the number says nothing about the language shown: `src/game/vcs_text_language.cpp`
+reads it from two words of the loaded text (`*0x48A2A0`: {entries, count}, an entry {text, key[8]}, sorted), `FEM_YES`
+(Yes / Sim / Oui / Ja / Sì / Sí) and `FEB_MAP` (Map / Mapa / Carte / Karte / Mappa / Mapa). Checked with each of the disc's six texts
+served as `ENGLISH.GXT` and with two Portuguese ones.
+
+**A script prints a big text** with 0x0055 (key, ms, style) or 0x011D (key, number, ms, style); a key is the type byte 0x0A and a
+zero-ended string (read from `MAIN.SCM`: `55 00 0A "M_FAIL" 00 08 E8 03 07 01`).
 
 **Translated text (2026-11-17).** The English the game shows is the disc's `ENGLISH.GXT` (its control texts agree with
 the official French, German, Italian and Spanish ones on every key read: C0FLUP the d-pad's up in all five);
@@ -1876,6 +2061,12 @@ Read with `tools/eedecomp.py` and the rig (`prompts subtitles` counts the switch
   Oswald letters come from the copy's button table, refreshed every frame from the prompts' `kTable` - both in guest
   scratch below the prompts' `inRam` floor (0x100000), which had made the prompts find no font (every help box with
   the PS2's buttons while Oswald was on) and the copy keep empty button records (blank gaps).
+- **Side-mission HUD, floating messages, banners and Mission Failed sub-caption** (2026-11-25, `VCS_HUD_OSWALD`):
+  outside `FUN_0031CA80`/`FUN_003219E0`/`FUN_00321CF8`, four other `Style 1` `"Game"` callers render in-world HUD text:
+  - `FUN_0031F368` (`0x0031F368..0x0031F3A8`, `0x31F370` `style=1, scale 0.6f, justify 20`): called by `FUN_003209D0` (`0x320AD8`, onscreen timers `Tempo`), `FUN_00320C08` (`0x320CCC`, counters `Nível`, `Mortes`, `Viajens`), `FUN_00320F28` (`0x32100C`/`0x3213B4`, progress bars / dual counters), `FUN_002A9708` (`0x2A9908`), and `FUN_002A9BB0` (`0x2A9C30`/`0x2A9CA8`).
+  - `FUN_00322668` (`0x00322668..0x0032275C`, `0x3226BC` `style=1, justify 2`, pink `(237, 130, 180, 180)`): `CHud + 0x101E` centered Mission Failed sub-caption below Pricedown `"FALHA NA MISSÃO!"`.
+  - `FUN_00321758` (`0x00321758..0x003219DC`, `0x3217C8` `lbu 0x18($s0)`): onscreen floating messages `0x50D010` (`bit 5 == 1`), counterpart to `[0x0031CE00, 0x0031D8A8)` in `FUN_0031CA80` (`bit 5 == 0` / buffered `+0x81E`/`+0xA1E`/`+0xC1E`); and `FUN_0025CD98` (`0x0025CD98..0x0025CF90`, `0x25CDF8` `style=1`) centered 2D banners (`after5`).
+  - `subModeForRa(ra)` classifies them as `SubMode::HudText` (while `[0x0031CA80, 0x0031CE00)` and `FUN_003219E0` are `SubMode::Subtitle`, and `FUN_00321CF8` is `SubMode::HelpBox`). `kSubLineMark` (`0x10u`) in the `v` top-corner offset tag plus `y0 > 224.0f` gates `Subtitle size`, `Subtitle shadow = Off`, `Subtitle background`, and `Subtitle colour = White` strictly to `SubMode::Subtitle`, leaving side-mission HUD/fail text with its own scale, outline shadow, game colours, and no background box.
 
 ### 6o. Draw distance: the LOD scale and the two far planes (2026-11-07, Enhancements > World)
 
@@ -1918,6 +2109,59 @@ maths, then checked in the game (`tools/world_check.py`, the free camera).
   GenerationDistMultiplier. On the PS2 that is past where cars are drawn; with the LOD scale up they are drawn beyond
   it, and cars about 175 m ahead vanished while driving (16:9, Draw distance 300%, even at 100% traffic: 6 in 3 min).
   The module skips that removal for a car in view within 160 m x GenerationDistMultiplier x the draw distance.
+
+### 6p. World textures and Shader Stochastic (2026-11-25, Graphics > Effects: Stochastic texturing)
+
+Found by inspecting `GTA3PS2.IMG` (`823` TXDs, `2,748` textures), inflated `MAINLA.LVZ` (`DLRW`, `5,567,320` bytes), dumped GPU textures across Leaf Links / Ocean Beach / Fort Baxter, SkyGfx's compiled shader blobs (`res_0xc9/ca/cb.asm`), and `PS2X_HW_STOCHASTIC_LOG=1` draw logs.
+
+- **World textures carry no string names in streamed sectors:** `BEACH`/`MAINLA`/`MALL.LVZ` world dictionaries strip texture names at compile/pack time (unlike vehicle/weapon `.XTX` entries in `GTA3PS2.IMG`, only `8` of whose `2,748` textures matched SkyGfx's `306`-entry `texdb.txt`). Consequently `gs_hw.cpp` cannot key ground materials by name and classifies decoded RGBA texels directly in `isStochasticSurface` (`>= 32x32`, aspect `<= 2:1`, `minA >= 110`, wrap-seamless U/V edges, uniform `8x8` macro-block statistics without text/window spikes or periodic row/column projections), propagating decisions to PNG/DDS replacement packs via `m_replacementStochastic`.
+- **RenderWare PS2 world draw state (`VcsWorld`, `s.mode == 3`):** On `GSNativeDraw::VcsWorld`, RenderWare PS2 keeps `ABE = 1` with `(A=0 Cs, B=1 Cd, D=1 Cd)` standard source-alpha/FIX blending (where `alpha = 128` produces an opaque surface) and `ATE = 1, ATST = 5 (GEQUAL), AREF = 8` active globally across terrain draws (`PS2X_HW_STOCHASTIC_LOG=1`). Therefore `executeDraw` checks `s.mode == 3u && s.tme && s.linear && (!s.abe || (s.ba == 0u && s.bb == 1u && s.bd == 1u)) && !s.texIsRt && !plainTexture && tex && s.wms == 0u && s.wmt == 0u && s.tw >= 32u && s.th >= 32u && (!s.ate || s.atst <= 1u || s.atst == 5u || s.atst == 6u) && texStochastic` before selecting `c.linearIipFgeAte[0] = 5` (`SAMPLE_MODE 7`).
+- **Deliot & Heitz shader (`gs_draw.hlsl` `sampleStochastic`):** Uses an equilateral simplex triangle grid (`3.464101615 = 2 * sqrt(3)` cells per texture repeat), 2D vertex hash (`sin(dot(...)) * 43758.5453`), quadratic barycentric weight sharpening (`w = w * w; w /= (w.x + w.y + w.z);`), and pre-offset screen derivatives (`ddx`/`ddy` fed into `tex.SampleGrad`) with either `m_anisoSampler[1][1]` (mipmapped) or `m_linearRepeat` (`m_anisotropy == 0`). Guarded by `graphics.stochastic` (`Default 0` Off / `Original (PS2)`) and `VCS_STOCHASTIC=0` / `PS2X_HW_STOCHASTIC=0`.
+
+### 6p2. The pause menu's map (2026-12-24, `src/game/vcs_map.cpp`, `tools/menu_map.py`)
+
+Read from the decompiled `FUN_00113418` (paints the marks), `FUN_00112498` (their names), `FUN_00118360` (empires),
+`FUN_00114C98` / `FUN_00114758` (world to map), then compared in the running game with the original page: the same marks in free
+roam, in an interior, on a mission and with a destination.
+
+- **Objects:** radar `*(0x48F548)` (r), the page's options `*(0x48F3D0)` (o), empires `*(0x48F050)` (e), HUD `*(0x48F374)`
+  (+0x242C: shown), zones `*(0x488C60)`.
+- **Marks:** 75 of 0x30 bytes at r+0x280: +0 colour (below 8 an index, else RGBA), +4 type (1 vehicle, 2 ped, 3 object, 4 place,
+  5 contact: not shown on a mission, `FUN_00255DA8`), +8 entity handle, +0x10 position, +0x20 flags (bit 0 hidden, 1 bright, 2 in
+  use, 3 short range, 4 not moved to an interior's door, 5-7 where shown: 2 or 3 on the map), +0x29 sprite, +0x2A use counter.
+  A mark's handle is its index | the counter << 16. Places with sprite 7 are never drawn. Byte `0x4CD121` or `0x6F4D14` == 1
+  hides all of them.
+- **Sprites:** 2 the centre, 3 north, 4 and 5 gun, 6 save, 7 property, 8 spray, 9 phone, 10 bomb, 11 clothes, 12 power-up, 13-20
+  multiplayer, 16 also the destination (painted red), 21-28 the player's arrow (up, then clockwise), 29 empire, 30 damaged, 31 being built,
+  32-34 attack waves, 35 F, 36 G, 37 L, 38 Lw, 39 Mw, 40 P, 41 R, 42 D, 43 stripes, 44 M, 45 U, 46 plane, 47 flag, 48 unique jump,
+  49 rampage, 50 balloon. Names: text `LG_nn` (the sprite; one less from 35 to 47). The pictures: `radar_*` and others in GAME.DTZ, 16x16.
+- **Interiors:** r+0x1AF0 the door outside (zero: not in one), r+0x1B00 the interior's origin (zero: the player's position). What
+  is shown is position + door - origin.
+- **Destination:** o+0x1C set, o+0x24 the mark's handle, o+0x44 x, y. `FUN_00115030`(r, position) adds the mark, -1 when all 75 are
+  used; `FUN_001153B0`(r, handle) removes it.
+- **Collectables:** o+0x6C the kind shown (-1 none, 0-2), o+0x54 per kind {text key, sprite}; r+0x1090 + kind * 800: up to 100 (x, y) as
+  floats, FLT_MAX ends them. A script command (`0x185350`) fills them; empty until then.
+- **Empires:** o+0x6D shown, only when `*(0x488060)` is not 0; count e+0xC, `*(e+0x10)` of 0x50 bytes: +0 owner, +4 business, +8 size, +0xC health
+  (of size + 1), +0x10 state (3 attacked, 5 being built), +0x1C damaged, +0x30 position; owner's colour e+0x120, gang e+0x144.
+- **Where the picture lies:** the 64 radar tiles are exactly the world from -2000 to 2000. The pause map's picture (`gta3_pause_map`) is not:
+  `u = x * 0.00027482 + 0.61511`, `v = 0.46507 - y * 0.00027482` (0..1), fitted on the roads of the two; fitted again on each quarter of the
+  city alone it does not move.
+
+### 6p3. A frame's depth and what a draw says about motion (2026-12-24, FSR 3.1 / 4.1, `gs_temporal.h`)
+
+- The depth buffer holds `a + b / distance` (metres along the view): a = 0.00062, b = 0.00689 in the city, b = 0.01838 in a
+  room (another near plane). Larger is nearer; the sky is cleared to 0, less than a. Read from the window matrices of
+  the native draws (their z row against their w row).
+- **The depth is gone at the frame's end.** After the 3D and the motion blur's blend the game draws a rectangle over the
+  whole buffer with FBMSK = FFFFFFFF and ZTST ALWAYS, ZMSK 0: the depth is cleared for the screen effects and the HUD
+  (seen in the draw list, `PS2X_HW_DUMP`). Whoever wants the scene's depth takes it before that draw.
+- The world's meshes are stored squeezed, each axis by its own factor, and so are the cached lit ones: only a matrix of a
+  model skinned on the CPU is rigid, and gives the view's angle (55.4 degrees high on foot, up to 58.7 at speed in a car).
+- A model's texture coordinates never change with its animation: texture, vertex count and coordinates find the same part again
+  in the next frame.
+- Car paint is drawn by the emulated VU1, twice: the paint and, over it with GEQUAL, the reflection, whose texture is a
+  128x128 render target. Both must land on the same depth to the bit: move one by a fraction of a pixel and not the other
+  and the reflection comes and goes.
 
 ## 7. Textures: `.XTX`
 
@@ -2168,6 +2412,11 @@ of every writer and caller.
   scream (speech sounds). A Voices volume that scaled those voices in the native driver was tried on 2026-10-28 and
   removed (DECISIONS.md).
 
+**The pause menu's sounds (2026-12-24, measured with `VCS_SOUND_VOICES=1` in the game's own menu).** `FUN_002fa808(0x520D60, event)`
+plays them: event 0xAA open and close = samples 0xB6 (pan 0) and 0xB7 (pan 127) of bank 0; 0xC5 move and change of page = 0x16BE; 0xC6
+confirm and change of a value = 0x16C2; 0xC4 back = 0x16BB (bank 3, pan 63). All at volume 84, 25000 Hz. The global menu plays the same
+samples (`playMenuSound`, `src/game/vcs_sound.cpp`), decoded from the disc's banks and mixed on the host: the game stands still behind it.
+
 ### 9d. GTA3PS2.IMG: the model archive and its directory (2026-11-03)
 
 Found for the mod loader's game files (docs/MODS.md "Game files"), with the rig reading the tables in a running game
@@ -2283,6 +2532,23 @@ game's own cars do that after 28); read with headless Ghidra (`tools/eedecomp.py
   Measured with `rig.py memstate` (Vice Point, 30 MB): the main heap's use drops from 24.2 to 18.6 MB (the 5.4 MB it
   no longer gives), the streaming heap holds ~6 MB (5.5 MB at the PS2's size); the game only keeps what it asks for, so
   more room shows as more car models in traffic (fewer repeats), not as more world detail - that is the areas (9f).
+- **The 20 vehicle models (2026-12-26).** CStreaming lists the loaded vehicle models in 20 slots: `streaming + 0x20` (-1:
+  free), the count at `+0x18`, how many it wants at `+0x1C` (12 in game), the next slot at `+0x70`. `FUN_003c8cd8(streaming,
+  id)` adds a model that has just been read: with the wanted number reached it first unloads one that no car uses
+  (`modelInfo + 0x1C` = 0) and no script keeps (entry flags `+0xD & 0x83`), else takes a free slot, else returns 0. Then
+  `FUN_003c7048` unloads the model and requests it again: inside `LOAD_ALL_MODELS_NOW` / `LOAD_SCENE` for ever (the "after 28
+  cars" above, 11e), otherwise every frame. Each turn also leaves the model's four wheels (`FUN_00395948`, 0x40-byte elements
+  with the callback `0x36DB80`) in the main heap, since `FUN_003c8618` frees them only for a model marked as loaded: a
+  soak's dump had ~9,500 of them and a full heap. The port has 140 cars, so 20 models in use happen. Now such a model
+  goes on the list of all other loaded models (`streaming + 0xCC`, where `FUN_003c9f10` unloads it when unused)
+  (`vehicleModelLoaded`, src/game/vcs_memory.cpp).
+- **The main heap's rescue frees the ped pool (2026-12-26).** `FUN_0021c468` calls `FUN_00471788(pool, i)` (peds, return
+  `0x21C4D8`) and `FUN_004717d0(pool, i)` (cars, return `0x21C548`) with its counter `i` where a handle (slot << 8 | flag byte)
+  belongs: only slot 0 can match, when its flag byte is `i`. A free slot's byte has bit 7. The PS2's 70 peds and 40 cars never
+  count to 128, the port's 240 and 140 do: the dead ped of slot 0 was deleted again, and its destructor (by then the base
+  class's, vtable `0x491680`) gave the pool's own address back to the heap. The crash comes later, as a call through 0 (`$ra`
+  `0x1935C8`, `0x124754`). In the port both return 0 there for a counter from 128 on. The log says `[memory] the main heap is
+  full` (8 times at most). Check: `tools/limits_check.py`.
 
 ### 9f. The world's streamed areas (2026-11-03)
 
@@ -2566,6 +2832,23 @@ its lists; `pokef` of the scale below with screenshots).
   police station 138 peds, in view within 100 m 4.8 (the PS2 13); Little Havana 11 (the PS2 8-12). The car counters at
   `0x48A96C`: `+0xC` held 10 throughout (parked cars?).
 
+- **A policeman without a model hung the game (2026-12-26, a soak's freeze after 15 minutes).** CPopulation::AddPed
+  (FUN_002B2908) switches on the ped type (table at 0x4B2270) and gives its second argument to the class it makes: a
+  model for civilians and gangs, but for type 6 the cop type, 0..6. CCopPed's constructor (FUN_00324D08, vtable 0x490CE0)
+  sets the model from it by a table of 7 (0x4B7700): 0 model 8, 1 model 10, 2 and 3 model 9, 4 model 11, 5 model 0x75 or
+  0x76 (its third argument below 4 or not), 6 model 0x77; the cop type is kept at ped + 0x928. The crowd bands' handover
+  gave AddPed the walker's model for every type, so a policeman who had walked out into the distant crowd came back as cop
+  type 8: no case, model -1 (ped + 0x56), no clump. AddToPopulation deletes most such peds again at once; one that stays
+  and touches water never lets go: the buoyancy (FUN_00369450; its state at 0x6F3F20) takes the collision box of model
+  -1 - what lies before the model table, zeros - and sweeps it in steps of half its size (FUN_00369DB0: min + 0xB0, max
+  + 0xA0, steps + 0xC8 / + 0xCC), a step of 0 that never passes the end. How it was found: the hung game's guest stack read
+  through the control channel (`peek` does not need the game thread), saved return addresses 0x1936D0 (CWorld::Process),
+  0x1F34C8 (CPed's buoyancy), 0x369598, 0x369E34. Fixed four times over: only peds of the crowd's own class (vtable
+  0x490840, the one walkers are drawn on) go out as walkers; the handover gives AddPed a policeman's cop type and leaves
+  types it cannot make to the game (`VCS_HANDOVER_TYPES=0`: neither); the constructor turns a cop type past 6 into one
+  that exists (`VCS_SPAWNGUARD=0`: not); the buoyancy leaves out a box of no size (`VCS_BUOYANCY_GUARD=0`: swept).
+  Check: `tools/limits_check.py --only police` and `--only sea`, each fails with its switches off.
+
 ### 9i. HD world further - streaming issues and Phase 1 fix (2026-11-09)
 
 Per docs/HD_WORLD_STREAMING_HANDOFF.md and FORK.md T2: the attempt to extend the detailed city radius beyond
@@ -2694,6 +2977,8 @@ on the disc (`build/analysis/hd_world`). Corrects 9f: the four 0xA0 "slots" are 
   between `+0x5B0` and `+0x5B4` (the indices two frames back) go to `FUN_002BC9F8(0x6F3DB8, block)`, then
   `+0x5B0 = +0x5B4`, `+0x5B4 = +0x5B8`, `+0x5B8 = +0x5BC`; nothing while `level + 0x264` is set. The level load
   (`FUN_0023BAF0`, return `0x23BBFC`) frees every entry's packet directly before it clears the table.
+  5. **Geometry table bounds across level swaps & non-heap packet guard (`#207` 60 FPS `DIA_C3` freeze)**:
+     `FUN_0023baf0` and `FUN_0023b8e8` iterate the geometry table (`table = *(g_info + 0x0)`) using its exact entry count at **`*(g_info + 0x12C)`**. Previously `vcs_world_hd.cpp` bounded lookups only by `kMaxGid` (`0x8000`) and `g_maxGid`, and did not reset `g_maxGid` when switching levels/loading saves (`Beach` -> `Mainland`). On Mainland (`tableCount < 5370`), `sweepPackets()` could scan past the end of `table` (`gid = 5370` -> adjacent `u16` data containing `0x00521c61`, an unaligned address inside the frame DMA buffer), mistake bytes there for references into `g_freed`, zero `e + 4`, and call `freePacket(0x00521c61, 3)`. Two frames later `FUN_0023C5B0` passed `0x00521c61` to `FUN_002BC9F8(0x006F3DB8, ...)`, freeing `0xaa000001 & 0x07FFFFFF = 0x02000001` into packet heap `0x006F3DB8` so the next `FUN_00240ED8` allocated over `'splash'` TXD (`0x02000038`/`0x02000040`). Fixed in `vcs_world_hd.cpp` via `tableCount()` (`*(g_info + 0x12Cu)`), resetting `g_maxGid = 0` on level change, and `inPacketHeap()` (requiring 16-byte alignment and membership in `0x006F3DB8`'s live heap range `[*(heap + 0xC), *(heap + 0xC) + *(heap + 0))` / `kPacketHeapBase..+kPacketHeapSize`), with fallback `VCS_HD_SWEEP_BOUNDS=0`.
 - **Fades** (2026-11-11, the player's wish: no popping on the horizon). The game's own cross-fade (`FUN_0023E748`,
   `level + 0x264` the alpha) puts the incoming list's records on the translucent list (`FUN_0023E548(level, record,
   bucket, alpha, list)`: entry `+8` high nibble the bucket, `+9` the alpha, `+0xA` which list's matrices) and draws them
@@ -2795,6 +3080,7 @@ on the disc (`build/analysis/hd_world`). Corrects 9f: the four 0xA0 "slots" are 
   `detailed` filters hidden slot records via `0x8000` (`isHidden(rec)`). Verified across noon (`12:00`), afternoon
   (`16:00`), and night (`22:00`) `R=3` vs `R=0` plus `VCS_HD_SAME_ID_DUPES=1` fallback, `tools/hdworld_missions.py`
   (6/6 PASS), and `tools/cruise.py` (`VU1 reserved: 0`, `list record: 0`, `hdworld-draw: 0`, `hddupe extra: 0`).
+- **Extra-cell hidden (`0x8000`) records and same-frame switch sync** (Fort Baxter blurry ground slab at `(-1640, -150)` at `07:01`, #90): an extra cell's sector list can carry records with bit 15 (`0x8000`, `flag 1`: hidden by that cell in disc data — notably low-detail Fort Baxter ground sectors `5889` gid `4705` at `-1700,-194 r 162` and `5890` gid `4706` at `-1687,-78 r 127` in nearby `cell 7,16` / `cell 6,15`). Previously `build()` overrode `if (hide < 0) hide = 0;` for every extra-cell record whose `switched(id) < 0`; whenever `replaced(id, r, true)` returned `false` (for example during the `07:00` / `20:00` `hourWindow(20, 7)` reload wave when `condMask` unloads extra cells, or when switching `world.hd_radius`), those coarse `flag 1` slabs were un-hidden and drawn over the detailed courtyard roads, burying characters' boots up to the ankles. `build()` now keeps `(rd16(r) & 0x8000u)` hidden (`hide = 1`, skipped by `added`/fades and `detailed`, while claiming `taken` so farther extra cells cannot re-introduce them) unless `switched(id) == 0` or `keepLod` overrides it (`VCS_HD_SHOW_HIDDEN_EXTRA=1` restores the override for A/B comparison). `syncCondCells()` is also shared between `update()` and `install()` so script switches toggled after `chooseHook` (`MEN_C6` `kind=9`) unload stale conditional extra cells before `drawHook` on the same frame.
 - **Entries emptied by a slot drop** (the player's "buildings switching between high and low quality", 2026-11-12):
   dropping a slot, the game clears the table entries that still hold that slot's copy (`FUN_0023CED0`) - gids our
   extra cells hold too. Until our next re-entry those sectors were left out of the built list, then back: models
@@ -3025,7 +3311,14 @@ with the rig (`REGISTER_MISSION_PASSED` 0x01EB with a text-label argument: type 
 - Not found: a crash in the save itself. Neither the stream case nor the failed open crashed the game (both hidden and
   quit cleanly); the one crash log from a player (issue #34) is a lost D3D11 device on Intel graphics. A crash at any
   point in a save is still covered by the backups.
-- Check: `tools/saves.py` (recover, save as "Kill Phil: Part 2", load, delete, backup).
+- **The date in a save's header** (2026-12-23): 32-bit words from +0xF0: a flag, seconds, minutes, hour, day, month, year. The hour is
+  of 12: files written at 15:01, 20:37 and 21:17 hold 3, 8 and 9 with the flag at 1. That the flag is 0 before noon is
+  assumed; no save made in the morning was at hand.
+- **Saving away from a safehouse** (2026-12-23): `ACTIVATE_SAVE_MENU` works anywhere, and the save starts at the last safehouse. But within
+  half a second of the menu closing a script of the game's puts the player at that safehouse's door, asking for the ground's
+  height there - which is loaded only near the player: from across the map they land at z = 1 and fall through the world
+  (z = -177 six seconds later). The trainer's `keepPlace` brings them back to where they saved when that is over 60 m away.
+- Check: `tools/gmenu_check.py` (its "saves" run) and `tools/saves.py` (recover, save as "Kill Phil: Part 2", load, delete, backup).
 
 ## 11. Scripts: MAIN.SCM and the script VM
 
@@ -3234,10 +3527,21 @@ which REN_C7, SRANGE, MAR_A5, LAN_C5 and DIA_C3 use for their meters. Some missi
     towards 300 / 150 / 600 (+0x1353..).
 - **Checked and fine**: TOUR's "Fun" (scored every 2.5 s of TIMERB), REN_C6 / LAN_C7 bars (TIMERA, GET_GAME_TIMER),
   REN_C7 cable damage (timed opcodes) and rig stress (+25 a hit), LAN_B4 cash, DIA_C3 signal, the counters of kills /
-  pickups, health-derived bars (LAN_B6 / C3 / C8 Lance, damage bars), TAXI fares, E_RO cruise speed (set from the car's
+  pickups, health-derived bars (LAN_B6 / C3 / C8 Lance, damage bars), TAXI's fare timers (the tip bar `$G1532` IS per-frame: see below), E_RO cruise speed (set from the car's
   speed), position offsets (set, then +-c), the golf power bar.
-- **Per frame but looks only** (not changed): text grow / scroll animations (CRASH, SRANGE), object slides and spins
-  (GON_C4, MEN_C3's barrier, camera smoothing in LAN_B6), particle bursts, the shared camera-shake helper (0.63 / 0.7 /
+- **19 TAXI** (2026-11-24, `gothamor#208`): while the fare countdowns (`$G14F6` / `TIMERA`, `$G14F7` onscreen timer) use the game clock, the passenger tip bar float `$G1532` (shown as `0..100` integer `$G14FD`, `TAXI_T2`) drains per frame inside the mission's per-frame `GOSUB`s `0x156D` (called at `+0x402F`, `+0x4245`, `+0x4799`) and `0x16A4` (`+0x4C50`, "follow that car"): `0x000A` `SUB_VAL_FROM_FLOAT_VAR` `$G1532, 0.4f` at `+0x15B7` (`$G1500 == 1`) and `+0x1646` (`$G1500 == 0`), and `2.0f` at `+0x16EE` (`$G1518 == 1` when closer than 25 m). `TAXI` sets `0x4CD3E7 = 1` (`kMissionStart = 0x3CAE3`), draining `$G1532` at `12.00 / s` at 30 fps vs `57.70 / s` at 144 fps; all 3 sites added to `vcs_script_timing.cpp` `kSites[]`.
+- **Full MAIN + 101-mission audit (2026-11-25)**: read all 91 MAIN threads and all 101 missions; added 5 remaining
+  gameplay sites to `vcs_script_timing.cpp` (`kSites[]`): `M061` (`LAN_B1` `+0x3F43`, `0x000A L(8), F(0.5f)` with
+  `unscaleTime = true` to divide out `CTimer::ms_fTimeScale` `0x004CD168` under slow-mo), `M081` (`REN_C4` `+0x1968`,
+  `0x000A G(0x1625), F(1.0f)`), `M092` (`LAN_C10` `+0x41A2`, `0x002A G(0x173B), G(0x173C)`), and `M098` (`DIA_C3` `+0x2DB1`
+  / `+0x2E36`, `0x000A`/`0x0008 G(0x1576), F(4.0f)`). Ruled out as safe/non-gameplay: `PAGER`/`WARPSPO` (WAIT debounce),
+  dev tools (`SRANGEH`/`EXPORTB`/`MARKCAM`/`DBG*`/`THREAD_3A3F4`), `AMMUNAT`/`JANDW`/`EMMON`, and loop indices/one-shots
+  (`GAMHELP`/`REWMON`/`FERRIS`/`USJ`/`RAMPAGE`/`AMBTAXI`/`99RED`). Also hooked `CRunningScript::CollectParameters`
+  (`0x00254B90`, chained after `collectParamsNative` in `vcs_overrides.cpp`) so `0x020B ROTATE_OBJECT` (`ra = 0x0030DB54`,
+  `ScriptParams[2]`) and `0x020C SLIDE_OBJECT` (`ra = 0x0030E348`, `ScriptParams[4..6]`) scale speeds by `step / ps2step`
+  when `step < ps2step` (covers `SHOPMON` in MAIN + 14 slide / 3 rotate mission calls).
+- **Per frame but looks only** (not changed): text grow / scroll animations (CRASH, SRANGE),
+  camera smoothing in LAN_B6, particle bursts, the shared camera-shake helper (0.63 / 0.7 /
   0.67 in many missions), debug tools in the main script (near clip, animation viewer). Minor: LAN_C3 counts frames
   while a spawn point is blocked (its fallback comes sooner).
 - **The fix** (vcs_script_timing.cpp): the handlers of 0004/0005/0035/0036 (copy, 0x3B11D8), 0007 (0x3B1248), 0008/002A
@@ -3417,7 +3721,13 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   save screen; found by diffing RAM in play and in the pause menu), so it tells running frames from paused ones.
   The player's money: `0x4E49CC` (in CPlayerInfo).
 - **Names**: the text (GXT) table is `*(0x48A2A0)` = {entries, count, data, size} (2553 entries); an entry is 12
-  bytes {UTF-16 text pointer (absolute), char key[8]}, sorted by key (corrected 2026-11-03: one dereference, not two). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
+  bytes {UTF-16 text pointer (absolute), char key[8]}, sorted by key (corrected 2026-11-03: one dereference, not two).
+  **`CText` lookup functions** (found 2026-12-15 from `generated/ee/FUN_003fb1a8.cpp` / `FUN_003fa310.cpp` / `FUN_003fb340.cpp`):
+  `FUN_003FB1A8` (`uint16_t *CText::Get(CText *this, const char *key)`) searches `this->mainKeyTable` (`$a0`) via
+  `FUN_003FA310` (`CKeyArray::Search(table, key, &found)`) and, if not found and `this->bHasMissionText (+0x21)` &
+  `this->bMissionTextLoaded (+0x22)` are non-zero, searches `this->missionKeyTable ($a0 + 0x10)`, returning the guest
+  pointer to a NUL-terminated UTF-16LE string in `$v0`; `FUN_003FB340` is `CText::CText()`. Hooked by `src/mods/vcs_textmod.cpp`
+  (Rule 2 before-only override, its texts in guest scratch `0x00070000..0x00073FFF`). Vehicle models are ids 171..280 in `CModelInfo::ms_modelInfoPtrs`
   (`*(0x486518)`); a vehicle model info's game name (its text key, e.g. `SENTINL`) is at +0x158. Zones: 56-byte
   records {name[8], min xyz, max xyz, ...} around `0x1a6e3e0`; the main districts' names are text keys (`A_PORT`
   Escobar International, `ARMYB`, `BEACH1..3`, `DOCKS`, `DTOWN`, `GOLFC`, `HAITI`, `HAVANA`, `PORNI`, `STARI`, `JUNKY`).
@@ -3473,6 +3783,12 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   FUN_002852a8(n)) +2 / +4 left x / y, +6 / +8 right x / y (s16); **+0x96 = DisablePlayerControls** (the right-stick
   getters FUN_00286af0 / FUN_00286b20 return 0 while it is set; FUN_00286b20 negates y when the game's own invert flag
   `0x487A58` is set). Found when mouse pitch below about half a tilt came out a third short.
+- **Left-stick square deadzone on diagonal Walk & analog pad** (`willzmkv/gta-vcs-recomp#93`, `VCS_DIAG_WALK=0` disables):
+  `FUN_002842e8` zeroes each axis independently when `|byte - 128| <= 42`, so radially scaling diagonal `Walk`
+  (default `0.45`) or partial/shallow analog gamepad tilts sent bytes inside `±42` and froze or snapped
+  `PlayerControlZelda` (`FUN_00232de8`). `vcs_input.cpp` (`stickTarget`) now maps diagonal `Walk` (`lx != 0 && ly != 0`)
+  and non-key gamepad left-stick axes (`!walk`) through `rawFor`, preserving cardinal `Walk` bytes while moving
+  cleanly across all diagonals.
 - **scePadRead runs three times per game frame** (366 reads in 122 frames, counted with the `reads=` of `padstate`).
   vcs_input.cpp works the mouse out once per `m_FrameCounter` 0x4CD124 and repeats that report for the frame's other
   reads, so whichever read the game keeps carries it (not measured which one that is).
@@ -3483,7 +3799,7 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   and a diff of the vehicle's bytes around a station change): **L1 is the only station button** - the game's own help
   says so ("You can change the radio station you're tuned in to with L1") - and it only steps forwards; the D-pad does
   nothing in a car. The station is the vehicle's **+0x2BA** (u8): 0..8 the nine stations (music streams 0..8), 9 off
-  (stream 9, the one that plays on foot), then 0 again. Each L1 clicks and is counted; **30 frames after the last
+  (stream 9, the one that plays on foot), then 0 again. Each L1 clicks and is counted (`0x48613C` in `FUN_00189AD0`, gated by vehicle check `FUN_0018BA10` / `FUN_0018BAB8`, setting countdown timer `0x4E4810 = 0x19` = 25 frames; applied by `FUN_0018B8D8`); **30 frames after the last
   press** the count is added to the vehicle's station and the radio retunes (the name, then the stream within 2 s; the
   byte still read the old station right after the press and the new one 0.7 s later). Writing the byte alone changes
   nothing that is heard (8 kept playing with 7 written) until the next retune, which starts from the written value:
@@ -3565,7 +3881,13 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
   button (`0x6F4D4C`), CCam +0x74 != 3, a frame without this camera and the right stick (gamepad or camera keys) end it
   at once. The stick could not turn it while held or returning: its term goes through +0x140, zeroed there every
   update and smoothed from 0 (about a fifth of its speed), and steps below `0x487E94` are snapped back (the user's
-  report: the gamepad did nothing until the camera was back behind the car).
+  report: the gamepad did nothing until the camera was back behind the car). **BMX follow camera** (`#166`, 2026-11-24,
+  `src/game/vcs_carcam.cpp`): `CBmx::CBmx` (`0x24ebc8`) calls `CBike::CBike` (`veh + 0x354 == 6`) and overwrites
+  `+0x354 = 8`, which `FUN_0029FAF0` omitted alongside `type == 6` / Quad (`230`), dropping `BMX` into car `row[0]`
+  (`1.3*colMaxZ - 0.40` instead of bike `row[2]` `1.1*colMaxZ - 0.10`), skipping bike speed FOV (`0x29ff78`), and
+  reading `+0x7FC` instead of `+0x668` wheel contacts (`0x2a0840`, `0x2a1268`). `followCar` swaps `+0x354` `8 -> 6` and
+  floors `CColModel +0x28` (`0.538 m` / `0.685 m`) to `0.71f` across the call (restored right after), raising `BMX`
+  from `+0.300 / +0.801 m` to motorcycle-level `+0.681 / +1.30..+1.33 m` (`VCS_BMX_CAM=0` disables for A/B).
 - **On foot: the stick, the camera on its string, walls** (2026-11-11; found for a mouse camera of its own on
   foot, which was built and taken out again the same day - the last point, and DECISIONS.md. By reading the decompile
   of FUN_0029dab0 again - `build/analysis/decomp/followped.c` - and the disassembly listing for the callers of the
@@ -3649,7 +3971,11 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
     hip); with the cap at 0 that turn does nothing. (5) Three ways to use these were played and none kept: the keys
     keeping one direction through every turn of the camera (the mouse then did not steer: "disconnected"), the keys
     following a camera that held still and then turned slowly, and the camera coming round behind where he travels
-    with the keys keeping their heading through that turn only.
+    with the keys keeping their heading through that turn only. **2026-11-23 (`src/game/vcs_footcam.cpp`):** Kept the
+    clean GTA PC movement model only (`mouse.camera_only` removed after playtesting showed locked world-heading WASD felt
+    disconnected): `CCam::FollowPed` (`0x0029DAB0`) suppresses PS2 auto-swing (`kSwingCap = 0`) and translates camera source
+    points (`+0x220/+0x230`) so `A`/`D`/`S` strafing holds camera angle while idle 360° orbit and `W` camera steering work
+    natively; `VCS_FOOTCAM=0` restores PS2 auto-swing for A/B comparison.
 - **The camera update** (2026-10-30, for the trainer's free camera; FUN_00378dd8 decompiled with `tools/eedecomp.py`):
   FUN_00378dd8 = CCamera::Process. At `0x378FC0` it calls **FUN_00294540 = CCam::Process** on the active CCam
   (`TheCamera + 0x70 + ActiveCam x 0x270`, ActiveCam = byte `TheCamera + 0x50`; the only caller), then
@@ -3757,8 +4083,18 @@ hidden run (rig `peek` / `poke`, snapshots diffed).
   toward, FUN_00371938) between 70 and 15 (4.8 for the camera, mode 46).
 - **HUD** FUN_00323018 (called from CHud::Draw) draws the scope overlays for modes 7, 8, 34, 40-47 and the binoculars /
   camera / laser-sniper extras; the free-aim circle and the lock-on triangles are drawn elsewhere (not traced).
-- Guest RAM below the game (the EE kernel's 0x00000-0x7FFFF) is all zero in play except a few words at 0x10000,
+- **Guest RAM below the game** (the EE kernel's 0x00000-0x7FFFF) is all zero in play except a few words at 0x10000,
   0x74000 and 0x7C000; vcs_aim.cpp keeps the shot's start point at **0x60000**.
+- **NPC reactions while aiming (`CPed::ProcessControl` `0x001F8D98..0x001F8DE8`)** (2026-12-15): inside `FUN_001F4BF0`,
+  the aiming branch loads `target = *(this + 0x820)` (`m_pPointGunAt`), checks `(target->flags + 0x48) & 0xE == 6` (`CPed`),
+  calls `FUN_002FCE00(target, aimer, 2.0943952f)` (`CanSeeEntity`, 120 deg cone via `0x3690B0` atan2 and `target + 0x8E0`
+  heading), and if true calls `FUN_0021FB38(target, aimer)` (`ReactToPointGun` — checks `IsPlayer` `0x20C310`,
+  `IsPedInControl` `0x1FD9E0`, 2D dist^2 `<= 225.0f` = 15 m, then sets threat `+0x6B4`, speech `0x20ED50`, and objective
+  `0x214A90` / `0x174A90` / `0x30A150`). Because free aim (`State::Active` / `State::Script`) keeps `+0x820` on the
+  invisible dummy object (`flags & 0xE == 8`), peds never reacted while free-aiming. `vcs_aim.cpp::reactAimedPed`
+  (`VCS_AIM_REACT=0` off) finds the nearest live, on-foot ped along the reticle ray (`tMin..tMin + 40 m`, segment
+  `z - 0.95..z + 0.90`, radius `0.55 m`) and runs `0x002FCE00` + `0x0021FB38` via `vcs_hook::callGuest` under
+  `CheckpointDefer` before `CGame::Process`.
 - **Free aim in a car: the drive-by mode** (2026-11-01; Jive Drive, mission 61 `LAN_B1`). The mission puts Vic in
   Lance's Stinger with `WARP_CHAR_INTO_CAR_AS_PASSENGER`, `SET_CHAR_DRIVEBY_MODE(0442) $G2A5 1` and
   **`SET_PLAYER_DRIVEBY_MODE(0481) $G2A5 1`** (0x100377..0x100384, again at 0x101BD8 after its cutscene) - the only
@@ -3779,7 +4115,7 @@ hidden run (rig `peek` / `poke`, snapshots diffed).
 - The passenger's shots go through FireInstantHit's line test at 0x2C47A4 like the on-foot ones (vcs_aim.cpp's shot
   line counted them: 62 shots in 3 s of fire in Jive Drive). vcs_aim.cpp takes the car's free aim over when free aim
   is on (either device): the dummy written at the pad read at the gun's range along the mouse / right stick's aim
-  (kept in the game's height limits), the lock-on camera turned by the same amount, the left stick centred; the game's
+  (20 degrees above level and widened to **35 degrees below** by default so adjacent vehicles' wheels and low targets are reachable in Jive Drive, with `VCS_CAR_AIM_PITCH=0` restoring the PS2 `-5` deg limit; FUN_002343E0 skips its `95.0f` clamp whenever the left stick is centred at `$f22 == 0`), the lock-on camera turned by the same amount, the left stick centred; the game's
   update then adds the car's movement and the line test, as for its own stick.
 - **The forced free aim on foot: Phil's shooting range** (2026-11-01; mission 13 `SRANGE`). **04D6
   SET_PLAYER_FORCE_FREE_AIMING** (handler FUN_002D5C20: the script handler table at 0x4BEAF0 is per opcode, 8 bytes
@@ -3881,6 +4217,18 @@ hidden run (rig `peek` / `poke`, snapshots diffed).
     30.0 / 29.9 shots/s at 30 / 60 / 144 fps, the gun's rate 10.8 / 11.0 / 11.1 (PROGRESS.md).
   - Setting up a drive-by in a test: `SET_CHAR_OBJ_KILL_CHAR_ANY_MEANS` makes the passenger of a standing car get
     out and fire on foot (animation-paced: a few shots a second); the threat search keeps him seated.
+  - **100% completion unlimited ammo check & HUD reserve (`#155`, found 2026-11-24):** `CWeapon::Fire` (`0x002C0F98`) and
+    `CWeapon::FireFromCar` (`0x002C1BB0`) call `CStats::GetPercentageCompleted()` (`FUN_0028B270`, returns `[0x4CD18C] * 100.0f / [0x4CD190]`
+    clamped `<= 100.0f`) at `0x2C18B8` (`ra = 0x2C18C0`) and `0x2C1CD4` (`ra = 0x2C1CDC`): both decrement `ammoInClip` (`+0xC`) per shot
+    and skip decrementing `ammoTotal` (`+0x10`) when `isPlayer && (ammoTotal >= 25000 || (type != 0x24 && pct >= 100.0f))` (`0x24 = 36`
+    is the Remote Detonator, whose `Fire` sets `+0xC = +0x10 = 1` at `0x2C1748..0x2C1750` and consumes it `1 -> 0` to clear itself).
+    Camera (`0x26 = 38`) jumps over the `isPlayer` setup (`0x2C179C`) leaving `$s0 = 0`, so even 100% still consumes Camera film.
+    On `ammoInClip == 0` (`0x2C1938` / `0x2C1D14`), non-zero `ammoTotal` sets `state = 2` (reload, `FUN_002CDFB0` sets `+0xC = min(+0x10, clipSize)`)
+    while `ammoTotal == 0` sets `state = 3` (`OutOfAmmo`). In `CHud::Draw` (`FUN_0031F478`), weapon ammo is hidden when
+    `ammoTotal - ammoInClip >= 10000` (`0x31F8F8..0x31F928`). Hooked in `vcs_trainer.cpp` across both entry and recompiled
+    resume slots inside `[0x002C0F98, 0x002C1B18)` (`-0x80` `$sp` frame) and `[0x002C1BB0, 0x002C1D80)` (`-0x20` `$sp` frame)
+    because nested calls inside `Fire` / `FireFromCar` can unwind on EE scheduler checkpoints and resume mid-function
+    (`VCS_TRAINER_AMMO_HOOK=0` fallback).
 
 ### 12d. Population: density, caps, spawn chance (2026-11-07, Enhancements > World)
 
@@ -3987,6 +4335,7 @@ in the game with src/game/vcs_anim.cpp's verify modes (PERFORMANCE.md 48).
   callback(node, args) - 0x155068 (quaternion + position: skinned clumps, the peds), 0x155c08 (3x3 matrix + position),
   0x1552F8 (root motion only, `full` = 0: an off-screen entity). Then each association's time (FUN_00156710: end
   callbacks) and dirty flags (FUN_001b4688).
+- **Root-motion `timeStep` 1-frame lag (`FUN_00154d10` -> `FUN_00156710` vs `FUN_001f1d38`):** because `FUN_00401ad8` runs before `FUN_00156710` (which writes `assoc + 0x0C` `timeStep = speed * dt` and advances `assoc + 0x28` `currentTime`), each node's displacement — including the clump's root-motion delta written to `*(ad + 0xC)` (`CPed +0x318/+0x31C/+0x320`) — is integrated over the **previous** `FUN_00154d10` call's `dt`, while `CPed::ProcessControl` (`FUN_001f1d38`) divides it by the **current** `CTimer::ms_fTimeStep`. Whenever `step` fluctuates frame-to-frame (e.g., sawtooth pacing spikes), velocity scales by `step_prev / step_curr`. `src/game/vcs_anim.cpp` (`entityUpdateAnim` at `0x003C50A8` + `clumpUpdate`, active even when `VCS_NATIVE_ANIM=0`; disable with `VCS_ANIM_STEP_FIX=0`) restricts rescaling via `t_allowPedStepFix` strictly to `CPed` (`(entity + 0x48 & 0xE) == 6u`) outside cutscenes (`0x0048F820 + 0x1C == 0u`), leaving `CCutsceneObject` (`FUN_0031AE38`) cumulative choreography untouched, and tracks each clump's previous update `dt` (`ad`, `dtCurr >= 1e-4f`) in a flat 2048-entry table `g_prevClumpDt` to rescale active root-motion deltas by `dtCurr / prevDt`.
 - **The per-node callbacks** read the node's state of every association (`args[k]`, node i's at + 0x20 i: +0 angle,
   +4 1/sin, +8 / +0xC key offsets, +0x10 time left in the key, +0x14 / +0x1C the sequence, +0x18 the association),
   sample and blend (FUN_002805f0 and its keyframe / slerp / half-float helpers; sinf / cosf / rem_pio2f are host stubs),
@@ -4087,7 +4436,165 @@ measured with `tools/melee_check.py`.
   16-frame scan is the PS2's own (and twice as frequent at 60 fps), and bit 9 is set on the street's peds (every target
   measured had it). That attempt hooked ScanForEntities and FireMelee, wrote CTimer::m_FrameCounter around the call,
   set bit 9 on any ped near the player and moved the strike onto the nearest ped - and edited `generated/` by hand
-  (never do: the reverts of its commits left those files changed until restored).
+  and edited `generated/` by hand (never do: the reverts of its commits left those files changed until restored).
+
+## 12b. Expanded vehicle pool validation & RC driving input (#207)
+
+- **`CVehicle::IsVehiclePointerValid_NotInWorld` (`FUN_003EA008`) & SCM `DOES_VEHICLE_EXIST` (`FUN_003D64C8`, `0x034B`)**:
+  Both functions hardcode the original PS2 40-slot vehicle pool (`sltiu 0x29` in `FUN_003EA008`; `(slot - 1) < 0x27` in `FUN_003D64C8`). With `kLargeCars` (`140`), mission vehicles spawned at slot `>= 40` — such as DomestoBot (`$G1517`) in `DIA_C3` when `sub_1e8d` runs `0x034B` after Armando's cutscene — fail `0x034B`, skip unfreeze (`0x0325`), and remain frozen (`ec = 0x40000006`). Hooked in `src/game/vcs_distance.cpp` (`carSlotValid`, `carValidNotInWorld`, `carScriptValid`) to validate against `*(pool + 8)` (`VCS_CAR_VALID=0` fallback; `carvalid` control command).
+- **Remote-controlled vehicle keyboard input (`Players[0].m_pRemoteVehicle`)**:
+  `src/game/vcs_input.cpp` (`remoteDriveEnabled()`, `VCS_REMOTE_DRIVE=0` fallback) includes active `m_pRemoteVehicle` alongside `pedState == 0x37` so `W`/`S` driving keys operate while controlling DomestoBot / RC vehicles rather than stalling in on-foot mode.
+
+## 12c. Camera-lens Rain Droplets state (`gothamor#212`, `src/game/vcs_droplets.cpp`)
+
+- **Weather & pause/interior/cutscene/shelter state**:
+  - `CWeather::Rain` (`0x004CD144`, `float` `0..1`): `0.5` during rain/hurricane, `0.0` in sunny weather.
+  - Pause/menu gates: `CTimer::m_UserPause` (`0x004CD2AC`), `CTimer::m_CodePause` (`0x004CD11C`), and frontend pause manager `vcs::frontend::open()` / `*(0x00729480 + 0x40)` (also checked on the render thread via `!f.menu` in `gs_hw.cpp::composeDisplay()`).
+  - Cutscene active: `rd32(rd32(0x0048F820) + 0x1C) != 0`.
+  - Interior / rain-suppressed zones: `CGame::currArea` (`0x00489F7Cu != 0`) or `*(rd32(0x00486838) + 0x3378) > 0.01f` (timecycle interior flag). Note: `0x006F4DEC` is actually `CCamera::m_fCameraAverageSpeed` (`m/frame`, > 0.5 above ~15 m/s at 30 fps), not an interior flag; checking `0x006F4DEC` previously wiped droplets via `clearDrops()` at high vehicle speeds. `vcs_droplets.cpp` also caps trail spawning below `kMaxTrailCap = 480` within `kMaxDrops = kMaxSend = 640` and uses quadratic ease-out `(1 - lifeFrac)^2` for smooth fade-out.
+  - Roof / overhead shelter: mirrors `FUN_003EA5D0(FindPlayerPed())` using `Players[0].m_pPed` (`0x004E4910`), `(rd32(rd32(ped + 0x160) + 0xD0) & 0x800) && rd8(ped + 0x22C) && rd8(ped + 0x22D)`.
+- **Water splash triggers (`src/game/vcs_particle_timing.cpp`)**: `CParticle::AddParticle` (`0x001E9078` / `0x001E9040`) notifies `vcs::droplets::notifySplash(...)` when water splash particle types (`26` `SPLASH`, `44` `CAR_SPLASH`, `45` `BOAT_SPLASH`, `50` `PED_SPLASH`, `75` `SWIM_SPLASH`) spawn within `8.0` m (`<= 64.0f` sq) of `TheCamera` position (`0x006F4500`, `kCameraMat + 0x30`).
+- **Pre-HUD VBlank note**: VCS at 30 FPS renders 3D only on alternating VBlanks (`Frame::had3d == false` on odd VBlanks, while `composeDisplay()` still blits `shown` onto `*m_display`). `drawDroplets()` must be gated on `!f.menu` (and CPU-cleared droplet state) rather than `f.had3d`, or droplets strobe at 15/30 Hz.
+
+## 12d. Hunter projectiles, `CCollision::TestLineSphere` & R5900 COP1 compare (`willzmkv#103`)
+
+- **Mission `LAN_B6` (`"From Zero to Hero"`) bridge rocket loop:** During the bridge crossing (`state 8`, Hunter model `0x113`), the script fires missiles via `FUN_00180568` (`type = 0x12`) -> `CProjectileInfo::AddProjectile` (`FUN_001809A0`, active slots at `0x4E3460` stride `0x30`, spawned object pointers at `0x72D358`). Because the Hunter's entity flags (`+0x48 & 0xE == 4`) do not match `AddProjectile`'s creator-ignore type check (`== 6`), `owner + 0x854` stays `0`, so the first `CProjectileInfo::Update` (`FUN_00181208`) tests `CWorld::ProcessLineOfSight` (`FUN_0018FC88`, `pIgnoreEntity 0x4CD184 = rocket`) from `oldPos == curPos` right below the Hunter (a zero-length segment, transforming to local `[-0.000, 0.000, -1.500] -> [-0.000, 0.000, -1.500]` against the Hunter's `CColModel`: bbox `[-2.579, -9.315, -1.851]..[2.581, 5.561, 2.596]`, `29` spheres, `18` tris).
+- **Why missiles self-detonated at spawn:** `FUN_002B7A10` (`CCollision::ProcessLineOfSight`) first checks the coarse bbox (`FUN_0012A278`, `1` inside) and then loops over the `29` spheres via `FUN_00129D70` (`CCollision::TestLineSphere`, e.g. sphere `[-0.000, -6.360, 0.071, r = 0.610]`). For zero-length segments (`d = end - start = (0, 0, 0)`), `FUN_00129D70` reaches `0x129EB4: div.s $f1, $f1, $f2` (`+0.0f / +0.0f`), where `ps2_fdiv_slow` saturates to `PS2_FLOAT_MAX_BITS` (`0x7FFFFFFF`, host IEEE-754 `NaN`). With host float comparisons (`FPU_C_OLT_S`), `0x129ED4: c.lt.s 1.0f, $f1` evaluated `1.0f < NaN` as `false` instead of PS2's finite `1.0f < +MAX` (`true`), taking `0x129EDC: bc1fl` to return `1` (false hit), immediately calling `FUN_00180FC8` (`reason = 1`) at spawn and launching the Hunter skyward (`Z` past `2900–3068 m` until teleport/state 9).
+- **PS2 hardware rule:** R5900 EE COP1 has no NaNs, Infs, or denormals: exponent `255` (`0x7F800000..0x7FFFFFFF`) is finite and ordered largest in magnitude (`-MAX` `0xFFFFFFFF` .. `+MAX` `0x7FFFFFFF`), exponent `0` (any mantissa) compares equal to `±0.0f`, and unordered never occurs. Scan of all generated VCS EE functions showed `FPU_C_OLT_S` (5,236), `FPU_C_OLE_S` (1,227), and `FPU_C_EQ_S` (1,125) (plus `std::max` 486 / `std::min` 549).
+
+## 12e. Issue `#113`: car explosions, RenderWare hierarchy transforms & 128 MB fast RDRAM (`2026-11-25`)
+
+- **`CExplosion::AddExplosion` (`0x002E1140`) & `CExplosion::Update` (`0x002E23A0`)**: `0x0051E510` (48 entries of `0x50` bytes) is `CExplosion::aExplosions`, not vehicle headlight beams (section 4 / section 6j). Suppressing `0x002E1140`/`0x002E23A0` when a vehicle had no driver (`veh + 0x384 == 0`) silenced explosion SFX on unoccupied burning/bombed cars (`willzmkv#113`); `src/game/vcs_distance.cpp` now hooks only `CEntity::Process2dEffects` (`0x003C35A8`) for parked-vehicle coronas (`VCS_LEGACY_EXPLOSION_SUPPRESSION=1` restores the legacy hooks for A/B checks).
+- **`RwMatrixMultiply` (`0x002C0A40`) & `RwFrameUpdateObjects` (`0x001B4FB8`)**: RenderWare affine 4x3 matrix multiply (`dst`, `m1`, `m2`, with `#pragma clang fp contract(off)` and full input load before store for in-place aliasing) and recursive frame hierarchy update accounted for ~5.4% of `GameThread` in dense Little Havana views. Native implementations in `src/game/vcs_overrides.cpp` (`VCS_NATIVE_RWFRAME=0` disables; `VCS_NATIVE_RWFRAME_VERIFY=1` compares every call bit-for-bit against guest execution).
+- **128 MB fast RDRAM bounds (`PS2_RAM_SIZE`)**: VCS maps no PS2 hardware registers below `PS2_IO_BASE` (`0x10000000`). Raising `g_ps2FastReadLimit` / `g_ps2FastWriteLimit` from `PS2_FAST_RAM_LIMIT` (32 MB) to `PS2_RAM_SIZE - 16u` (128 MB) when read/write watchpoints are inactive (`PS2X_FAST_RAM_32MB=1` restores 32 MB) removes slow-path checks across the `0x02000000..0x07FFFFFF` streaming and HD World arenas (`ps2_runtime.cpp`).
+
+## 12f. Native `CCollision::ProcessColModels` (`0x002B8ED0`) & VU0 rounding (`2026-11-26`)
+
+- **`0x002B8ED0` (`CCollision::ProcessColModels`):** replaced natively in `src/game/vcs_collision_native.{h,cpp}` (controlled by `VCS_NATIVE_COL=0`, verified against guest execution via `VCS_NATIVE_COL_VERIFY=1`). Calls local-register SSE VU0 collision helpers (`vuSphereTriangleTest`, `vuSphereTriangleHit`, `vuSegmentTriangleHit` in `src/game/vcs_vu0_native.cpp`) on unpacked `int16_t` triangle vertices and normals, eliminating R5900/VU0 context copies and VU0 program dispatch overhead.
+- **Cold normal-cache / pointer safety fallback:** falls back cleanly to guest `0x002B8ED0` only when a `CColModel` triangle list has `numTris != 0 && pNormals == 0` (cold LRU normal cache) or out-of-range pointers.
+- **VU0 microprogram MXCSR rounding (`RC = 3` vs `RC = 0`):** `PS2Runtime::executeVU0Microprogram` (`third_party/PS2Recomp/ps2xRuntime/src/lib/ps2_runtime.cpp:2171-2174`) runs VU0 microcode with **round-toward-zero** (`MXCSR RC = 3`, `(csr & ~0x6000u) | 0x6000u`), whereas EE code runs under host round-to-nearest-even (`RC = 0`). Matching that with `Vu0RoundGuard` around VU0 triangle tests while collecting sphere-hit distances and running `FPU_SUB_S` outside the guard (in EE rounding) eliminated `1..57 ULP` mismatches in `lineT` and achieved `0 diffs` across 65,536 verified calls (`[col-verify] checked=65536 diffs=0 fallbacks=18`).
+
+## 12g. Native RSL/RW submission & RenderWare object internals (Passo 2.1, `2026-11-26`)
+
+- **`clumpRender` (`FUN_002C0270`) `rpATOMICRENDER` gate:** bit `0x04` at `atomic + 0x02` (`rd8(rdram, atomic + 2u) & 4u`) gates the entire atomic draw including `dispatchAtomicCallback` (`beql $v0, $zero, label_2c02f0`); skipping only LTM updates while still invoking callbacks draws hidden/damaged/LOD vehicle/ped parts.
+- **`uvSet` (`FUN_00317D48`) & `kUvMtxInitFlag` (`0x00520F80`):** guest `FUN_00317D48` skips UV matrix upload when `envObj + 0x00`/`+0x04` already match `(uScale, vScale)`, initializing `kUvMtxInitFlag = 1` on first real update. Native `uvSetImpl` must check `kUvMtxInitFlag == 0` *before* writing `envObj + 0x00/0x04` (routed consistently via `invokeUvSetHook`), otherwise falling back to `FUN_00317D48` reads the freshly written values and leaves `0x00520F80 == 0` forever.
+- **`setupLights` (`FUN_001A73E0`):** when `!(flags & 8u)`, guest calls `resetLights` (`FUN_001A7038`); when `(flags & 8u)`, it conditionally calls `setLightAmbientGlobal` if `kAmbientEnableFlag != 0u` and *unconditionally* emits `setLightSpecGlobal` (`FUN_001CED88`) from `kOverrideAmbientRgb` (`0x004E5BB8`).
+- **Packet/state parity details (`FUN_003298D8`, `FUN_002F62B8`, VU0 `0x0032E440`):**
+  - `FUN_003298D8` upload-header BST (`0x006EE3F0` root, pool `*0x488760`, used `*0x4CD58C * 0x70`) and `renderSys` `0x1C/0x20` mutate during tag emission; parity snapshots must restore them before guest replay.
+  - `FUN_002F62B8` leaves unused mip slots (`>= 1 + MXL` from preceding `TEX1_1` `0x14`) uninitialized on stack when constructing GS `0x34..0x37` (`MIPTBP1/2`), and `drawModel` emits a `FLUSHE` (`0x10000000`) word in `vif2` before the GIF tag.
+  - `FUN_0032E440` (VU0 norm3 / directional light helper used in EE) runs under host round-to-nearest-even (RN), not VU0 RZ.
+- **`CheckpointDeferGuard` (`EeScheduler::checkpointDue`):** native C++ hooks calling bounded guest sub-calls (`FUN_003298D8`, `FUN_002F8710`, etc.) mid-packet must bracket those calls with `ps2PushCheckpointDefer()` / `ps2PopCheckpointDefer()`, preventing mid-packet `g_checkpointUnwind` aborts while retaining cycle accounting and interrupts.
+- **`GuestSpFrame` (`vcs_rsl_render_native.cpp`):** `entityRenderImpl` (`-0x20`), `clumpRenderImpl` (`-0x30`), `atomicRenderImpl` (`-0x1E0`), `stripRenderImpl` (`-0x60`), `texBindImpl` (`-0x10`), and `texApplyImpl` (`-0x60`) reserve their exact MIPS `$sp` frame depth across nested `vcs::rslworld` hooks (`callWrapped(..., 0u)`), preserving `sp < g_captureSp` in `vcs::rslworld::settleIm2D` so pending `Im2D 2FB690` captures do not terminate prematurely and split subsequent binds/models into extra `Item`s.
+
+## 12h. Native `CRenderer` / `CVisibilityPlugins` / world culling internals (Passo 2.2, `2026-11-26`)
+- **`vcs::renderer::install` (`src/game/vcs_renderer_native.{h,cpp}`):** installs 44 hooks covering `CRenderer`, `CVisibilityPlugins`, sphere/frustum/box culling, and world sector scanning (`VCS_NATIVE_RENDERER=0` disables; `VCS_NATIVE_RENDERER_VERIFY=1` runs dual execution and logs mismatches).
+- **World sector grid & scan (`0x0035E620` `scanWorldImpl`, `0x0035C310` `scanWorldWrapperImpl`):**
+  - Sector grid scale is **`1/80 m` (`0.0125f`, `0x3C4CCCCD`)** in `toSectorXY`, top-down box clip, and the `farClip > 300.0f` BigBuilding triangle scan (not `1/40 m` / `0.025f`).
+  - `idxA` selection reads camera `at.z` at `camMat + 0x28u` (`0x35e8b4`), not `up.z` (`+ 0x18u`).
+  - `scanWorldWrapperImpl` must restore caller saved registers (`$s0..$s7`, `$fp`) via `bak.restoreSavedOnly(ctx)` on fast-path return as well as fallback.
+- **`0x0035EFD8` `setupEntityVisibilityImpl`:**
+  - `camBase = 0x006F44D0`, `modeOff = rd8(camBase + 0x50) * 0x270`: the camera-target check at `0x35F2BC..0x35F300` runs only when `camType (camBase + modeOff + 0x70) == 0x10` and `vehPtr == 0u`, and reads the target entity pointer at `camBase + modeOff + 0xE4u` (`0x74($a2)` relative to `camBase + modeOff + 0x70u`).
+  - For `miType == 3u`, updates visibility byte only when `rVt != 0u`, and when `rVt == 0u` jumps straight to distance calculation with `s5_isVehicleOrType = 0`.
+
+## 12i. Cutscene `SET_CHAR_VISIBLE` bit 51 & `CClouds::Render` Moon (`2026-11-27`)
+- **`op_0200` (`0x00416630`) vs `CPed::Render` (`0x00201300`) / `CPlayerPed::Render` (`0x0023A2C8`):** `SET_CHAR_VISIBLE(ped, FALSE)` clears `entity + 0x48` bit 19 (`~(1ULL << 19)`) and sets bit 51 (`1ULL << 51`). Only `CPlayerPed::Render` checks bit 51 before reaching `CEntity::Render` (`0x003C3E58`); non-player `CPed::Render` does not, so hidden non-player `CPed` models (such as cutscene dummy `L19` in `ch_mart` `MAR_A3`) render if scanned. `vcs_script_fixes.cpp` (`pedRenderVisibilityFix`, toggle `VCS_CUTSCENE_VISIBILITY_FIX=0`) adds the bit-51 early return on `0x00201300`.
+- **`CClouds::Render` (`0x0018CE80`) Moon gate & Hor+ scaling (`vcs_display.cpp`, `VCS_MOON_FIX=0`):** calls `FUN_0039FED8` (`0x0018CF44`, return `0x0018CF4C`) before Moon setup, tests `fabsf(Hours*60 + Minutes + Seconds/60 - 180.0f) < 180.0f` (hiding the Moon from dusk until midnight), zeros alpha whenever `CloudCoverage` (`0x004CD2C8`) or `Foggyness` (`0x004CD14C`) hits `1.0f` (`weather=1, 2, 3, 5, 6`, plus `CWeather::Update` `0x3E3D10..0x3E3D64` checking `OldWeatherType` `0x004CD29E` twice and pinning `0x004CD14C = 1.0f` across the entire transition hour after `weather=3`), and sizes `RenderOneXLUSprite` (`0x003A03A8`, called at `0x0018D1AC`) from `CalcScreenCoors` (`0x0039FC48`) `outW` without correcting for Hor+ `aspectWidening()`. `drawFixedMoon` (matching unique return PCs `0x0018CF4C` / `0x0018D1AC` under `CheckpointDeferGuard` rather than a thread-local flag, immune to `EeScheduler::checkpointDue` unwinds) renders across `19:00..06:00` (peak `180 * (1 - 0.40*fog) * (1 - 0.35*rain) * (1 - 0.35*cloud)` across `20:30..05:00`) with `halfW = halfH * (640.0f / 448.0f) / ((4.0f / 3.0f) * aspectWidening())`.
+- **The Moon's size while driving (2026-12-24, the player's report):** three things changed it. (1) `RenderOneXLUSprite` (`0x003A03A8`) cuts each corner to a whole pixel of 640x448 (`Im2D` vertices are s16), so width and height moved by one, each on its own. (2) `CalcScreenCoors` (`0x0039FC48`) gives `448 / depth` along the camera's direction, so the disc grew towards the sides. (3) `CCam` `+0x1A8` from `TheCamera` (`0x006F4678`, per camera `0x270`) is `tan(35 deg) / tan(FOV / 2)`: a fast car's camera opens from 70 to 80 degrees, 0.84. Now its size comes from the distance (always 101.1), the factor only counts above 1 (scopes), and the packet `FUN_002FB690` has just written gets corners in sixteenths of a pixel. Driven down the avenue: width 62 to 106 pixels and 171 changes in 1,065 frames before, one size after. `VCS_TRACE_MOON=1` logs both. Stars and coronas still go through (1).
+
+## 12j. Double-buffered DMA packet buffer expansion (`0x00520F90` -> `2 x 2 MB`, `2026-11-28`)
+- **PS2 limit & PC overflow (`0x00520F90` / `FUN_00476770` / `FUN_00478628`):** the guest DMA packet object at `0x00520F90` allocates two alternating `0x000E6670` (`~921 KB`) halves inline starting at `+0x20` (`0x00520FB0` and `0x00607620`). Under 21:9 + `VCS_HD_RADIUS=3` + `VCS_VIEW_DISTANCE=1000` + `VCS_SECTOR_EXTEND=650` while driving at high speed (`194 km/h`), per-frame packet traffic hits `933..952 KB` (up to `1446 KB` under `VCS_RSL_ITEMS=0`), crossing guest cutoff thresholds (`FUN_00478628 <= 0x12BFF` / `<= 0x50` or high `FUN_00476770` usage) and causing massive single-frame sector/prop dropouts (`74–86` missing sectors in `[hdworld-drop]`).
+- **Expanded upper-RDRAM layout (`src/game/vcs_memory.{h,cpp}`, `VCS_PACKET_BUFFER_EXPAND=0` disables):** redirects `0x00520F90`'s two data halves to `0x07800000..0x07BFFFFF` (`kPacketBufferBase`, `kPacketHalfBytes = 0x00200000u`, `2 x 2 MB` between `kPacketHeapBase`/`kPacketHeapSize` at `0x07000000..0x077FFFFF` and `vcs_world_hd_coronas` at `0x07C00000`) via hooks on `0x00317C38u` (`beginPacketHalf`), `0x00272268u` (`kickPacketChain` when `$ra == 0x00317A44u`), `0x00476770u` (`packetUsedHook`, skipped if `VCS_TRACE_PACKETS` is set so `tracePacketUse` in `vcs_overrides.cpp` runs), and `0x00478628u` (`packetRoomHook`). `packetGuestUsed()` scales usage below the last `512 KB` (`0x00080000u`) and maps `1:1` (`0x000E6670 - avail`) inside the final `512 KB`; host packet walkers/builders (`vcs_rsl_render_native.cpp`, `vcs_rsl_native.cpp`, `vcs_rsl_world.cpp`, `vcs_world_hd.cpp`, `vcs_world_detail.cpp`, `vcs_renderer_native.cpp`, `rsl_trace.cpp`, `rsl_shadow.cpp`) use `activeHalfBounds`/`halfBoundsForAddr`/`inPacketBuffer`/`PS2_RAM_MASK` instead of `0x520FB0..0x6F1000` bounds and `0x01FFFFFFu` 32 MB masking. Note: `sectorHook` (`0x002409C8`) intentionally keeps `g_caching`/`g_materialCaching` open until `modelHook` (`0x002F7D58` calls `settleIm2D` before clearing `g_caching`) or the non-caching `0x00241168` fallback so neither tail bytes nor `EeScheduler` checkpoint unwinds corrupt cached sector DMA chains with `MARK`/`NEXT` tags.
+
+## 12k. `GameThread` Native Invariants & Frame Lead Pacing (`2026-11-30`)
+- **`PS2X_FRAME_LEAD` default (`0`) & `RenderWorker` contention:** in `ps2xRuntime/src/lib/ps2_runtime.cpp`, leaving `PS2X_FRAME_LEAD=1` enabled caused `waitNextFrame` to treat `gsHwFrameBuildNs() ~ 3 ms` as permanent `hasSlack` (`<= 75%` of `10 ms` at `100 fps`), waking `GameThread` early to overlap with `UploadFrame`/`RenderWorker` submission (`+0.88..+1.09 ms`). Default is now `0` (`=1` slack-checked / `=2` forced opt-in).
+- **`vu1v::fused` normalization invariant (`ps2_vu1_compiled.h`, `vcs_vu0_native.cpp`):** `vu1v::fused<0xFu, false>(c, a, b)` on clean operands returns a value already guaranteed to have exponent in `[1..254]` or exact signed zero (`+-0.0f`), so chaining `fused(acc, ...)` directly without intermediate `vu1v::operand(acc)` preserves bit-exact parity (`0 differed` across `4.68M` `0x0EB8` and `4.08M` `0x0CF8` verified calls).
+- **`sectorHook` / `drawableNow` (`vcs_world_hd.cpp`) & `resolveItems` (`vcs_rsl_world.cpp`):** `fromBuiltList(record)` is only inspected by `drawableNow` when a geometry/texture check fails (`why != nullptr`), and `table.arena.reserve(start + bytes)` before the `RefOp` assembly loop keeps `table.arena.data() + it.prefixAt` valid without `resize()`'s `o_memset` zero-fill; similarly `RpHAnim` node frame pointers in `vcs_anim::statesApart` cannot be assumed sorted (use stack cache `frames[128]` with unsliced fallback rather than `std::sort`).
+- **RSL world `skipPosOnReplay` vs external `vu[52].x` (`0xDE` vs `0xE9`) (`2026-12-13`, `vcs_hle_world.cpp` / `vcs_rsl_world.cpp`):** static world `REF` blocks record into `vcs::rslworld::g_recordings` without capturing external absolute VU1 qword `52.x` (`0xDE` = wholly inside frustum / skip clip test vs `0xE9` = partially outside / run `clipTest`), which the EE flips dynamically per-draw/per-frame. Recording a distant road slab or building while `52.x == 0xDE` set `WorldMesh::skipPosOnReplay = true` (`vcs_hle_world.cpp:3551-3553`), causing `vcs::rslworld::replay` to omit `pos` UNPACKs later when the player drove near and `52.x` flipped to `0xE9`; `drawNative`'s `clipTest` loop (`loadI(vu, posBase + i)`) then read stale VU1 data, computed `all != 0u`, and falsely culled visible Downtown roads (`-748.78, 88.84`) and Little Haiti buildings (`-977.95, 16.04`). Fixed (`VCS_RSL_SAFE_SKIP_UNPACK=0` reverts to old behavior; `VCS_RSL_SKIP_UNPACK=0` disables all unpack skipping) by never setting `skipPosOnReplay` when `safeSkip` is enabled, restoring skipped unpacks via `flushMeshFallback()` before `vcsclip::clipWorld` or `drawNative`'s VU-memory fallback, and preventing `annotateSkippableUnpacks` from skipping any UV/color range that overlaps `pos - 1` (header) or `[pos, pos + max(count, 6))`.
+
+## 12l. Boot, loading screens, save-load message loops & `DelayThread` polls (`2026-12-14`, Task 3.2)
+- **No spinning priority-127 idle thread in VCS (`SLUS-21590`, verified by scanning all callers of `CreateThread` `0x004674A0` in `generated/ee/`):** the only `CreateThread` call sites are MPEG playback (`FUN_0040DD30` at `0x40DEDC` / `0x40DF38`, skipped when `VCS_SKIP_MOVIES=1`) and the SIF RPC server thread (`FUN_00450A40` at `0x450A8C`, entry `0x004509D8`, priority `0x68`, which blocks inside `sceSifRpcLoop` `0x0046B328`).
+- **Synchronous boot loading bar (`FUN_0021DF88`, `FUN_003B9B60` `CGame::Initialise`, `FUN_0021E170` `LoadingScreen`):** `FUN_0021C928` (`main`) -> `FUN_0021C5E8` -> `FUN_0021CA70` (movies) -> `FUN_0021CAD0(0)` (2 legal splash frames via `0x21E170`) -> `FUN_003B9AE0` -> `FUN_0021ED88` (`TheGame`) -> `FUN_003B9B60` (`CGame::Initialise`, resets progress float `*0x486E04` in `FUN_0021DF88` and invokes `FUN_0021E170` synchronously 14 times across init milestones) -> main frame loop `FUN_0021E950` (`0x21EE38`). Unlike San Andreas, VCS has no timed 36 s loading render thread.
+- **Fixed-frame save-load / new-game splash loops (`FUN_003BA478` -> `FUN_003B6918`):** all five call sites of `FUN_003B6918(frontend, msg, 1)` (draws centered text + `FUN_0021DAD8(1)` -> `WaitVBlank`) live inside `FUN_003BA478` (`ReInitGameObjectVariables` / auto-load / Load Game):
+  - `0x003BA5D8` (`$s0 = 39..0`, 40 frames: "Loading...") and `0x003BA618` (`$s0 = 39..0`, 40 frames: "Starting New Game...");
+  - `0x003BA6F8` (`$s0 = 69..0`, 70 frames: "Load Successful!");
+  - `0x003BA788` / `0x003BA840` (`$s0 = 69..0`, 70 frames: save-load error messages, intentionally kept full duration).
+  Because `FUN_003B6918` saves/restores `$s0` (`0x40($sp)`), `src/game/vcs_loading.cpp` (`VCS_LOADSCREEN=0` disables) uses a Rule 2 before-only hook setting `$s0 = -1` on the three normal loops so 1 full frame renders cleanly (preserving lazy GXT init at `0x48A2A0`) and the loop exits immediately on return, saving 108 frames (~4.16 s wall time on Fort Baxter cold boot).
+- **`DelayThread(1000)` poll call sites (`FUN_00468318` = `CreateSema` + `SetAlarm` + `WaitSema` + `DeleteSema`):** `0x00241208` (`FUN_002411D0` stream wait), `0x002A63F8`/`0x002A6408` (`FUN_002A6330` sound init wait), `0x002207F8` (`FUN_00220778` sync read wait), `0x00221398` (`FUN_00221368` async wait), and `0x00221508` (`FUN_002214B8` stream channel wait). Under `VCS_IDLE=1` (default; `0` original, `2` deadline-jump), `vcs_loading.cpp` executes `EeScheduler::idleStep(mode == 1, min(usec, 1000))` directly and returns `KE_OK`.
+
+## 12m. `CEntity` / `CPhysical`, `CSector`, `CPopulation::AddPed` & RSL object lifecycle (`2026-12-14`, Task 3.3)
+- **`CEntity` & `CPhysical` layout (verified from `FUN_0018F8F8`, `FUN_00346D08`, `FUN_00347348`, `FUN_00347D20`, `FUN_003562C0`, `FUN_003C2B88`):**
+  - `+0x00..+0x3F`: embedded `CMatrix` (`right +0x00`, `forward +0x10`, `up +0x20`, `pos +0x30`); `+0x40`: optional external `RslMatrix *` (`rwObj->node + 0x10`); `+0x48`: `uint64_t` flags (`m_nType = (flags >> 1) & 7`: `1=building, 2=vehicle, 3=ped, 4=object, 5=dummy`; bit `0x00800000` = `bIsBIGBuilding`); `+0x50`: `RslObject *m_pRwObject`; `+0x54`: `uint16_t m_nScanCode`; `+0x56`: `int16_t m_nModelIndex`; **`+0x5C`: `vtable *`** (NOT `+0x00` like SA; `+0x08` = `Add()`, `+0x2C` = `GetBoundRect()`).
+  - `CPhysical` velocities & lists: `+0x70`: `m_vecTurnSpeed`, `+0x80`: `m_vecFrictionMoveSpeed`, `+0x90`: `m_vecFrictionTurnSpeed`, `+0xD0`: `m_fMass`, `+0xE4`: `CEntryInfoNode *m_pEntryInfoList` (`0x14` bytes: `{+0x00 listPtr, +0x04 ptrNode, +0x08 sector, +0x0C prev, +0x10 next}`), `+0xE8`: `CPtrNodeDoubleLink *m_pMovingListNode`, **`+0x140`**: `m_vecMoveSpeed` (clamped `[-4, 4]` in `ApplyMoveForce` `0x00347D20`; kinematic `CObject`s such as the 12 Ferris Wheel carriages briefly receive large 1-frame placement speeds on spawn).
+- **World pointer lists (`FUN_001943B8`, `FUN_0018F8F8`, `FUN_00243350`, `FUN_00347348`, `FUN_00347C28`, `FUN_0035FAE8`):**
+  - **`CPtrNodeDoubleLink` (`0x0C` bytes, `FUN_0010B548(0xC)`):** `{ +0x00 item, +0x04 prev, +0x08 next }` (`next` is `+0x08`, unlike SA's `+0x04`).
+  - `*0x00486464` -> `CWorld::ms_aSectors`: `50 x 50 = 2500` `CSector` structs, stride `0x38` (all 14 `CPtrNodeDoubleLink` list heads at `+0x00..+0x34`, including `+0x04` `m_buildingsOverlap` verified in `FUN_001944B8` -> `FUN_001946B8`).
+  - `*0x0048646C` -> `CWorld::ms_bigBuildingsList[4]` (**4** level lists, verified in `FUN_00243350` at `0x24347C: slti $v0, $a0, 0x4` — NOT 8).
+  - `0x004E4AA0`: `CWorld::ms_listMovingEntityPtrs` (direct `CPtrList` head).
+  - Key entry points: `0x0018F8F8` (`CWorld::Add`), `0x0018FA50` (`CWorld::Remove`), `0x001933C0` (`CWorld::Process`), `0x00347348` (`CPhysical::Add`), `0x00347660` (`CPhysical::Remove`), `0x00347740` (`CPhysical::Move`), `0x0034A220` (`CPhysical::CheckCollision`), `0x0034A2B8` (`CPhysical::CheckCollision_SimpleCar`).
+- **`CPopulation::AddPed` (`0x002B2908`, `pedType $a0, modelId $a1, CVector *pos $a2, bool $a3`):** `$a1` is the model only for the types whose class takes one (4, 5, 7-15, 18, 20); for a policeman (6) it is the **cop type 0-6** and types 16 / 17 ignore it (9h, "A policeman without a model"). The switch covers `pedType in [4, 20]` (default returns `0` cleanly via `0x2B2FD8`); `modelId == 0` is **valid** (`FUN_002D85C8` substitutes the player model), while `modelId < 0` or `>= *(0x004CD10C)` or invalid `pos` pointer (`$a2`) would fault.
+- **RSL `RslNode` & `RslObject` lifecycle (no global `_rwFrameSyncDirty` list or `ms_rwObjectInstances` LRU in VCS):**
+  - `RslNode` (`0x9C` bytes): `+0x03` dirty flags (`bit 0` root subtree dirty, `bit 1` LTM dirty), `+0x04 parent`, `+0x10..+0x4F modelling`, `+0x50..+0x8F ltm`, `+0x90 child`, `+0x94 sibling`, `+0x98 root`. Sync entries: `0x001B50B0` (`RslNodeGetLtm`) -> `0x001B5040` (`RslNodeSyncRoot`) -> `0x001B4FB8` (`RslNodeSyncRecursive`, natively accelerated by `rwFrameUpdateNative` unless `VCS_NATIVE_RWFRAME=0`).
+  - `RslObject` (`entity + 0x50`) handoff (`CObject::CObject(CDummyObject*)` `0x00102BA8`): `0x003C2B88` (`AttachToRwObject`), `0x003C2CA8` (`DetachFromRwObject`), `0x003C2D98` (`CEntity::DeleteRwObject`), `0x0022C8C8` (`CObject::DeleteRwObject`), `0x0039FAE8` (`RslElementDestroy`), `0x002C0178` (`RslElementGroupDestroy`). Guarded by `src/game/vcs_physguard.{h,cpp}`, `src/game/vcs_spawnguard.{h,cpp}`, and `src/game/vcs_rwcheck.{h,cpp}` (all strictly Rule 2 before-only).
+
+## 12n. Long-session `float32` clock math & `CTimeCycle` layout (`2026-12-14`, Task 3.4)
+- **Camera vs spline `CTimer::m_snTimeInMilliseconds` (`0x004CD104`) arithmetic:**
+  - Unlike San Andreas, VCS's `CCamera::Process` (`0x00378DD8`: `0x379458`, `0x37AC60`) and `CamShake` (`0x00376988`, `0x00376A28`) already perform exact 32-bit unsigned integer subtraction `subu (now - start)` before `cvt.s.w`, so camera blends/shakes do not quantize at high save uptime.
+  - The functions that DO convert `now` and `startTime` to `float32` before subtracting (losing 1 ms precision above `2^24 ms` ~ 4.66 h) are the three pure-leaf scripted spline/path interpolator helpers (object fields: `+0x70` `int32_t startTime`, `+0x74` `int32_t duration`, `+0x84` `float length`, `+0x88` `float speed`, `+0x90` `float progress`):
+    - `0x0047FC60` (`FUN_0047FC60(obj)` -> `$f0`): `(float(now) - float(startTime)) / float(duration)`.
+    - `0x002D1D90` (`FUN_002D1D90(obj)`): `obj->startTime = int(float(now) - float(duration) * obj->progress)`.
+    - `0x002D1230` (`FUN_002D1230(obj, newSpeed)`): clamps `speed = max(0.01f, newSpeed)`, recomputes `duration = int((length / speed) * 1000.0f)` and `startTime = int(float(now) - t * float(newDuration))`.
+    - Inline float32 progress call sites feeding `0x002D16A8` (`FUN_002D16A8(obj, float t, ...)`): `$ra = 0x00433A78` (`FUN_00433918` @ `0x433A70`), `$ra = 0x00431768` (`FUN_00430290` @ `0x431760`), and `$ra = 0x00431C50` (`FUN_00430290` @ `0x431C48`) recompute `$f12 = (float(now) - float(obj+0x70)) / float(obj+0x74)` inline (excluding `0x001545F8` in `FUN_001544E8` which passes a loop float); `FUN_00433918:151-174` also checks segment end via `float(start + dur) <= float(now)` (at most +/-16 ms completion edge shift at 124 h).
+  - Handled by `src/game/vcs_timing_scriptcam.{h,cpp}` (`VCS_SCRIPTCAM60=0` disables; control command `scriptcam [0|1|reset]`) via strictly Rule 2 pure-leaf full replacements (`0x47FC60`, `0x2D1D90`, `0x2D1230`) plus a before-only `$f12` override on `0x2D16A8` gated to those 3 return addresses, using `int64_t`/`double` ONLY when `now >= 2^24 ms` (or `|startTime| >= 2^24`), leaving `< 4.66 h` runs bit-identical to original guest FPU execution.
+- **`CTimeCycle` current colour set (`*0x00486838`, verified from `FUN_001CCEC0`, `FUN_001CCF20`, `FUN_003BA8D8`):**
+  - Called from `CGame::Process` (`0x003BA8D8`) at `0x003BAC10: jal 0x001CCEC0` (`CTimeCycle::Update(*0x00486838)`), immediately followed by `0x003BAC18: jal 0x0040CE30` (`$ra = 0x003BAC20`).
+  - `0x001CCEC0` skips `0x001CCF20` unless `0 < *(float*)(tc + 0x3378) < 1` (interior blend: every frame) or `(*(0x004CD124) & 0xF) == 0` (`CTimer::m_FrameCounter`: every 16 frames).
+  - Exact statically verified current-colour-set fields inside `*0x00486838` (`+0x3280..+0x3364`):
+    - **30 `float`s:** `+0x3280..+0x32B8` (15 ambient/directional RGBs), `+0x32F8..+0x3300` (sun/sprite sizes & brightness), `+0x330C`, `+0x3310`, `+0x331C` (farClip, fogStart, ground light), `+0x3344..+0x3364` (9 water/blur/radiosity floats).
+    - **26 `int32_t`s:** `+0x32BC..+0x32D0` (SkyTop/SkyBottom RGB via `cvt.w.s + swc1`), `+0x32D4..+0x32DC` (FogColour RGB via `sw`: `(SkyTop + 2*SkyBottom)/3`), `+0x32E0..+0x32F4` (SunCore/SunCorona RGB), `+0x3314..+0x3318`, `+0x3320..+0x3340` (LowClouds / FluffyCloudsTop / FluffyCloudsBottom RGB).
+    - **3 `int16_t`s:** `+0x3304`, `+0x3306`, `+0x3308` (ShadowStrength / LightShadowStrength / PoleShadowStrength; `+0x330A` is 2-byte padding).
+    - **State fields left untouched:** `+0x3368` (`m_CurrentStoredValue`), `+0x336C`, `+0x3370`, `+0x3374`, `+0x3378` (`m_ExtraColourInter`).
+  - Handled by `src/game/vcs_timecyc.{h,cpp}` (`VCS_TIMECYC_HYST=0` disables; control command `timecyc [0|1|reset]`) using two strictly Rule 2 before-only hooks (`0x001CCF20` sets per-frame recalc flag; `0x0040CE30` gated on `$ra == 0x003BAC20` applies `TimeCycleHysteresis`).
+
+### 12i. The road graph, and the GPS route over it (2026-12-24)
+
+`src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the
+water nodes were found by olaftnt (gothamor/gta-vcs-recomp, PR 183); the lanes were read here from a dump of the running game.
+
+- `ThePaths` = `*0x00487490`, all in memory at once: `+0x00` the nodes, `+0x04` the roads' lanes, `+0x08` the lanes' index per
+  link, `+0x0C` nodes in all (8387), `+0x10` car nodes (3079, the first ones; the rest are the peds'), `+0x7BA0` the links.
+- Node, 10 bytes: s16 x, y (1/8 m), s8 z (whole metres; below 0: z - 100), u8 width, s16 first link, u16 flags. Flags: 0-3 links,
+  0x10 dead end, 0x20 switched off for traffic, 0x40 between the islands, 0x100 water (boats), 0x200 small boats (`FUN_00268880`,
+  the nearest node, filters by 0x20 / 0x40 / 0x100 / 0x200; the names are VC's).
+- Link: u16, `& 0x3FFF` the other node. The u16 at the same index in `+0x08` names the road, one per pair of nodes (3177 for 6354
+  links): 4 bytes, u16 `& 0x3FFF` one of its two nodes, u8 lanes. Bits 0-2 are the lanes **towards** that node, 3-5 the lanes away
+  from it, 0 on one side = one way (570 roads). Checked: all 6354 links' roads name one of their own two nodes; and with this
+  reading the opposite carriageway is on the left in 30 of 30 pairs, with the other in none.
+- The way starts and ends on the nearest piece of road (heights count tenfold past 2 m: roads run over each other), at the end on
+  any road up to 22 m farther (an avenue's other side). Against the traffic costs 8 x the length, a switched-off road 1.4 x.
+- Radar: `FUN_00113418` draws the marks, for the HUD and for the game's pause map (`+0x1AD9` set); `FUN_00114C98` world to radar
+  (middle `0x4D3E68`, sine / cosine `0x4D3E70` / `74`, range `+0x1AC8`), `FUN_00114758` radar to the screen. The line goes out
+  before it, by `drawHudStrips` (`vcs_hud.cpp`): `RwIm2D` takes whole pixels, so the packet's places are rewritten in sixteenths, as
+  the Moon's (6f). An Im2D triangle *list* whose count divides by 6 goes out as quads (`FUN_002FB9D0`): strips are used.
+- The player's vehicle is the ped's `+0x480`; `0x4E4914` is the remote-controlled one.
+- Not known: whether a bridge the story still keeps shut is marked in the graph; the route may lead over it.
+
+Check: `tools/gps_check.py`.
+
+### The radar's map and blips in sixteenths of a pixel (2026-12-26, the player's report: the minimap trembles by small pixels)
+
+- `FUN_001178F8` draws the map: the scissor, then up to four tiles (`FUN_001171A8(radar, column, row)`). A tile's four corners are
+  floats at `sp + 0x80`, cut to sixteenths by the game itself; `FUN_003E0720` then writes them as Im2D vertices, whole pixels of
+  640x448, each corner cut on its own (return address `0x117620`). So the tiles stepped a PS2 pixel at a time and changed shape while
+  the map turned and slid - the Moon's fault (6f).
+- The blips (`FUN_001112C0`, `FUN_00111C30`, the player's arrow `FUN_00116E08`) are CSprite2d draws: `FUN_003E0198(rect, colours,
+  scale)` or `FUN_003E0368(four corners in f12..f19)` write the vertices, then Im2D is called with the return addresses `0x3E0018`,
+  `0x3DFF64`, `0x3E0094` or `0x3E0164`. The caller's own return address, at `sp + 8`, is in CRadar's code (`0x110000..0x118000`) for a
+  blip and not for the radar's disc, which stands still and keeps its whole pixels.
+- `vcs_hud.cpp` keeps the floats (`radarCorners`, compared with the vertices first) and rewrites the packet Im2D has just written
+  (`placeExact`). Q carries the mark and the anchor (`kGSHwExactMark` in gs_hw.h), as S and T are the map's texture coordinates.
+- Measured by `tools/radar_check.py` over a drive (3,044 frames): a map corner's step was up to 0.94 PS2 pixels away from the one the
+  game asked for (RMS 0.30), now 0; a blip's up to 1.00 (RMS 0.09), now 0.06 at most (the rounding to a sixteenth).
+  The renderer's own count over such a drive: 16,000 draws, 95,657 corners between whole pixels, none moved back.
 
 ## 13. Open questions / next research targets
 

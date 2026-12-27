@@ -30,9 +30,13 @@
 // The frame loop (uppies'): sleep in the OS until input, a wake from a tool's output, a timer or an animation wants
 // a frame; then wait until the display can take one, read input, build the UI, one draw, present. An idle window
 // uses no CPU or GPU.
+#include "core/i18n.h"
 #include "core/png.h"
 #include "model/disc_check.h"
 #include "model/hardware.h"
+#include "model/saves_formats.h"
+#include "model/saves_native.h"
+#include "model/tasklog.h"
 #include "model/scskiller.h"
 #include "model/sound.h"
 #include "model/system.h"
@@ -48,6 +52,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -241,18 +246,42 @@ namespace
                         << "custom.keep_me=42\n";
                 }
                 GameConfig cfg;
+                check(cfg.displayRenderer ==
+#ifdef _WIN32
+                          1
+#else
+                          2
+#endif
+                      && cfg.enhanceButtonPrompts == 1 && cfg.mouseFreeAim == 1 &&
+                          cfg.mouseCarSensitivity == 100 && cfg.mouseCarReturn == 15,
+                      "GameConfig: D3D12 (Windows) / Vulkan (Linux), Auto prompts, and PC mouse defaults");
                 const bool loaded = cfg.loadIni(tmpIni);
                 cfg.displayScale = 4;
                 cfg.worldHdRadius = 2;
+                cfg.displayWindow = 0; // Borderless Fullscreen -> writes display.window=1
+                cfg.mouseCarSensitivity = 150;
+                cfg.mouseCarReturn = -1;
                 const bool saved = cfg.saveIni(tmpIni);
                 GameConfig cfg2;
                 cfg2.loadIni(tmpIni);
                 std::ifstream checkIn(tmpIni);
                 const std::string iniContent((std::istreambuf_iterator<char>(checkIn)), {});
                 check(loaded && saved && cfg2.displayScale == 4 && cfg2.worldHdRadius == 2 &&
+                          cfg2.displayWindow == 0 && cfg2.mouseCarSensitivity == 150 && cfg2.mouseCarReturn == -1 &&
+                          cfg2.displayRenderer == cfg.displayRenderer &&
+                          iniContent.find("display.window=1") != std::string::npos &&
                           iniContent.find("iso=D:\\Games\\VCS.iso") != std::string::npos &&
                           iniContent.find("custom.keep_me=42") != std::string::npos,
                       "GameConfig: vcs.ini load/save roundtrip preserves unknown keys");
+                GameConfig winDef;
+                check(winDef.displayWindow == 1, "GameConfig: default displayWindow is Windowed (1)");
+#ifdef _WIN32
+                check(iniContent.find("display.renderer=3") != std::string::npos,
+                      "GameConfig: Windows D3D12 writes rhi::Backend::D3D12 (3) to vcs.ini");
+#else
+                check(iniContent.find("display.renderer=1") != std::string::npos,
+                      "GameConfig: Linux Vulkan writes rhi::Backend::Vulkan (1) to vcs.ini");
+#endif
 
                 // the launcher's old key names (before 2026-11-17) come in, the game's go out
                 {
@@ -287,16 +316,51 @@ namespace
                           hasSub("enhance.subtitle_background=50") && hasSub("enhance.subtitle_colour=0"),
                       "GameConfig: the subtitle options and the prompt icon style round trip, the colour at the game's default");
 
+                {
+                    std::ofstream out(tmpIni, std::ios::binary | std::ios::trunc);
+                    out << "graphics.rain_droplets=1\ngraphics.stochastic=1\n";
+                }
+                GameConfig fx;
+                fx.loadIni(tmpIni);
+                fx.saveIni(tmpIni);
+                std::ifstream fxIn(tmpIni);
+                const std::string fxText((std::istreambuf_iterator<char>(fxIn)), {});
+                check(fx.graphicsRainDroplets == 1 && fxText.find("graphics.rain_droplets=1") != std::string::npos &&
+                          fx.graphicsStochastic == 1 && fxText.find("graphics.stochastic=1") != std::string::npos,
+                      "GameConfig: Rain droplets and Stochastic texturing round trip cleanly");
+                fx.applyPreset(GraphicsPreset::OriginalPS2);
+                check(fx.graphicsRainDroplets == 0 && fx.graphicsStochastic == 0,
+                      "GameConfig: OriginalPS2 preset disables rain droplets and stochastic texturing");
+
                 const fs::path modGood = tmpDir / "mod_good";
+                const fs::path modPsp = tmpDir / "mod_psp";
+                const fs::path modPt = tmpDir / "PT-BR (VCS.rec)";
                 const fs::path modBad = tmpDir / "mod_bad";
                 fs::create_directories(modGood, ec);
+                fs::create_directories(modPsp, ec);
+                fs::create_directories(modPt, ec);
                 fs::create_directories(modBad, ec);
                 std::ofstream(modGood / "vice_radar.png", std::ios::binary) << "png";
+                std::ofstream(modPsp / "MASTER.PSP", std::ios::binary) << "psp";
+                std::ofstream(modPt / "ENGLISH.GXT", std::ios::binary) << "gxt";
                 std::ofstream(modBad / "sa_hook.asi", std::ios::binary) << "asi";
                 const ModEntry eGood = GameConfig::classifyModFolder(modGood);
+                const ModEntry ePsp = GameConfig::classifyModFolder(modPsp);
                 const ModEntry eBad = GameConfig::classifyModFolder(modBad);
-                check(eGood.compat == ModCompat::Compatible && eBad.compat == ModCompat::Incompatible,
-                      "GameConfig: mod compatibility classifier (.png compatible, .asi incompatible)");
+                check(eGood.compat == ModCompat::Compatible && ePsp.compat == ModCompat::Compatible &&
+                          eBad.compat == ModCompat::Incompatible,
+                      "GameConfig: mod compatibility classifier (.png/.psp compatible, .asi incompatible)");
+                GameConfig scanCfg;
+                fs::create_directories(tmpDir / "modloader", ec);
+                fs::rename(modPt, tmpDir / "modloader" / "PT-BR (VCS.rec)", ec);
+                const fs::path customBuild = tmpDir / "custom-build";
+                fs::create_directories(customBuild / "modloader", ec);
+                std::error_code eqEc;
+                check(fs::equivalent(GameConfig::modloaderDir(tmpDir, customBuild), tmpDir / "modloader", eqEc),
+                      "GameConfig: modloaderDir prefers root/modloader over custom build/modloader");
+                scanCfg.scanMods(tmpDir, customBuild);
+                check(!scanCfg.modEnabledByKey(App::kPtBrModKey, true),
+                      "GameConfig: PT-BR (VCS.rec) defaults off until chosen by user/launcher");
 
                 const uint32_t appId = GameConfig::steamAppId("\"D:\\VCSLauncher.exe\"", "Grand Theft Auto: Vice City Stories");
                 const std::vector<uint8_t> vdf1 = GameConfig::upsertShortcutsVdf(
@@ -305,6 +369,72 @@ namespace
                     vdf1, appId, "Grand Theft Auto: Vice City Stories", "\"D:\\VCSLauncher.exe\"", "\"D:\\\"", "D:\\icone.png");
                 check((appId & 0x80000000u) != 0 && vdf1.size() > 40 && vdf1 == vdf2,
                       "GameConfig: Steam AppID CRC32 and shortcuts.vdf idempotent upsert");
+
+                // Task 5.6: PS2 save formats (.psu & 8 MB .ps2) + VCS BASLUS-21590GTA40001 .ps2x-order check.
+                {
+                    using namespace launcher::savesnative;
+                    std::vector<uint8_t> slotData(kVcsSlotSize, 0);
+                    std::memcpy(slotData.data(), "SIMP", 4);
+                    const std::vector<formats::Item> items = {
+                        {"icon.sys", std::vector<uint8_t>(kVcsIconSysSize, 0x11)},
+                        {"vcsicon.ico", std::vector<uint8_t>(512, 0x22)},
+                        {kSaveFolder, std::vector<uint8_t>(256, 0x33)},
+                        {"1 Soldier", slotData},
+                    };
+                    std::vector<uint8_t> psuBytes, ps2Bytes;
+                    std::string why, parsedFolder;
+                    std::vector<formats::Item> parsedItems;
+                    const bool psuOk = formats::buildPsu(kSaveFolder, items, "20261215120000", psuBytes, why) &&
+                                       formats::parsePsu(psuBytes, parsedFolder, parsedItems, why) &&
+                                       parsedFolder == kSaveFolder && parsedItems.size() == 4u &&
+                                       isValidVcsSlotData(parsedItems[3].data);
+                    check(psuOk, "saves_formats: .psu build/parse round-trip (VCS BASLUS-21590GTA40001)");
+
+                    parsedFolder.clear();
+                    parsedItems.clear();
+                    const bool ps2Ok = formats::buildCardImage(kSaveFolder, items, "20261215120000", ps2Bytes, why) &&
+                                       ps2Bytes.size() == formats::kCardBytes &&
+                                       formats::parseCardImage(ps2Bytes, kSaveFolder, parsedFolder, parsedItems, why) &&
+                                       parsedFolder == kSaveFolder && parsedItems.size() == 4u &&
+                                       isValidVcsSlotData(parsedItems[3].data);
+                    check(ps2Ok, "saves_formats: 8 MB .ps2 memory card image build/parse round-trip");
+
+                    const fs::path testData = tmpDir / "saves_test";
+                    const fs::path psuFile = tmpDir / "test_vcs.psu";
+                    {
+                        std::ofstream out(psuFile, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char *>(psuBytes.data()), static_cast<std::streamsize>(psuBytes.size()));
+                    }
+                    const auto imp = launcher::savesnative::run(testData, {"import", psuFile.string()});
+                    std::ifstream ordIn(testData / "mc0" / kSaveFolder / ".ps2x-order");
+                    std::vector<std::string> ordLines;
+                    for (std::string l; std::getline(ordIn, l);)
+                        ordLines.push_back(l);
+                    const bool orderOk = imp.code == 0 && ordLines.size() == 4u && ordLines[0] == "icon.sys" &&
+                                         ordLines[1] == "vcsicon.ico" && ordLines[2] == kSaveFolder &&
+                                         ordLines[3] == "1 Soldier";
+                    check(orderOk, "saves_native: VCS import preserves strict .ps2x-order header sequence");
+                }
+
+                // Task 6.3: i18n, tasklog, and OS language checks.
+                {
+                    i18n::init("pt-BR", "", "en-US");
+                    const bool ptOk = i18n::current() == "pt-BR" && tr("Play") == "Jogar" &&
+                                      trn("{0} file", "{0} files", 2) == "2 arquivos";
+                    i18n::select("en", "en-US");
+                    const bool enOk = i18n::current() == "en" && tr("Play") == "Play";
+                    check(ptOk && enOk, "i18n: built-in EN & PT-BR translation + plural formatting");
+
+                    const fs::path logDir = tmpDir / "tasklogs";
+                    launcher::tasklog::Log tl;
+                    const bool opened = tl.open(logDir, "build", "Build", "python tools/build.py", {}, "VCS test");
+                    tl.line("step 1 ok");
+                    tl.end(0, 1.25, "ok");
+                    const auto listed = launcher::tasklog::list(logDir);
+                    const bool tlOk = opened && listed.size() == 1u && listed[0].kind == "build" && listed[0].result == "ok";
+                    check(tlOk, "tasklog: open/write/end/list round-trip");
+                    check(!launcher::systemLanguage().empty(), "system: systemLanguage() returns non-empty locale");
+                }
 
                 fs::remove_all(tmpDir, ec);
             }
@@ -327,6 +457,7 @@ namespace
         int frames = 0;
         int width = 1100, height = 700;
         float scale = 1;
+        bool hits = false; // [vcs][sa] --hits: dump interactive hit-boxes for UI audits
     };
 
     constexpr int kWidth = 1100, kHeight = 700, kMinWidth = 920, kMinHeight = 600;
@@ -407,6 +538,13 @@ namespace
         render::beginFrame(float(platform::window.width), float(platform::window.height));
         ui::beginFrame(std::min(float(dt), kMaxFrameDt), wall);
         screens::frame(*L.app);
+        if (ui::state.relayout)
+        {
+            ui::state.relayout = false;
+            render::beginFrame(float(platform::window.width), float(platform::window.height));
+            ui::beginFrame(0.0f, wall);
+            screens::frame(*L.app);
+        }
         if (L.stats)
             drawStats();
         ui::endFrame();
@@ -523,6 +661,7 @@ namespace
             options.screen = shots->screen;
             options.demo = shots->demo;
             options.clock = shots->clock;
+            ui::state.recordHits = shots->hits;
         }
         ui::state.wall = shots ? 0 : platform::now();
         screens::init(app, options);
@@ -578,6 +717,13 @@ namespace
                 if (shots->frames == 0 && (periodic || actionDone))
                 {
                     saveShot(shots->every > 0 && !actionDone ? numbered(shots->path, shotIndex++) : shots->path);
+                    if (shots->hits)
+                    {
+                        for (const auto &hb : ui::state.hits)
+                            std::printf("hit: id=%llu x=%.1f y=%.1f w=%.1f h=%.1f layer=%d enabled=%d focusable=%d\n",
+                                        static_cast<unsigned long long>(hb.id), hb.rect.x, hb.rect.y, hb.rect.w, hb.rect.h,
+                                        hb.layer, hb.enabled ? 1 : 0, hb.focusable ? 1 : 0);
+                    }
                     lastShot = now;
                     if (actionDone)
                         break;
@@ -727,6 +873,7 @@ int launcherMain(const std::vector<std::string> &argsIn)
             shots.scale = std::max(0.5f, float(std::atof(v.c_str())));
         if (const std::string v = argValue(args, "--size"); !v.empty())
             std::sscanf(v.c_str(), "%dx%d", &shots.width, &shots.height);
+        shots.hits = hasArg(args, "--hits");
         return gui(&shots, false);
     }
     if (hasArg(args, "--hidden"))

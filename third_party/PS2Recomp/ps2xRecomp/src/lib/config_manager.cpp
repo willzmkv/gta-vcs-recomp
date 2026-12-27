@@ -61,6 +61,22 @@ namespace ps2recomp
                 }
             }
             config.outputWorkerThreads = static_cast<uint32_t>(clampedOutputWorkers);
+            // [gta-recomp][sa] register_functions.cpp in parts (0: by size, 1: one file, N: N parts)
+            const int64_t configuredRegisterSplit =
+                toml::find_or<int64_t>(general, "register_split", config.registerSplit);
+            const int64_t clampedRegisterSplit = std::clamp<int64_t>(configuredRegisterSplit, 0, 256);
+            if (configuredRegisterSplit != clampedRegisterSplit && m_reporter)
+            {
+                std::ostringstream msg;
+                msg << "register_split value " << configuredRegisterSplit
+                    << " is out of range; clamped to " << clampedRegisterSplit << ".";
+                m_reporter->warning("config", msg.str());
+            }
+            config.registerSplit = static_cast<uint32_t>(clampedRegisterSplit);
+            // [gta-recomp] Local register cache + loop checkpoint throttling
+            config.localRegCache = toml::find_or<bool>(general, "local_reg_cache", config.localRegCache);
+            const int64_t configuredLoopChk = toml::find_or<int64_t>(general, "loop_checkpoint_interval", config.loopCheckpointInterval);
+            config.loopCheckpointInterval = static_cast<uint32_t>(std::clamp<int64_t>(configuredLoopChk, 0, 1024));
             config.patchSyscalls = toml::find_or<bool>(general, "patch_syscalls", config.patchSyscalls);
             config.patchCop0 = toml::find_or<bool>(general, "patch_cop0", config.patchCop0);
             config.patchCache = toml::find_or<bool>(general, "patch_cache", config.patchCache);
@@ -292,6 +308,10 @@ namespace ps2recomp
         general["single_file_output"] = config.singleFileOutput;
         general["low_memory_mode"] = config.lowMemoryMode;
         general["output_worker_threads"] = static_cast<int64_t>(config.outputWorkerThreads);
+        // [gta-recomp][sa] Split function table setting
+        general["register_split"] = static_cast<int64_t>(config.registerSplit);
+        general["local_reg_cache"] = config.localRegCache;
+        general["loop_checkpoint_interval"] = static_cast<int64_t>(config.loopCheckpointInterval);
         general["patch_syscalls"] = config.patchSyscalls;
         general["patch_cop0"] = config.patchCop0;
         general["patch_cache"] = config.patchCache;

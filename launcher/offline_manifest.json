@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "windowsToolchainDefault": "mingw",
+  "depsDir": "deps",
+  "dependencies": [
+    {
+      "name": "elfio",
+      "repo": "https://github.com/serge1/ELFIO.git",
+      "tag": "Release_3.12"
+    },
+    {
+      "name": "fmt",
+      "repo": "https://github.com/fmtlib/fmt.git",
+      "tag": "12.1.0"
+    },
+    {
+      "name": "imgui",
+      "repo": "https://github.com/ocornut/imgui.git",
+      "tag": "v1.92.7-docking"
+    },
+    {
+      "name": "libdwarf",
+      "repo": "https://github.com/davea42/libdwarf-code.git",
+      "tag": "v2.2.0"
+    },
+    {
+      "name": "nlohmann_json",
+      "repo": "https://github.com/nlohmann/json.git",
+      "tag": "v3.11.3"
+    },
+    {
+      "name": "rabbitizer",
+      "repo": "https://github.com/Decompollaborate/rabbitizer.git",
+      "tag": "1.14.3"
+    },
+    {
+      "name": "SDL3",
+      "repo": "https://github.com/libsdl-org/SDL.git",
+      "tag": "release-3.4.18"
+    },
+    {
+      "name": "toml11",
+      "repo": "https://github.com/ToruNiina/toml11.git",
+      "tag": "v4.4.0"
+    },
+    {
+      "name": "volk",
+      "repo": "https://github.com/zeux/volk.git",
+      "tag": "vulkan-sdk-1.4.350.1"
+    },
+    {
+      "name": "VulkanHeaders",
+      "repo": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+      "tag": "vulkan-sdk-1.4.350.1"
+    },
+    {
+      "name": "VulkanMemoryAllocator",
+      "repo": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git",
+      "tag": "v3.3.0"
+    },
+    {
+      "name": "zlib",
+      "repo": "https://github.com/madler/zlib.git",
+      "tag": "v1.3.1"
+    }
+  ],
+  "windowsFfmpeg": {
+    "name": "ffmpeg",
+    "url": "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/n7.1-241205/ffmpeg-n7.1-241205-lgpl-amd64-shared.zip",
+    "file": "ffmpeg-n7.1-241205-lgpl-amd64-shared.zip"
+  }
+}

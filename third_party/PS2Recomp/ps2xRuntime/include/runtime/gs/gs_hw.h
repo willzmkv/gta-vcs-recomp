@@ -40,6 +40,8 @@ public:
     // holding the newest displayed picture (alpha = 1, row 0 at the top; owned by the renderer, valid until the next
     // call) and its size; false until a first frame has been displayed.
     virtual bool executeAndGetDisplay(rhi::Device &device, rhi::Texture *&texture, uint32_t &width, uint32_t &height) = 0;
+    // Wait up to `maxWaitUs` microseconds for the GS stage to queue a display frame when the queue is currently empty.
+    virtual bool waitQueuedFrame(uint32_t maxWaitUs) { (void)maxWaitUs; return false; }
     // [gta-recomp] Whether the displayed frames draw 3D (depth-tested or native draws), with some hysteresis: frames that
     // are only 2D (loading screens, menus) are presented at 4:3 in widescreen.
     virtual bool showing3d() const = 0;
@@ -79,6 +81,11 @@ enum : uint8_t
 };
 using GSHwAnchorFn = uint8_t (*)(const float *xy, uint32_t count);
 void gsHwSetHudClassifier(GSHwAnchorFn fn);
+// [gta-recomp] An untextured 2D primitive with this S in every vertex (T: its anchor, with GSHwAnchorMenu) is the host's own
+// line on the HUD (vcs_hud.cpp's drawHudStrips): not classified, and not moved to whole PS2 pixels in the HUD layer.
+constexpr float kGSHwExactMark = 4096.0f;
+// The game's own 2D primitive (textured or not) placed in sixteenths of a pixel (vcs_hud.cpp's radar): Q is this mark + its
+// anchor in every vertex, S and T multiplied by the same Q. The renderer divides it out first; from there on as above.
 
 // [gta-recomp] Button prompt glyphs (src/game/vcs_prompts.cpp): a 2D primitive the game drew as a button glyph is drawn
 // from a host-made glyph atlas instead of the game's texture. The classifier gets the primitive's vertices (x, y pairs in
@@ -130,9 +137,14 @@ void gsHwSetTextureReplacements(std::shared_ptr<render::TextureReplacements> pac
 // [gta-recomp] The input snapshot time (PSPadBackend::lastInputNs) of the frame the last host frame showed: for the
 // input-to-screen delay (rhi::Device::setFrameInputTime). Main thread.
 int64_t gsHwShownInputNs();
+// [gta-recomp][sa] True when the last executed GS batch drew nothing and displayed the exact same buffer and
+// registers as the batch before (alternate VBlanks at 30 fps); main loop skips duplicate swapchain presents.
+bool gsHwLastBatchBlank();
 // [gta-recomp] How long a frame takes from its input snapshot to ready for the window (game, render worker, GS stage):
 // the 95th percentile of recent frames, 0 before any (the frame lead, docs/PERFORMANCE.md 19). Any thread.
 int64_t gsHwFrameBuildNs();
+// [gta-recomp] Wait up to `maxWaitUs` microseconds for the active HW backend to queue a frame (main thread).
+bool gsHwWaitQueuedFrame(uint32_t maxWaitUs);
 // [gta-recomp] Native frame (GSHwOptions::nativeFrame): the size the picture's own targets are drawn at - the window's
 // letterboxed area for 3D frames' aspect. 0 = the integer scale. Any thread.
 void gsHwSetFrameSize(uint32_t width, uint32_t height);
@@ -163,3 +175,39 @@ uint64_t gsHwTextureForRaster(uint32_t address);
 // per-kind table on (PS2X_HW_DRAW_SOURCES=1 does from boot and logs it every 5 s). The totals are always in the perf
 // line (gs_draws ...). Main thread.
 std::string gsHwDrawSourceReport(bool reset);
+// [gta-recomp] Pre-HUD screen-space water droplets rendered in composeDisplay() between 3D scene blit and HUD layer.
+struct GSHwDroplet
+{
+    float x, y;     // normalized display position (0..1)
+    float rx, ry;   // normalized radius
+    float alpha;    // 0..1
+    float trail;    // 0..1 (teardrop elongation when sliding)
+    float seed;     // 0..1 organic shape variation
+    float tint;     // 0..1 catchlight/caustic strength
+};
+void gsHwSetDroplets(const GSHwDroplet *drops, uint32_t count);
+// [gta-recomp] Procedural stochastic texture tiling on stationary world terrain textures (gs_draw.hlsl SAMPLE_MODE 7).
+void gsHwSetStochastic(bool on);
+uint64_t gsHwStochasticDraws();
+uint64_t gsHwStochasticTextures();
+// [gta-recomp] Freeze Hi-Z visibility & culling camera snapshot to inspect culled world geometry while moving (M3).
+void gsHwSetHiZFreeze(bool on);
+bool gsHwHiZFreeze();
+// [gta-recomp][sa] Native-frame render resolution percent (25..100, default 100) and display-at-render-size toggle for upscalers.
+void gsHwSetRenderPercent(int percent);
+int gsHwRenderPercent();
+void gsHwSetDisplayAtFrameSize(bool on);
+// [gta-recomp] FSR 3.1 / 4.1 (rhi::Device::temporalUpscale) between the drawn picture and the shown one: 0 off, 3, 4.
+// While on, the picture's targets are not multisampled. Sharpness 0..1. Any thread.
+void gsHwSetTemporalUpscaler(int version);
+int gsHwTemporalUpscaler();
+void gsHwSetTemporalSharpness(float sharpness);
+// AMD's quality mode: how many times larger the output is than the picture, each way (1 to 3). While 3.1 / 4.1 is chosen
+// the native frame is the output over this, whatever the internal resolution and the render percent.
+void gsHwSetTemporalRatio(float ratio);
+float gsHwTemporalRatio();
+void gsHwFrameSize(uint32_t &width, uint32_t &height); // what gsHwSetFrameSize was last given
+// Whether the card (its driver, AMD's DLLs) has version 3 / 4: known once the renderer runs; -1 before.
+int gsHwTemporalAvailable(int version);
+std::string gsHwTemporalReport(); // one line: what it does now
+bool gsHwDisplayAtFrameSize();

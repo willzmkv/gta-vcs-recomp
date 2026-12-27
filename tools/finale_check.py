@@ -103,8 +103,9 @@ class Check:
         try:
             g.wait_ingame()
             g.invincible()
-            index = next((int(e.split(":")[0]) for e in g.cmd("trainer list story", timeout=90).split(";")
-                          if e.endswith(":Last Stand")), None)
+            # by its number: the name is the game's text, translated by a language mod
+            index = next((100 for e in g.cmd("trainer list story", timeout=90).split(";")
+                          if e.strip().startswith("100:")), None)
             if not self.ok("Last Stand in the trainer's list", index is not None, "index %s" % index):
                 return
             said = g.cmd("trainer mission %d" % index, timeout=90)

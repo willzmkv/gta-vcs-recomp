@@ -1,5 +1,8 @@
 // SDL3 implementation of platform.h.
 #include "platform/platform.h"
+#include "platform/display_pace.h"
+#include "platform/wheel_decode.h"
+#include "util/env.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -19,16 +22,52 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef VCS_HAVE_WINDOW_ICON
+#include "vcs_icon.h" // launcher/make_icon.py --header of src/vcs.ico
+#endif
 
 namespace platform
 {
     namespace
     {
+#ifdef VCS_HAVE_WINDOW_ICON
+        // The window's icon where the program file has none to give it (Linux): vcs.ico's, as Windows shows vcs.exe's.
+        // X11 takes it as _NET_WM_ICON, Wayland through xdg-toplevel-icon (KDE, GNOME 49 on); elsewhere it stays generic.
+        void setWindowIcon(SDL_Window *window)
+        {
+            SDL_Surface *icon = nullptr; // the largest, the smaller ones its alternates
+            for (size_t at = 0; at + 2 < std::size(g_vcs_icon);)
+            {
+                const int w = static_cast<int>(g_vcs_icon[at]), h = static_cast<int>(g_vcs_icon[at + 1]);
+                SDL_Surface *s = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
+                if (!s)
+                    break;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(s->pixels) + y * s->pitch)[x] =
+                            static_cast<uint32_t>(g_vcs_icon[at + 2 + static_cast<size_t>(y) * w + x]);
+                if (icon)
+                {
+                    SDL_AddSurfaceAlternateImage(s, icon);
+                    SDL_DestroySurface(icon); // (the alternate holds its own reference)
+                }
+                icon = s;
+                at += 2 + static_cast<size_t>(w) * h;
+            }
+            if (icon && !SDL_SetWindowIcon(window, icon))
+                std::fprintf(stderr, "[platform] no window icon: %s\n", SDL_GetError());
+            SDL_DestroySurface(icon);
+        }
+#endif
+
         SDL_Window *g_window = nullptr;
         bool g_quit = false;
         bool g_imgui = false;
         uint64_t g_nextFrameNs = 0;
+        DisplayPace g_displayPace; // main thread
         std::atomic<uint64_t> g_framePeriodNs{1000000000ull / 60u}; // setFrameRate
 
         std::array<std::atomic<bool>, KEY_COUNT> g_keys{};
@@ -87,6 +126,7 @@ namespace platform
         bool g_captured = false;
         std::mutex g_motionMutex;
         float g_motionX = 0.0f, g_motionY = 0.0f;
+        std::vector<std::string> g_droppedFiles;
         struct WheelPulses // one direction's notches, played out as short presses
         {
             int pending = 0;
@@ -94,6 +134,7 @@ namespace platform
             bool down = false;
         };
         WheelPulses g_wheel[2]; // up, down
+        wheeldecode::Decoder g_wheelDecoder; // [vcs][sa] fractional + Shift+X wheel decoder
         constexpr uint64_t kWheelHalfNs = 50000000ull;
 
         // vibration (gamepadRumble): wanted motor levels 0..65535, applied by pumpEvents
@@ -428,6 +469,9 @@ namespace platform
             std::fprintf(stderr, "[platform] SDL_CreateWindow: %s\n", SDL_GetError());
             return false;
         }
+#ifdef VCS_HAVE_WINDOW_ICON
+        setWindowIcon(g_window);
+#endif
         g_hiddenWindow = desc.hidden;
         if (!desc.hidden)
         {
@@ -482,6 +526,26 @@ namespace platform
             SDL_DestroyWindow(g_window);
         g_window = nullptr;
         SDL_Quit();
+    }
+
+    void startQuitWatchdog(uint32_t timeoutMs)
+    {
+        if (const char *env = std::getenv("VCS_QUIT_WATCHDOG_MS"))
+        {
+            const int v = std::atoi(env);
+            if (v <= 0)
+                return;
+            timeoutMs = static_cast<uint32_t>(std::clamp(v, 250, 30000));
+        }
+        static std::atomic<bool> armed{false};
+        if (armed.exchange(true))
+            return;
+        std::thread([timeoutMs] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
+            std::fprintf(stderr, "[platform] shutdown exceeded %u ms; forcing clean exit\n", timeoutMs);
+            std::fflush(stderr);
+            std::_Exit(0);
+        }).detach();
     }
 
     bool ready() { return g_window != nullptr; }
@@ -571,8 +635,12 @@ namespace platform
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
             {
-                const float y = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-                const int notches = static_cast<int>(y > 0.0f ? std::ceil(y - 0.01f) : std::floor(y + 0.01f));
+                static const bool wheelShiftX = vcs_env::defaultOn("VCS_WHEEL_SHIFTX");
+                static const bool wheelAccum = vcs_env::defaultOn("VCS_WHEEL_ACCUM");
+                const bool shiftHeld = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                const int notches =
+                    g_wheelDecoder.decode(e.wheel.x, e.wheel.y, e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED, shiftHeld,
+                                          SDL_GetTicksNS(), wheelShiftX, wheelAccum);
                 if (notches != 0)
                 {
                     WheelPulses &p = g_wheel[notches > 0 ? 0 : 1];
@@ -586,6 +654,10 @@ namespace platform
                     SDL_SetWindowRelativeMouseMode(g_window, false);
                     g_captured = false;
                 }
+                break;
+            case SDL_EVENT_DROP_FILE:
+                if (e.drop.data && e.drop.data[0])
+                    g_droppedFiles.emplace_back(e.drop.data);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 openGamepad(e.gdevice.which);
@@ -699,6 +771,7 @@ namespace platform
     int64_t inputSnapshotNs() { return g_snapshotNs.load(std::memory_order_acquire); }
 
     bool quitRequested() { return g_quit; }
+    void requestQuit() { g_quit = true; }
 
     void beginFrame()
     {
@@ -734,6 +807,10 @@ namespace platform
 
     double displayRefreshHz()
     {
+        // VCS_DISPLAY_HZ=<rate>: what the display is taken for - a timer that drifts against the real one (display_pace.h)
+        static const double told = std::getenv("VCS_DISPLAY_HZ") ? std::atof(std::getenv("VCS_DISPLAY_HZ")) : 0.0;
+        if (told > 1.0)
+            return told;
         const SDL_DisplayID display = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
         const SDL_DisplayMode *mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
         return mode && mode->refresh_rate > 1.0f ? mode->refresh_rate : 60.0;
@@ -746,7 +823,19 @@ namespace platform
         // 60 host frames per second by default, as raylib's SetTargetFPS(60) did; setFrameRate changes it
         const uint64_t kPeriodNs = g_framePeriodNs.load(std::memory_order_relaxed);
         const uint64_t now = SDL_GetTicksNS();
-        g_nextFrameNs = g_nextFrameNs ? g_nextFrameNs + kPeriodNs : now + kPeriodNs;
+        // SDL's ticks and steady_clock (the display's times) are different clocks: apart by this much now
+        const int64_t apart = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() -
+                              static_cast<int64_t>(SDL_GetTicksNS());
+        const uint64_t onDisplay =
+            g_nextFrameNs ? g_displayPace.next(static_cast<uint64_t>(static_cast<int64_t>(g_nextFrameNs) + apart), kPeriodNs,
+                                               static_cast<uint64_t>(static_cast<int64_t>(now) + apart))
+                          : 0u;
+        g_nextFrameNs = onDisplay ? static_cast<uint64_t>(static_cast<int64_t>(onDisplay) - apart)
+                        : g_nextFrameNs ? g_nextFrameNs + kPeriodNs
+                                        : now + kPeriodNs;
+        // Guard against runaway future target after sleep/clock jump (preserves g_atLead bool return).
+        if (g_nextFrameNs > now + kPeriodNs * 4u)
+            g_nextFrameNs = now + kPeriodNs;
         g_leadRan = false;
         g_slept = false;
         if (g_nextFrameNs < now)
@@ -755,19 +844,36 @@ namespace platform
             return;
         }
         g_slept = true;
-        // the frame lead: wake early for its call, then sleep the rest (none when its time has passed)
         const uint64_t lead = std::min(g_leadNs, kPeriodNs);
         if (g_atLead && lead && g_nextFrameNs - lead > now)
         {
             SDL_DelayPrecise(g_nextFrameNs - lead - now);
-            g_atLead();
-            g_leadRan = true;
+            g_leadRan = g_atLead();
             const uint64_t after = SDL_GetTicksNS();
             if (g_nextFrameNs > after)
                 SDL_DelayPrecise(g_nextFrameNs - after);
             return;
         }
         SDL_DelayPrecise(g_nextFrameNs - now);
+    }
+
+    void setFollowDisplay(bool on) { g_displayPace.setOn(on); }
+
+    void displayShown(uint64_t queued, uint64_t shown, uint64_t refresh, bool variable)
+    {
+        g_displayPace.frameShown(queued, shown, refresh, variable);
+    }
+
+    std::string displayPaceReport()
+    {
+        const DisplayPace::Counts &c = g_displayPace.counts();
+        char line[200];
+        std::snprintf(line, sizeof(line), "on=%d refresh_ns=%llu variable=%d locked=%llu frames=%llu uneven=%llu moves=%llu point=%d to_screen_ms=%.2f",
+                      g_displayPace.on() ? 1 : 0, static_cast<unsigned long long>(g_displayPace.refresh()), g_displayPace.variable() ? 1 : 0,
+                      static_cast<unsigned long long>(g_displayPace.lockedRefreshes(g_framePeriodNs.load(std::memory_order_relaxed))),
+                      static_cast<unsigned long long>(c.frames), static_cast<unsigned long long>(c.uneven),
+                      static_cast<unsigned long long>(c.moves), g_displayPace.point(), c.shown ? c.waited / 1e6 / c.shown : 0.0);
+        return line;
     }
 
     void setFrameLead(uint64_t leadNs, FrameLead atLead)
@@ -1110,5 +1216,66 @@ namespace platform
             return false;
         const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
         return std::fclose(f) == 0 && ok;
+    }
+
+    uint64_t framePeriodNs()
+    {
+        return g_framePeriodNs.load(std::memory_order_relaxed);
+    }
+
+    bool inflate(const uint8_t *data, size_t size, size_t limit, std::vector<uint8_t> &out)
+    {
+        out.clear();
+        if (!data && size > 0)
+            return false;
+        z_stream zs{};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
+            return false;
+        zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(data));
+        zs.avail_in = static_cast<uInt>(size);
+        out.resize(std::min<size_t>(limit, std::max<size_t>(size * 2u, 4096u)));
+        size_t total = 0;
+        int rc = Z_OK;
+        while (rc != Z_STREAM_END)
+        {
+            if (total == out.size())
+            {
+                if (out.size() >= limit)
+                {
+                    inflateEnd(&zs);
+                    out.clear();
+                    return false;
+                }
+                out.resize(std::min<size_t>(limit, out.size() * 2u));
+            }
+            zs.next_out = reinterpret_cast<Bytef *>(out.data() + total);
+            zs.avail_out = static_cast<uInt>(out.size() - total);
+            rc = ::inflate(&zs, Z_NO_FLUSH);
+            total = zs.total_out;
+            if (rc == Z_BUF_ERROR && zs.avail_out == 0 && out.size() < limit)
+                continue;
+            if (rc != Z_OK && rc != Z_STREAM_END)
+            {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+            if (rc == Z_OK && zs.avail_in == 0 && zs.avail_out > 0)
+            {
+                inflateEnd(&zs);
+                out.clear();
+                return false;
+            }
+        }
+        inflateEnd(&zs);
+        out.resize(total);
+        return true;
+    }
+
+    std::vector<std::string> takeDroppedFiles()
+    {
+        std::vector<std::string> out;
+        out.swap(g_droppedFiles);
+        return out;
     }
 }

@@ -290,14 +290,14 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "thsemap"))
             {
-                const bool handled = kernel.dispatchSemaphoreImport(call.ordinal, cpu);
+                const bool handled = kernel.dispatchSemaphoreImport(call.ordinal, cpu, totalCycles); // [gta-recomp][sa]
                 if (handled)
                     yieldFromCall(cpu);
                 return handled ? ImportDisposition::Handled : ImportDisposition::Missing;
             }
             if (iequals(call.library, "thevent"))
             {
-                const bool handled = kernel.dispatchEventImport(call.ordinal, cpu);
+                const bool handled = kernel.dispatchEventImport(call.ordinal, cpu, totalCycles); // [gta-recomp][sa]
                 if (handled)
                     yieldFromCall(cpu);
                 return handled ? ImportDisposition::Handled : ImportDisposition::Missing;

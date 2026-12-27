@@ -4,14 +4,17 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_direct_arena.h"
 
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -59,8 +62,19 @@ namespace vcs::anim
             Verify,
             Slices, // the slices against the copies in one piece
         };
+        constexpr uint32_t kEntityUpdateRpHAnim = 0x003C50A8u;
+        constexpr uint32_t kCutsceneStatePtr = 0x0048F820u;
         Mode g_mode = Mode::Parallel;
-        PS2Runtime::RecompiledFunction g_origLoop = nullptr, g_origUpdate = nullptr;
+        PS2Runtime::RecompiledFunction g_origLoop = nullptr, g_origUpdate = nullptr, g_origEntityUpdate = nullptr;
+        struct PrevClumpDt
+        {
+            uint32_t clump = 0;
+            uint32_t ad = 0;
+            float dt = 0.0f;
+        };
+        bool g_stepFixOn = true;
+        thread_local bool t_allowPedStepFix = false;
+        std::array<PrevClumpDt, 2048> g_prevClumpDt{};
         PS2Runtime *g_runtime = nullptr;
 
         uint32_t rd32(const uint8_t *rdram, uint32_t a)
@@ -78,7 +92,7 @@ namespace vcs::anim
         struct Slice
         {
             vcs_anim_worker::Fn fn = nullptr;
-            uint32_t ad = 0, first = 0, end = 0, args = 0, argCount = 0, slot = 0;
+            uint32_t ad = 0, first = 0, end = 0, args = 0, argCount = 0, slot = 0, pc = 0;
             const R5900Context *base = nullptr;
             bool advance = false; // the args' pointers move on 0x20 a node (args[1] set)
             uint32_t csr = 0;     // the game thread's MXCSR (rounding, flush to zero): the same on every thread
@@ -86,7 +100,8 @@ namespace vcs::anim
 
         void runSlice(uint8_t *rdram, const Slice &s)
         {
-            _mm_setcsr(s.csr);
+            if (_mm_getcsr() != s.csr)
+                _mm_setcsr(s.csr);
             // its copy of args, the pointers where node `first` finds them
             const uint32_t args = kGuestArea + s.slot * kGuestSlot;
             for (uint32_t k = 0; k < s.argCount; ++k)
@@ -97,7 +112,12 @@ namespace vcs::anim
                 wr32(rdram, args + k * 4u, v);
             }
             wr32(rdram, args + s.argCount * 4u, 0);
-            alignas(16) R5900Context ctx = *s.base;
+            alignas(16) static thread_local R5900Context ctx;
+            ps2directarena::TlsContextScope tlsScope(&ctx);
+            // Copy active CPU/FPU state used by animation callbacks (skip ~850B VU0/COP0 register blocks)
+            static_assert(offsetof(R5900Context, sa) < offsetof(R5900Context, vu0_vf));
+            std::memcpy(&ctx, s.base, offsetof(R5900Context, vu0_vf));
+            std::memcpy(ctx.f, s.base->f, sizeof(ctx.f) + sizeof(ctx.f_acc) + sizeof(ctx.fcr31));
             const uint32_t nodes = rd32(rdram, s.ad + 0x10u);
             for (uint32_t i = s.first; i < s.end; ++i)
             {
@@ -105,7 +125,7 @@ namespace vcs::anim
                 SET_GPR_U32(&ctx, 5, args);
                 SET_GPR_U32(&ctx, 29, kGuestArea + (s.slot + 1u) * kGuestSlot - 0x40u);
                 SET_GPR_U32(&ctx, 31, 0x00401B24u); // after the loop's JALR
-                ctx.pc = s.base->pc;
+                ctx.pc = s.pc;
                 s.fn(rdram, &ctx, g_runtime);
             }
         }
@@ -340,14 +360,33 @@ namespace vcs::anim
             // matrix form) apart from every other node's
             const uint32_t nodes = rd32(rdram, ad + 0x10u);
             const uint32_t wLo = callback == kQuatCallback ? 8u : 0x10u, wHi = callback == kQuatCallback ? 0x24u : 0x4Cu;
-            for (uint32_t i = 0; i < count; ++i)
+            constexpr uint32_t kMaxCachedNodes = 128u;
+            uint32_t frames[kMaxCachedNodes];
+            if (count <= kMaxCachedNodes)
             {
-                const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
-                for (uint32_t j = 0; j < i; ++j)
+                for (uint32_t i = 0; i < count; ++i)
                 {
-                    const uint32_t fj = rd32(rdram, nodes + j * kNodeSize + 0x10u);
-                    if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
-                        return false;
+                    const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
+                    frames[i] = fi;
+                    for (uint32_t j = 0; j < i; ++j)
+                    {
+                        const uint32_t fj = frames[j];
+                        if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
+                            return false;
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
+                    for (uint32_t j = 0; j < i; ++j)
+                    {
+                        const uint32_t fj = rd32(rdram, nodes + j * kNodeSize + 0x10u);
+                        if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
+                            return false;
+                    }
                 }
             }
             // the arrays: what each one's nodes read - all `count` of them - must not reach what another one's nodes write
@@ -374,6 +413,9 @@ namespace vcs::anim
             return true;
         }
 
+        const bool g_animGuard = !(std::getenv("VCS_ANIM_GUARD") && std::getenv("VCS_ANIM_GUARD")[0] == '0');
+        alignas(16) R5900Context g_animBaseCtx;
+
         // the loop with the copies: in slices on the pool (Parallel), or in one piece here
         unsigned runCopies(uint8_t *rdram, R5900Context *ctx, vcs_anim_worker::Fn fn, uint32_t callback, bool parallel)
         {
@@ -391,17 +433,21 @@ namespace vcs::anim
             if (rd32(rdram, ad + 0xCu))
                 for (uint32_t i = 0; i < count; ++i)
                     roots += (rdram[(nodes + i * kNodeSize) & PS2_RAM_MASK] & 8u) != 0;
-            alignas(16) R5900Context base = *ctx;
-            base.pc = callback;
             unsigned slices = 1;
-            static const bool guard = !(std::getenv("VCS_ANIM_GUARD") && std::getenv("VCS_ANIM_GUARD")[0] == '0');
             // (the check only where the loop would be sliced at all)
             const unsigned want = parallel && g_pool ? std::min<unsigned>(g_pool->workers() + 1u, count / 6u) : 1u;
-            if (want > 1 && roots <= 1 && (!guard || statesApart(rdram, ad, callback, args, argCount, count)))
+            if (want > 1 && roots <= 1 && (!g_animGuard || statesApart(rdram, ad, callback, args, argCount, count)))
                 slices = want;
             else if (want > 1)
-                g_together.fetch_add(1, std::memory_order_relaxed);
+                g_together.store(g_together.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
             slices = std::max(1u, std::min(slices, kMaxSlots));
+            const R5900Context *basePtr = ctx;
+            if (slices > 1)
+            {
+                std::memcpy(&g_animBaseCtx, ctx, offsetof(R5900Context, vu0_vf));
+                std::memcpy(g_animBaseCtx.f, ctx->f, sizeof(g_animBaseCtx.f) + sizeof(g_animBaseCtx.f_acc) + sizeof(g_animBaseCtx.fcr31));
+                basePtr = &g_animBaseCtx;
+            }
             Slice s[kMaxSlots];
             const uint32_t csr = _mm_getcsr();
             for (unsigned i = 0; i < slices; ++i)
@@ -414,29 +460,98 @@ namespace vcs::anim
                 s[i].args = args;
                 s[i].argCount = argCount;
                 s[i].slot = i;
-                s[i].base = &base;
+                s[i].pc = callback;
+                s[i].base = basePtr;
                 s[i].advance = advance;
             }
             if (slices > 1)
             {
                 g_pool->run(rdram, s, slices);
-                g_parallel.fetch_add(1, std::memory_order_relaxed);
+                g_parallel.store(g_parallel.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
             }
             else
                 runSlice(rdram, s[0]);
             // the args as the game's loop leaves them: every pointer count nodes on
             for (uint32_t k = 1; k < argCount; ++k)
                 wr32(rdram, args + k * 4u, rd32(rdram, args + k * 4u) + (advance ? kStateSize * count : 0u));
-            g_nodes.fetch_add(count, std::memory_order_relaxed);
+            g_nodes.store(g_nodes.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
             return slices; // how many slices it ran in
         }
 
-        // verify only: the last loop compared before the next clump update begins, then the update as it is
+        // verify only: the last loop compared before the next clump update begins, then the update as it is;
+        // also rescales ped root-motion delta from the clump's previous update dt to dtCurr so step fluctuations do
+        // not amplify ped jump/curb velocity when FUN_001F1D38 divides delta by the current frame's step.
+        // Only runs for CPed ((entity+0x48 & 0xE) == 6) outside cutscenes so CCutsceneObject / cutscene choreography
+        // preserves exact cumulative translation (VCS_ANIM_STEP_FIX=0 disables)
+        PS2_GUEST_CC void entityUpdateAnim(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const bool enter = ctx->pc == kEntityUpdateRpHAnim;
+            bool allow = false;
+            if (enter && g_stepFixOn)
+            {
+                const uint32_t entity = GPR_U32(ctx, 4);
+                if (entity >= 0x00010000u && entity < 0x01FFFF00u &&
+                    (rd32(rdram, entity + 0x48u) & 0xEu) == 6u)
+                {
+                    const uint32_t cs = rd32(rdram, kCutsceneStatePtr);
+                    const bool inCutscene = cs >= 0x00010000u && cs < 0x01FFFF00u && rd32(rdram, cs + 0x1Cu) != 0u;
+                    allow = !inCutscene;
+                }
+            }
+            const bool prevAllow = t_allowPedStepFix;
+            t_allowPedStepFix = allow;
+            g_origEntityUpdate(rdram, ctx, runtime);
+            t_allowPedStepFix = prevAllow;
+        }
+
         PS2_GUEST_CC void clumpUpdate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (ctx->pc == kClumpUpdate)
+            const bool enter = ctx->pc == kClumpUpdate;
+            if (enter && g_mode == Mode::Verify)
                 compare(rdram);
+            const bool fixThis = enter && g_stepFixOn && t_allowPedStepFix;
+            uint32_t clump = 0u, ad = 0u, deltaPtr = 0u;
+            float dtCurr = 0.0f, prevDt = 0.0f;
+            bool hasAssoc = false, applyScale = false;
+            if (fixThis)
+            {
+                clump = GPR_U32(ctx, 4);
+                dtCurr = ctx->f[12];
+                ad = clump ? rd32(rdram, clump + 0x18u) : 0u;
+                const uint32_t firstLink = ad ? rd32(rdram, ad) : 0u;
+                hasAssoc = firstLink && firstLink != ad;
+                deltaPtr = hasAssoc ? rd32(rdram, ad + 0xCu) : 0u;
+                if (deltaPtr && dtCurr >= 1e-4f)
+                {
+                    const PrevClumpDt &slot = g_prevClumpDt[(clump >> 4) & 2047u];
+                    if (slot.clump == clump && slot.ad == ad && slot.dt >= 1e-4f)
+                    {
+                        prevDt = slot.dt;
+                        applyScale = std::fabs(dtCurr - prevDt) > 1e-7f;
+                    }
+                }
+            }
             g_origUpdate(rdram, ctx, runtime);
+            if (fixThis && hasAssoc && dtCurr >= 1e-4f)
+            {
+                if (applyScale && deltaPtr)
+                {
+                    const float scale = dtCurr / prevDt;
+                    for (uint32_t off = 0u; off <= 8u; off += 4u)
+                    {
+                        uint32_t bits = rd32(rdram, deltaPtr + off);
+                        float v = 0.0f;
+                        std::memcpy(&v, &bits, 4);
+                        if (std::isfinite(v) && v != 0.0f)
+                        {
+                            v *= scale;
+                            std::memcpy(&bits, &v, 4);
+                            wr32(rdram, deltaPtr + off, bits);
+                        }
+                    }
+                }
+                g_prevClumpDt[(clump >> 4) & 2047u] = PrevClumpDt{clump, ad, dtCurr};
+            }
         }
 
         PS2_GUEST_CC void nodeLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -532,6 +647,11 @@ namespace vcs::anim
                 ctx->pc = GPR_U32(ctx, 31);
                 return;
             }
+            if (g_mode == Mode::Serial || (g_mode == Mode::Parallel && (!g_pool || rd32(rdram, GPR_U32(ctx, 4) + 8u) < 12u)))
+            {
+                g_origLoop(rdram, ctx, runtime);
+                return;
+            }
             runCopies(rdram, ctx, fn, callback, g_mode == Mode::Parallel);
             ctx->pc = GPR_U32(ctx, 31); // replaced entirely (the hook rule)
         }
@@ -542,9 +662,16 @@ namespace vcs::anim
     {
 #if defined(VCS_ANIM_WORKER)
         g_runtime = &runtime;
+        const char *stepEnv = std::getenv("VCS_ANIM_STEP_FIX");
+        g_stepFixOn = !(stepEnv && stepEnv[0] == '0');
         const char *e = std::getenv("VCS_NATIVE_ANIM");
         const std::string mode = e ? e : "";
         g_mode = mode == "0" ? Mode::Off : mode == "serial" ? Mode::Serial : mode == "verify" ? Mode::Verify : mode == "slices" ? Mode::Slices : Mode::Parallel;
+        if (g_stepFixOn && (g_origEntityUpdate = runtime.lookupFunction(kEntityUpdateRpHAnim)))
+            runtime.replaceFunction(kEntityUpdateRpHAnim, &entityUpdateAnim);
+        if ((g_mode == Mode::Verify || (g_stepFixOn && g_origEntityUpdate)) &&
+            (g_origUpdate = runtime.lookupFunction(kClumpUpdate)))
+            runtime.replaceFunction(kClumpUpdate, &clumpUpdate);
         if (g_mode == Mode::Off)
         {
             std::fprintf(stderr, "[anim] the game's node loop (VCS_NATIVE_ANIM=0)\n");
@@ -554,8 +681,6 @@ namespace vcs::anim
         if (!g_origLoop)
             return;
         runtime.replaceFunction(kNodeLoop, &nodeLoop);
-        if (g_mode == Mode::Verify && (g_origUpdate = runtime.lookupFunction(kClumpUpdate)))
-            runtime.replaceFunction(kClumpUpdate, &clumpUpdate);
         unsigned workers = 0;
         if (g_mode != Mode::Serial)
         {

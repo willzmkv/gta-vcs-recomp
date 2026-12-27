@@ -28,4 +28,13 @@ namespace vcs::carcam
 
     // Seconds after the mouse stops before the camera goes back behind the car; < 0 never.
     void setReturnDelay(float seconds);
+
+    // Steady camera (controls.steady_camera): prevents auto-return behind vehicle while enabled.
+    void setSteady(bool on);
+
+    // CARAIM / CARAIM2: heading handoff between FollowVehicle and drive-by / mounted aim.
+    // recentHeading() returns the forward angle (atan2(front.y, front.x)) if FollowVehicle ran within maxAgeMs.
+    bool recentHeading(float &forwardYaw, int64_t maxAgeMs);
+    // returnFromAim() arms the next FollowVehicle update (within 500 ms) to start at `forwardYaw` instead of snapping behind.
+    void returnFromAim(float forwardYaw);
 }

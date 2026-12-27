@@ -49,9 +49,29 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(zlib)
 
 add_library(vcs_platform STATIC
+    env_file.cpp
+    large_code.cpp
+    malloc_limits.cpp
+    thread_role.cpp
     platform_sdl3.cpp
     "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
 )
 target_include_directories(vcs_platform PUBLIC "${CMAKE_SOURCE_DIR}/src"
                            PRIVATE "${imgui_SOURCE_DIR}/backends" "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 target_link_libraries(vcs_platform PUBLIC imgui PRIVATE SDL3::SDL3-static zlibstatic)
+
+# The game window's icon on Linux (Windows takes it from vcs.exe's resources): src/vcs.ico's pixels as a header
+if(UNIX AND Python3_FOUND)
+    set(_vcs_icon_dir "${CMAKE_BINARY_DIR}/generated_assets")
+    file(MAKE_DIRECTORY "${_vcs_icon_dir}")
+    add_custom_command(
+        OUTPUT "${_vcs_icon_dir}/vcs_icon.h"
+        COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/launcher/make_icon.py" --header "${_vcs_icon_dir}/vcs_icon.h"
+                --ico "${CMAKE_SOURCE_DIR}/src/vcs.ico" --name g_vcs_icon
+        DEPENDS "${CMAKE_SOURCE_DIR}/launcher/make_icon.py" "${CMAKE_SOURCE_DIR}/src/vcs.ico"
+        COMMENT "make_icon.py --header (vcs.ico)"
+        VERBATIM)
+    target_sources(vcs_platform PRIVATE "${_vcs_icon_dir}/vcs_icon.h")
+    target_include_directories(vcs_platform PRIVATE "${_vcs_icon_dir}")
+    target_compile_definitions(vcs_platform PRIVATE VCS_HAVE_WINDOW_ICON)
+endif()

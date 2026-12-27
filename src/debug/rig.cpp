@@ -1,8 +1,15 @@
 // See rig.h.
 #include "debug/rig.h"
 #include "game/vcs_freecam.h"
+#include "game/vcs_diag.h"
+#include "game/vcs_lua.h"
+#include "game/vcs_stream.h"
 #include "game/vcs_trainer.h"
 
+#include "platform/large_code.h"
+#include "platform/platform.h"
+#include "platform/thread_role.h"
+#include "render/presenter.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_control.h"
 #include "runtime/gs/gs_hw.h" // gsdraws
@@ -716,6 +723,32 @@ namespace vcs::rig
                 reply(vcs::armWatch(spec.c_str()) ? "ok" : "error usage: watch <lo>,<hi>[,<value>[,<mask>]] (hex)");
             });
         });
+        // display [follow 0|1 | antilag 0|1] -> what the display told of the frames since the last switch
+        // (platform/display_pace.h); main thread
+        ps2control::addCommand("display", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "follow 0" || args == "follow 1")
+                platform::setFollowDisplay(args.back() == '1');
+            else if (args == "antilag 0" || args == "antilag 1")
+                present::setAntiLag(args.back() == '1');
+            else if (!args.empty())
+                return reply("error usage: display [follow 0|1 | antilag 0|1]");
+            reply("ok " + platform::displayPaceReport() + " antilag=" + (present::antiLag() ? "1" : "0"));
+        });
+        // largecode 0|1 -> ok: the program's code in 4 KB / 2 MB pages from now on (platform/large_code.h; Linux)
+        ps2control::addCommand("largecode", [](const std::string &args, ps2control::Reply reply) {
+            if (args != "0" && args != "1")
+                return reply("error usage: largecode 0|1");
+            platform::setLargeCodePages(args == "1");
+            reply("ok");
+        });
+        // threads usual|priority|pin -> ok: the frame's threads as the system has them, before other programs, or also
+        // each on a core of its own from now on (platform/thread_role.h)
+        ps2control::addCommand("threads", [](const std::string &args, ps2control::Reply reply) {
+            if (args != "usual" && args != "priority" && args != "pin")
+                return reply("error usage: threads usual|priority|pin");
+            platform::applyThreadRoles(args != "usual", args == "pin");
+            reply("ok");
+        });
         // gsdraws [reset] -> ok <the draws still made from GS primitives, by kind, per frame since the last reset>
         // (gsHwDrawSourceReport; lines joined by " ;; "). The first call starts the table.
         ps2control::addCommand("gsdraws", [](const std::string &args, ps2control::Reply reply) {
@@ -741,8 +774,11 @@ namespace vcs::rig
     {
         g_rdram = rdram;
         g_frames.fetch_add(1, std::memory_order_relaxed);
+        vcs::diag::notifyGameProgress();
         checkPendingScripts(rdram);
         cruiseFrame(rdram);
+        vcs::lua::onGameFrame(rdram, ctx, runtime);
+        vcs::onStreamGameFrame(rdram, ctx, runtime);
         if (g_trace)
         {
             std::fprintf(g_trace, "%llu %u %.6g", static_cast<unsigned long long>(g_frames.load()), rd32(rdram, 0x4CD104u),

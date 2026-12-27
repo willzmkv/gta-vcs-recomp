@@ -1324,6 +1324,53 @@ become the default (CROWD_BANDS_PLAN.md step 5).
 At a fixed spot (Little Havana, the free camera 12 m up looking north, 4K) the frame stays ~18-22 ms whatever the crowd:
 there the GPU at 4K is the limit (the game's own population: 18 ms; the full one at 1080p: 17 ms).
 
+### 49. Issue #113: Little Havana, RHI & streaming optimization pass (`2026-11-25`)
+
+Dense 4K Little Havana driving and Fort Baxter -> Airport -> Washington Bridge streaming exposed CPU/RHI/texture bottlenecks in both D3D12 (~41 fps, p99 ~88 ms, max 217 ms on user capture; 193 ms D3D12 texture bursts before placed allocation) and Vulkan (~45 fps, p99 ~106 ms, max 137 ms). Three optimization rounds (all Rule 1 toggleable, verified on ThinLTO `--opt lto`):
+
+- **GameThread / EE & RSL (`ps2_runtime.cpp`, `ps2_write_watch.cpp`, `vcs_overrides.cpp`, `vcs_hle_world.cpp`, `vcs_world_hd.cpp`, `vcs_rsl_world.cpp`):**
+  - 128 MB fast inline RDRAM bounds (`PS2X_FAST_RAM_32MB=1` fallback), native `RwMatrixMultiply` (`0x002C0A40`) + `RwFrameUpdateObjects` (`0x001B4FB8`) (`VCS_NATIVE_RWFRAME=0`), 4-lane SSE `setupMatrices` (`VCS_SSE_SETUP=0`), flat `kFlatGids` mirrors in `vcs_world_hd.cpp` (`VCS_HD_FLAT_MAP=0`), RSL `FlatMap` `g_flatOk`, 4-page inline `PageSnapshot`, `closeBlock` snapshot handoff, O(1) `taken()` suffix trim, `settleIm2D` fast skip (`VCS_RSL_FAST_SKIP=0`), and guarded `hostNow()` reads.
+- **GS Stage & Helper Threads (`ps2_gs_memory.{h,cpp}`, `gs_cpu_backend.{h,cpp}`, `gs_hw.cpp`):**
+  - Whole-rect page-strided `GSMem::ReadRectRGBA` (`PS2X_HW_FAST_DECODE=0`), helper-thread VRAM snapshot decoding `makeDecodeEarly` (`PS2X_HW_EARLY_DECODE=0`, verified exact with `PS2X_HW_DECODE_VERIFY`), helper-thread PNG & stochastic surface classification (`PS2X_HW_EARLY_PNG=0`, `PS2X_HW_EARLY_STOCHASTIC=0`), 2-way `MeshSlot`/`TexSlot` + `PipeSlot` + target & fixed `ConstShadow` caches (`PS2X_HW_EXEC_CACHE=0`), redundant merged `MeshCreate` pruning (`PS2X_HW_MERGE_PRUNE=0`), and raised LRU caps (`maxTextures=6000`, `maxMeshes=32768`).
+- **D3D12 / Vulkan RHI & Frame Overlaps (`rhi_d3d12.cpp`, `rhi_vulkan.cpp`, `ps2_runtime.cpp`):**
+  - Placed D3D12 allocation for prebuilt mipmapped textures without `ALLOW_RENDER_TARGET` + `prewarm()` + `releaseBatch()` (`PS2X_D3D12_PLACED_TEXTURES=0`), direct-to-ring dynamic buffer writes (`PS2X_RHI_DIRECT_RING=0`), 256B-aligned CB slices (`PS2X_RHI_FULL_COPY=1` fallback), redundant state/CB/PSO dirty guards (`PS2X_D3D12_STATE_OPT=0`, `PS2X_VK_STATE_OPT=0`), guarded `Span` clocks, and overlapped pre-present tick (`PS2X_PRE_PRESENT_TICK=0`).
+- **Measured `--opt lto` results:**
+  - `bench_avenue.py` (4K, full population): **Vulkan `11.75 ms` (`85.1 fps`)**, `game 9.75 ms`, `host 8.63 ms`, `p99 24.1 ms`, `70` >25 ms, `4` >33 ms (`90` peds); **D3D12 `14.79 ms` (`67.6 fps`)**, `game 9.53 ms`, `host 14.05 ms`, `p99 46.1 ms`, `306` >25 ms, `195` >33 ms (`82` peds).
+  - `repro_113_stutter.py` (100 fps cap, Fort Baxter -> Airport -> Washington Bridge): **D3D12 `92.6 fps`** (`p50 10.3`, `p99 18.3`, `max 37.7 ms`, `0` >50 ms, `131 tex/s`); **Vulkan `86.0 fps`** (`p50 10.8`, `p99 21.5`, `max 107.0 ms`); **D3D11 `83.9 fps`** (`p50 11.2`, `p99 25.4`, `max 145.6 ms`).
+  - `havana_exact` (stationary Little Havana): `parked_vulkan_uncap 115.9 fps` (`8.63 ms`, `host 212.7 fps`), `parked_d3d12_uncap 102.1 fps` (`9.80 ms`, `host 185.0 fps`). `r3_profile` uncapped: `r3_prof_game 138.8 fps` (`game 5.75 ms`), `r3_prof_main_d3d12 138.4 fps`, `r3_prof_main_vk 133.0 fps`.
+  - Parity verified (`0` differences in `rsl_skip_verify`, `rsl_items_verify`, `scenes compare` 8/8 `ok`).
+
+### 50. Little Havana night `RenderWorker` / `GsStage` bottleneck & jump physics parity (`2026-11-27`)
+
+Following commit `3b08fb1` (mission cutscene props `ch_jerr` / `lou_a1` and unlocked present rate), unlocked Little Havana night (`00:30`–`01:00`, `VCS_HD_RADIUS=3`, `VCS_CROWD_BANDS=1`, `VCS_VIEW_DISTANCE=100`, `VCS_DETAIL_DISTANCE=100`, `VCS_POPULATION_DISTANCE=100`, `VCS_VEHICLE_DENSITY=100`, `VCS_PEDESTRIAN_DENSITY=100`, `VCS_DISTANT_TRAFFIC=100`, `VCS_DISTANT_CROWDS=100`, `VCS_ASPECT=219`) still dropped into the low 60s (`60.5`–`62.8` fps) due to `RenderWorker` + `GsStage` saturation (`worker_ms = 14.5`–`15.8 ms`), and Vic's jump still surged on frame-step jitter / high FPS.
+
+- **`vcs_hle_world.cpp` (`sendKicksBatched`, `PS2X_CLIP_BATCH=0`):** Coalesces consecutive C++-clipped triangle/fan packets (`PRIM=3`/`5`/`4` 3-vert) per draw into `GS_PRIM_TRIANGLE` (`TRILIST`) packets up to `32766` vertices without altering `vcsclip::clipWorld`, reducing ~62,000 tiny GIF packets/frame down to ~1,200 packed batches.
+- **Lockstep SPSC upload & native mesh cache (`gs_upload_cache.h`, `vcs_rsl_world.cpp` `Op::directHash`, `ps2_vif1_interpreter.cpp`, `gs_frontend.cpp`; `PS2X_HW_UPLOAD_CACHE=0`, `PS2X_HW_NATIVE_CACHE=0`):** `8192`-slot GIF cache (`2048x4`) and `16384`-slot Native mesh cache (`4096x4`) between `RenderWorker` (`SenderCache`) and `GsStage` (`ReceiverCache`), eliminating `imagePacket` builds, ring `memcpy`s, and redundant `XXH3` hashes on 99.7%+ cache hits while pinning live GIF slots directly inside `PendingUpload` (`deferPinned 1,386,115 deferCopied 0` under `PS2X_HW_UPSTATS`).
+- **`gs_hw.cpp` (`recordPacked`, `PendingDeque`, block metadata, lazy `NativeGroup::parts`):**
+  - `recordPacked`: tracks `anyFar |= hv[i].z >= 0.99999f` and enables the packed 3D path on widescreen `fbw == 10u` when `!anyFar` (`PS2X_HW_PACKED_3D_WIDE=0`), writing pre-sized raw `HwVertex` pointers directly.
+  - Replaced `std::deque<PendingUpload>` with circular `PendingDeque<PendingUpload>`, added flat `m_uploadAtFlat` (`kBlocks = 16384` + overflow map), `128`-entry `m_rectBlocksMemo`, `m_soleBlockWriter` fast path, and lazy `NativeGroup::parts` (`materializeGroupParts`, `onEvictPinnedNativeSlot`) skipping eager `g.bytes.assign`/strip copies on `m_meshLru` hits.
+- **Vic jump distance & jitter surge fix (`vcs_physics_timing.{h,cpp}`, `vcs_overrides.cpp` `markFrameKick`, `VCS_JUMP_FIX=0`):** Fixes `kPlayerAirStuckPush` (`0x00233114`) re-checking `ped + 0x108` against `g_prevFrameStep` (preventing unscaled `3.0` mid-air surges on step jitter) and scales `kJumpTakeoffImpulse` (`0x002128C4`) from the second-to-first `ms_fTimeStep` moment ratio (`g_avgStep2 / g_avgStep1`) to match PS2 30 fps apex/airtime (`stand_jump` `2.80` -> `2.77–2.78 m`, `run_jump` `4.74` -> `4.69 m`, `sprint_jump` `6.10` -> `6.04–6.05 m`, `v9_curb_nojump` `0.00 m`).
+- **Measured `--opt lto` ThinLTO results:**
+  - `VSYNC=0`: `Verdi` **`119.3 fps`** (`frame_ms=8.4`, `worker_ms=6.9`, `gs_ms=7.9`), `LittleHavana_Hotel` **`87.4 fps`** (`frame_ms=11.4`, `worker_ms=11.0`), `LittleHavana_Ave` **`93.5 fps`** (`frame_ms=10.7`, `worker_ms=10.7`, `gs_ms=9.7`).
+  - `VSYNC=1` (75 Hz): locked **`74.9 fps`** on all three (`Verdi wait_ms=4.9`, `Hotel wait_ms=4.6`, `Ave wait_ms=4.2`).
+  - Parity verified on ThinLTO: `PS2X_HW_PACKED_VERIFY=1` (`320,000+` packed draws, `0 differ`), `PS2X_HW_CLUT_VERIFY=1` (`400,000+` CLUT checks, `0 differ`), `PS2X_HW_DECODE_VERIFY=1` (`0` diffs), `VCS_SELFTEST=1` (`[selftest] 0 failure(s)`), `scenes.py compare` `8/8 ok`, `cutscene_check.py` `PASS` (sky band black to `152`, max step `18`).
+
+### 51. Little Havana dynamic draw distance, lazy native mesh cache & palm cutout alpha fix (`2026-11-28`)
+
+Investigation of Little Havana (`-806.12, -714.98`, `00:17`, 2560x1080 D3D12, `world.hd_radius=3`, sliders `100/100/100/100/100`, `crowd_bands=1`) confirmed why performance dropped there compared to the rest of the map (`140+` fps) and why overlapping palm fronds (`-870.02, -368.67`, `17:05`) showed serrated cyan/black outlines:
+- **Little Havana bottleneck (`GameThread` + `RenderWorker` + no occlusion):** Facing north down the avenue exposes downtown/Starfish buildings in frustum (PS2 RenderWare has no occlusion culling), multiplying draws to `4,750–7,029` (with `propFloor = 400 m` in `vcs_distance.cpp` keeping small clutter rendered across 400 m and `hd_radius=3` adding `~454` sectors). On `--opt lto` (`[phases]`), the `GameThread` spent `~10.3–10.6 ms` inside guest world/visibility/effects phases (`21ebcc:21eef0` `3.30–3.41 ms`, `21ece4:21dad8` `2.08–3.61 ms`, `3babd0:1933c0` `2.23–3.31 ms`, `21ebf4:21efb8` `1.98–2.14 ms`) while `RenderWorker` (`12.3 ms`) / `GsStage` (`11.5 ms`) saturated on `~3,840–3,989` native + `~920–1,098` packed draws (`GPU 5.4–5.8 ms` on RX 7700 XT; `VSYNC=1` doubled >16.67 ms frames to 33.3 ms -> `54 fps`). Setting PS2 distances/caps (`S5_all_ps2`) raises the same view to `127.8 fps` (`2,247` draws, `gl 2.23 ms`).
+- **Sender-side native mesh skip (`gs_frontend.{h,cpp}`, `gs_backend.h`, `gs_hw.cpp`, `vcs_hle_world.cpp`; `VCS_HLE_LAZY_MESH=0` / `PS2X_HW_LAZY_MESH=0`):** Adds `GS::hasCachedNative(draw)` checking `ps2_upload_cache::senderCache().findNative(...)` before unpacking rigid `VcsLit` / unhinted `VcsWorld` vertices, passes `draw.vertices = nullptr` safely via `kCmdNativeCached` (while still resolving `vertexBytes` on the receiver), falls back cleanly via `gsDrain()`/`HasCachedMesh()`/`m_mergeParticipants`, and removes the `uvf` stack store-forwarding stall in `drawNativeLit`.
+- **Staged Dynamic Draw Distance (`vcs_distance.cpp`, `vcs_world_hd.{h,cpp}`; `world.dynamic_distance`, `VCS_DYN_DIST=0`):** When `world.fps_target > 0` and `world.dynamic_distance != 0`, `g_distBudget` (`0..1`) smoothly trims: (Stage 1) `propFloor` (`400 -> 130 m`), `pedDraw` (`-> 130 m`), and `detail_distance`; (Stage 2) `propFloor` (`130 -> 70 m`), `pedDraw` (`130 -> 70 m`), `hd_radius` dynamic cap (`3 -> 2 -> 1` via `vcs::world_hd::setDynamicCap` with >=2 s hysteresis dwell, also governing `vcs_world_hd_coronas`), and `view_distance` down to `max(min(raw, 3.5), 0.55 * raw)`; (Stage 3) `propFloor` (`70 -> 40 m`) and `view_distance` down to `max(min(raw, 2.2), 0.25 * raw)`. Recovery checks `wallMs <= goal * 1.015` (so 60 Hz `VSYNC=1` at `16.67 ms` can recover cleanly once load passes).
+- **Palm leaf black-matte fringe & Z-blocking halo fix (`gs_hw.cpp`, `gs_draw.hlsl`; `PS2X_HW_ALPHA_FIX=0`, `PS2X_HW_CUTOUT_TWOPASS=0`):**
+  1. `dilateCutoutEdges()` lifts darkened/black-matted `0 < a < 96` fringe texels (e.g. `57b7e3ba`: `a=1..40` at `(0,0,0)`) to clean core leaf RGB while guarding against HUD/font opaque-black outlines (`coreBlk * 8 <= core` + neighbor check), and dilates valid RGB into `a == 0` texels; `buildMipChain()` uses alpha-weighted RGB and gentle cutout alpha preservation (`maxA >= 96 && minA <= 16 && outA >= 32`).
+  2. World/foliage draws left at PS2 `ate=1, atst=5/6, aref < 112, afail=0, zwrite=ON, abe=1 (blend 0101)` (`texMinAlpha < 96`) wrote depth for `a = 8..111` translucent edges, blocking rear overlapping fronds and trapping cyan sky halos. Splitting them into Pass 1 (`a >= 112`, `zwrite=ON`) + Pass 2 (`origAref <= a < 112` via `filterDest.z`, `zwrite=OFF`) removes the neon sky haloing cleanly on ThinLTO.
+- **Measured `--opt lto` (`2560x1080`, D3D12, Spot 1 `00:17` & `havana_downtown.txt` drive):**
+  - `A1_opt_no_dyn` (`fps_target=0`): `76.6 fps` (`13.06 ms`, `p99 16.35`, `draws 4,847`).
+  - `A3_opt_dyn90` (`fps_target=90`): **`88.7 fps`** (`11.27 ms`, `p99 14.24`, `max 16.26`, `draws 3,995`, `scale=5.886`, `hdcap=1`).
+  - `A5_opt_dyn120` (`fps_target=120`): **`107.5 fps`** (`9.3 ms` PERF, `p95 9.9`, `p99 11.8`, `max 13.2`, `GPU 2.9 ms`, `game 6.7`, `worker 5.9`, `gs 7.6`, `draws 2,862`, `scale=2.500`, `hdcap=1`).
+  - `D1_drive_no_dyn` -> `D2_drive_dyn90`: **`80.4 -> 92.6 fps`** (`12.43 -> 10.80 ms`, `p99 17.67 -> 14.42 ms`, `game 10.55 -> 8.66`, `worker 8.9 -> 6.7`, `gs 10.1 -> 7.5`, `draws 4,638 -> 3,638`, `scale=6.143`, `hdcap=1`).
+  - Regressions & parity on ThinLTO: `VCS_SELFTEST=1` (`0 failure(s)`), `cutscene_check.py` `PASS` (sky band `151`, max step `17`), `distance_check.py` `PASS` (`23 -> 205 -> 23`), `scenes.py compare` `8/8 ok` (`loading 0.03`, `pause_map 0.01`), `hdworld_missions.py` `6/6 PASS`, `PS2X_HLE_VERIFY=1` (`23,446,145` verts / `453,749` world packets, `0` diffs).
+
 ## Next
 
 - **The heavy views (~120 fps)**: the game thread's chain submission there (1.4-1.6 ms: the VIF1 chain copy, the walker
@@ -1349,3 +1396,211 @@ there the GPU at 4K is the limit (the game's own population: 18 ms; the full one
   original sign-extends the handler's byte result after `jalr` - the tail call skips that, so it needs a return through
   the original's tail (0x256164) or proof that every handler returns a clean byte.
 - Playtest missions above 100 fps; sprint at 1/240 s (-11%).
+
+---
+
+## 2026-11-29 — GPU-Driven Milestone 2 (`WorldArena`, Bindless Set 1 & Streaming Dedup/Trim)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`6bd45e1`). See `NATIVE_RENDERER.md` ("GPU-Driven Milestone 2") and `docs/superpowers/plans/2026-11-28-gpu-driven-m2-world-arena-clipping.md` for architecture, flags, and RenderWare 3.7 / `Proper_Streaming` design notes.
+
+### Measured numbers (`PS2X_HW_ARENA_STATS=1`, `PS2X_RHI_DEBUG=1`)
+
+| Test | Backend | Key result |
+|---|---|---|
+| `VCS_SELFTEST=1` | D3D12 + Vulkan 1.4 | `0 failure(s)` (incl. `gpu world-arena` & `gpu world-arena-bindless`); `0` D3D12 debug warnings |
+| Interior + Ocean Drive stress (`stress_flicker.py`) | D3D12 | `arenaDraws=360331`, `fallback=64(tr=64,rt/mesh/idx/tex/cap=0)` (**99.98%** in arena), `chunksResident=2706`, `texDedupHits=2017`, `host_fps=47`, `gs_ms=21.7`, `worker_ms=16.6`, `gl_ms=14.5`, `draws=3533` |
+| Interior + Ocean Drive stress (`stress_flicker.py`) | Vulkan 1.4 | `arenaDraws=362685`, `fallback=91(tr=91,rt/mesh/idx/tex/cap=0)` (**99.97%** in arena), `chunksResident=2778`, `texDedupHits=1951`, `host_fps=53`, `gs_ms=15.8`, `worker_ms=12.6`, `gl_ms=2.1`, `draws=3636` |
+| `missions.py --only 45,46,50,55,94 --seconds 30` | D3D12 | `5/5 ok`, `max_vu1_programs=0.0`, `dark_shots=0`, worst `frame_ms` `33.4–35.1` (`094_GON_C3`: `GPU 0.4–0.5 ms`, `HOST 60 fps`) |
+| `scenes.py compare` (Ref `PS2X_GPU_DRIVEN=0 PS2X_HLE_CLIPPER_REF=1` vs M2) | D3D12 | `8/8 ok`; static `loading=0.08`, `pause_map=0.13`; cutscene `worker_ms 2.7->2.2` / `gl_ms 0.5->0.4`; flyover `worker_ms 3.5->3.0` / `gl_ms 0.7->0.6` |
+| `cutscene_check.py` | D3D12 | `PASS`: sky band black to `151`, max step `18` (`<= 45`) |
+| `tour.py --every 6 --limit 12 --settle 2.0` | D3D12 | `12/12`, `0` restarts (`8 ok`, `3 relocated`, `1 falling`, `0 dark/flicker/slow`), `frame_ms` median `33.3`, `GS-path mean 0.0` |
+| Legacy fallback (`VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0`) | D3D11 | Clean boot into world (`drawn 63 sectors`), `0` errors |
+
+### Frame-time takeaway for Milestone 3–4
+
+In heavy Ocean Drive streaming (`~3,530–3,640` draws/frame), GPU shader execution stays small while `worker_ms` (`12.6–16.6 ms`) and `gs_ms` (`15.8–21.7 ms`) cap `host_fps` at `47–53 fps` because CPU still records and submits individual draw calls. Moving `VcsWorld` into `WorldArena` + Set 1 bindless eliminates per-chunk VB allocation and per-draw texture/constant-buffer updates (`99.97%–99.98%` steady-state coverage) as the prerequisite for Milestone 3 compute frustum/occlusion culling + `ExecuteIndirect` / `vkCmdDrawIndexedIndirectCount`.
+
+---
+
+## 2026-11-29 — GPU-Driven Milestone 3 (Two-Pass Reversed-Z Hi-Z & Multi-Draw Indirect)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`941513b`). See `NATIVE_RENDERER.md` ("GPU-Driven Milestone 3") and `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` for architecture, compute bindings, RenderWare 3.7 correspondence, and flags (`PS2X_HW_INDIRECT=0`, `PS2X_GPU_CULL=0`, `PS2X_HIZ_FREEZE=1`, `hiz freeze|unfreeze`).
+
+### Measured draw-call reduction & Exit Gate (`PS2X_HW_ARENA_STATS=1`, `PS2X_RHI_STATS=1`)
+
+| Benchmark / Gate | Backend | M2 (`PS2X_HW_INDIRECT=0`) | M3 (Hi-Z + Indirect) | Notes |
+|---|---|---|---|---|
+| `bench.py --fps 0` `drive` (`VCS_VSYNC=0`) | D3D12 | `3,852` RHI draws/frame (`gs 8.0 ms`) | **`1,555` RHI draws/frame** (`-59.6%`) | **`2,293` `VcsWorld` subs -> `10.0` `ExecuteIndirect` calls/frame** (`4.0` batches, `0` fallback) |
+| `bench.py --fps 0` `drive` (`VCS_VSYNC=0`) | Vulkan 1.4 | `3,809` RHI draws/frame (`gs 8.0 ms`) | **`1,768` RHI draws/frame** (`-53.6%`) | **`2,293` `VcsWorld` subs -> `10.0` `vkCmdDrawIndexedIndirectCount` calls/frame** (`4.0` batches, `0` fallback) |
+| Standing Downtown `(575, 175)` (`1,753` world subs/frame) | D3D12 | `2,363` RHI draws/frame, `gl_ms 1.72` | **`633` RHI draws/frame** (`-73.2%`), **`gl_ms 1.60`** (`-7.0%`) | `14.0` indirect calls/frame (`6.0` batches) |
+| Standing Downtown `(575, 175)` (`1,753` world subs/frame) | Vulkan 1.4 | `2,395` RHI draws/frame, `gl_ms 1.58` | **`616` RHI draws/frame** (`-74.3%`), **`gl_ms 1.46`** (`-7.6%`) | `14.04` indirect calls/frame (`6.02` batches) |
+| `drive.py --spots 0,1 --seconds 12 --auto` (`PS2X_RHI_DEBUG=1`) | D3D12 & Vulkan | — | `~7.0` indirectCalls/frame (D3D12 `2,114/302`, Vulkan `2,100/301` for `213k–217k` subs) | `0` D3D12 debug errors/warnings (`vulkan-validationlayers` absent on Windows) |
+| `VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` | D3D12 & Vulkan 1.4 | — | **`0 failure(s)`** | Includes `gpu hiz` (odd `15x11` pyramid) & `gpu cull` (Pass 1 + Pass 2 disocclusion + near guard + Frame 1 promotion) |
+| `scenes.py compare` (`PS2X_GPU_CULL=0 PS2X_HW_INDIRECT=0` vs M3) | D3D12 | Ref | **`8/8 ok`** (`loading=0.00`, `pause_map=0.00`, `flyover_base=0.00`, `cutscene_office=0.00`, `flyover_road=0.02`, `gameplay_hud=0.45`, `gameplay_resumed=0.98`) | Flyover steady-state: `1.98` indirectCalls/frame (`595/301` frames, `0` fallback) |
+| `cutscene_check.py` | D3D12 | — | **`PASS`** | Sky band black to `151`, max step `17` (`<= 45`) |
+| `missions.py --only 45,46,50,55,94 --seconds 30` | D3D12 | — | **`5/5 ok`** | `max_vu1_programs=0.0`, `dark_shots=0` across `30` shots, worst `frame_ms` `33.3–39.1` |
+| `tour.py --every 6 --limit 12 --settle 2.0` | D3D12 | — | **`12/12`, `0` restarts** (`8 ok`, `3 relocated`, `1 falling`, `0 dark/flicker/slow`) | `frame_ms` median `33.4`, `GS-path mean 0.0` |
+| Live `hiz freeze` -> sidestep `55 m` -> `hiz unfreeze` | D3D12 | — | **`PASS` (visual verified)** | Frozen foreground/occluded world chunks stayed culled cleanly (`hiz_2_frozen.png`) and restored immediately on unfreeze (`hiz_3_unfrozen.png`) |
+| Legacy fallback (`VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0`) | D3D11 | — | Clean drive spot (`frame_ms=33.3`, `black=0`, `dips=0`) | Non-arena path unaffected |
+
+### Frame-time takeaway for Milestone 4
+
+Milestone 3 collapses all `VcsWorld` API draw submissions by `>100x` (`~1,753–2,293` individual draws -> `10–14` indirect calls/frame, cutting total RHI draws by `54%–75%` and trimming `gl_ms` to `1.46–1.60 ms` on RX 7700 XT). On uncapped `drive` (`bench.py`), main-thread `gs_ms` (`8.0–8.1 ms`) and `worker_ms` (`6.5–6.8 ms`) stay nearly flat because CPU still rebuilds `~2,263` `GpuChunkMeta`/`GpuWorldConstants` structs per frame (`~1.2 MB/frame` via `prepareArenaBatch`) and the remaining `~1,545` RHI draws are individual `VcsLit`/`VcsSkinned`/`fx` draws. Eliminating per-frame CPU constant rebuilds + instancing/indirect batching `VcsLit` props in Milestone 4 targets the remaining `~1,500` draws/frame and CPU GS overhead directly.
+
+---
+
+## 2026-11-30 — Host Frame Pacing (`PS2X_FRAME_LEAD=0`) & `GameThread` Optimization Pass
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`). Addresses real-world Little Havana / `VSync` pacing drops and top `GameThread` host hotspots without visual/semantic regressions.
+
+### Key changes
+- **`PS2X_FRAME_LEAD` default changed to `0` (`ps2_runtime.cpp`):** `gsHwFrameBuildNs() ~ 3 ms` always satisfied the `<= 75%` slack check at `100 fps` (`10 ms`), waking `GameThread` early to overlap with `UploadFrame`/`RenderWorker` and adding `+0.88..+1.09 ms` CPU contention (`87.9 -> 95.7 fps` recovery; `=1`/`=2` remain opt-in).
+- **RSL world & `resolveItems` zero-fill/TLS removal (`src/game/vcs_rsl_world.cpp`):** moved hot per-call vectors to single-thread globals; flattened `Piece` + `settleRegion`/`appendRegion` into POD offsets over persistent buffers (`settleRegion 1.7–2.5% + RtlSizeHeap 0.6–0.8% -> 1.0–1.2%`); replaced `table.arena.resize()` (`resolveItems`) and `out.resize()` (`gsVif`) with `reserve` + `insert` (`o_memset` dropped from `2.1%` out of `<0.4%`, driving Little Havana `game_ms 9.01 -> 8.77 ms`); coalesced contiguous `CNT`/`CALL` `addPages` + `insert` in `flattenBlock`.
+- **Collision, RW transform, HD World, Anim, and VU0 fast paths:** shrunk `runProcessColNative` inline arrays (`32`/`64`/`128`, hoisted `Vu0RoundGuard`, fixed `hitSphBPtr[bi]`, `vcs_collision_native.cpp`); simplified `rwMatrixMulDirect` SSE range checks to a single `(2*v + 0x01000000) | zeroMask` `minSafe` accumulator (`vcs_overrides.cpp`); removed `lock xadd` atomics, duplicate `bufferUsed()`, and eager `fromBuiltList()` calls from `sectorHook`/`drawableNow` (`vcs_world_hd.cpp`); cached node frame pointers (`frames[128]`) in `statesApart` and eliminated double `R5900Context` copies on `slices == 1` (`vcs_anim.cpp`); replaced stack store-forwarding + post-`fused` `operand()` clamps in `boxClipCore` (`0x0CF8`) and `matrixTimes3Core` (`0x0E98`/`0x0EB8`) with `_mm_shuffle_ps` (`vcs_vu0_native.cpp`, `matrixTimes3Core 1.5% -> 0.7–0.9%`, `boxClipCore 1.0% -> 0.5–0.6%`).
+
+### Measured ThinLTO results (post-final edit)
+
+| Scenario | Backend | Before / Reference | Final ThinLTO | Notes |
+|---|---|---|---|---|
+| Little Havana drive (`3840x1620`, `VCS_FPS=100`, `VCS_VSYNC=2`) | Vulkan 1.4 | `94.2 fps` (`game=9.01 ms`, `p50=10.1`, `max=19.7`) | **`95.0 fps`** (`game=8.91 ms`, `p50=10.1`, `p95=12.6`, `max=17.4`, `>20ms=0`) | `w5_vk` measured `95.3 fps` (`game=8.77 ms`) |
+| Little Havana drive (`3840x1620`, `VCS_FPS=100`, `VCS_VSYNC=2`) | D3D12 | — | **`90.9 fps`** (`game=9.54 ms`, `p50=10.7`, `p95=13.5`, `max=22.9`, `>20ms=1`, `>25ms=0`) | — |
+| Little Havana drive (`VCS_VSYNC=1`, `VCS_FPS=100`) | Vulkan / D3D12 | `70.5–74.1 fps` (`14–79` `>20ms`) | **`95.0 fps`** Vk (`game=9.04`, **`0` `>20ms`**) / **`92.4 fps`** D3D12 (`game=9.36`, **`0` `>20ms`**) | Zero frames `>20 ms` under `VSync=1` |
+| `bench_avenue.py` (`3840x2160`, unrestricted `101 peds`, `53 <200m`) | Vulkan | `14.16 ms` (`70.6 fps`, `>25ms 214`, `2026-11-27`) / `13.46 ms` (`74.3 fps`, `>25ms 23`, `2026-11-28`) | **`9.61 ms`** (**`104.1 fps`**, `game=8.26`, `host=1.53`, `p99=13.5`, **`>25ms=0`, `>33ms=0`**) | Across `11,006` frames |
+| Standing spots (`havana` / `police` / `avenue`, `VCS_FPS=100`, `VCS_TIMING=1`) | Vulkan | — | **`99.9` / `99.9` / `99.6 fps`** (`game 7.24 / 6.24 / 8.39 ms`, `>20ms=0/1/0`) | Stable ~`100 fps` lock |
+| Correctness gates (`VCS_SELFTEST=1 PS2X_RHI_DEBUG=1`, Hi-Z freeze, `scenes.py compare`, `cutscene_check.py`, `hdworld_missions.py`, `*_VERIFY=1`) | D3D12 + Vulkan 1.4 | — | **`0` selftest failures, `8/8` scenes, `6/6` missions, `PASS` cutscene/Hi-Z, `0` parity diffs (`col`/`rwframe`/`spheretest`/`vu0`/`rsl`)** | Isolated `VCS_NATIVE_RSL_RENDER_VERIFY=1` (`vcs_rsl_render_native.cpp` untouched): `760/2.88M` diffs |
+
+---
+
+## 2026-12-14 — Frente 2: Port de Arquitetura GS / Sync / Vulkan Cache / VU1 Untimed / `register_split` / FSR 1 (`Tasks 2.1`–`2.7`)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`, commit `a95a72c`). Ports completos das Tasks `2.1`–`2.7` do Master Plan (`docs/superpowers/plans/2026-12-13-sa-improvements-master-plan.md`):
+- **Task 2.1:** deduplicação de texturas independente de `tbp0` (`VCS_TEXKEY_ANYADDR`), preservação de origem `m_uploadAtOrigin` (`VCS_TEXKEY_ORIGIN`), AF somente em 3D (`VCS_ANISO_3D`) e mips `TEX1` em 3D (`VCS_TEX1_MIPS`).
+- **Task 2.2:** contenção `RenderWorker ↔ GsStage` (`PS2X_GS_BATCH=32`, `PS2X_GS_HOLD=32`, cache lines 64B, `producerWaitingFrame`).
+- **Task 2.3:** elimina fences síncronos em `sceGsSyncPath` (`addIoReadAtPc` para `VIF1_STAT`/`GIF_STAT`, fila postada `addIoStorePostedAtPc`, espaço rápido `PS2_FAST_RAM` de 128 MB em `ps2_memory`).
+- **Task 2.4:** deduplicação de present (`ps2ShouldPresentHostTick` incluindo VSync, `VCS_PRESENT_DEDUP_MS=50`, `PS2X_PRESENT_REPEAT_MS=8`) e `VkPipelineCache` persistente (`vk_pipelines.bin`) + submit antecipado Vulkan.
+- **Task 2.5:** compilação de programas VU1 untimed (`vcs_hle_untimed.cpp`, `ERLENG`/`ESADD` host, CFG MAC backward BFS, `MAX`/`MINI` raw-bit).
+- **Task 2.6:** `[general].register_split = 10` em `game/vcs/{overrides,vcs}.toml` (10 partes `~1.20 MB` fora de unity + `PREPEND` no `ps2xRuntime`).
+- **Task 2.7:** upscaling espacial FSR 1 (EASU 12-tap + RCAS 5-tap + `exposure^2`) em D3D11/D3D12/Vulkan e `display.render_pct` (`100/85/77/67/59/50`, `Off` / `100%` por padrão).
+
+### Exit Gate ThinLTO (post-`a95a72c`)
+
+| Medição (`vcs.exe --opt lto`) | Backend / Config | Resultado Observado | Notas |
+|---|---|---|---|
+| `tools/cruise.py run` (`8330 frames`, `138.9 s`) | D3D12, `60 fps` cap | **`60.0 fps`**, `p50 16.7`, `p99 17.0`, `p99.9 18.2`, `max 39.8 ms`, `hitches 3` | **`0/344` (`5+`)**, **`0/114` (`20+`)**, **`0/41` (`50+`)** frames `>20 ms` em rajadas de textura (`decode 0.0–0.3`, `create 0.0 ms`, `112.1 tex/s`) |
+| `tools/bench.py` (`6` cenários) | D3D12, `60 fps` | **`60.0 fps`** em todos (`fortbaxter game 4.0`, `city_575_175 5.5` / `2204 draws`, `drive 7.5` / `3573 draws`) | `worker 1.1–6.3 ms`, `render 0.3–1.1 ms` |
+| `tools/bench_avenue.py --rounds 2` (`4K`, card `user`, pop irrestrita) | Vulkan 1.4 | `frame 16.54 ms`, **`game 8.04 ms`**, `host 16.54 ms`, `p99 21.3 ms`, `>25ms 0`, `>33ms 0` | `84 peds` (`40 <200m`), `vcs.ini` `display.scale=0` (`3840x2160` nativo) |
+| `bench_avenue.py` A/B (`VCS_FPS=0 VCS_VSYNC=0`, `4K`, 1 round) | Vulkan vs D3D12 | Vulkan `frame 16.53` (**`game 8.13`**, `>33ms 0`) / D3D12 `frame 16.81` (**`game 8.33`**, `>33ms 0`) | Host limitado pelo pass de pixel em `3840x2160` nativo |
+| `bench_avenue.py` A/B FSR 1 (`4K`, `VCS_UPSCALE=1`, `VCS_RENDER_PCT=100,67`) | Vulkan 1.4 (`100%` bypass vs `67% -> 4K`) | `100%`: `frame 16.82 ms` (`59.5 fps`, `game 8.76`, `host 16.61`, `p99 22.3`, `>25ms 26`, `>33ms 7`) → **`67%` FSR 1: `frame 10.99 ms` (`91.0 fps`, `game 9.61`, `host 1.66`, `p99 15.8`, `>25ms 4`, `>33ms 1`)** | **`2573x1447 -> 3840x2160` (`+53%` fps / `-34.7%` frame time)** com `93 peds` (`47 <200m`) |
+| Portões de corretude (`--opt lto`) | D3D11 + D3D12 + Vulkan + Null | **`0` falhas selftest (4 backends)**, **`8/8` scenes (Vulkan e D3D12)**, **`6/6` `hdworld_missions`**, **`96/96` `controls_check`**, **`40/40` `menu_check`**, `cutscene_check` `PASS`, `saves.py` `ok`, `check_upscale` `PASS` (3 backends + lock) | `recompile.py --check` current; `vu1_recomp.py --self-test` ok |
+
+---
+
+## 2026-12-23 - Who calls memcpy and memset; the PS2Recomp fixes measured
+
+Ryzen 7 5800X, RX 7700 XT, ThinLTO, `bench_avenue.py` at 4K with FSR 67 %, the build before (`base`) and after (`new`)
+alternated.
+
+- **The profiler walks through the system's DLLs** (`src/debug/profiler.cpp`): `VCS_PROFILE_CALLERS=memset,memcpy` had no
+  callers, because a frame in the C runtime ended the walk. What it showed:
+
+  | Function | Share of the game thread | Called from |
+  |---|---|---|
+  | memset | 3.6 % | `vector::resize` clearing bytes the RSL items' copies then overwrite |
+  | memcpy | 3.3 % | the same copies, at the kick (`observe`, `flattenBlock`) |
+  | `ZwGetWriteWatch` | 2.9 % | the write watch's fold, once per kick |
+  | shown as `strchr` | 1.2 % | `getenv("VCS_SFXMOD")` on every voice of every sound update |
+
+- **Changed:** the items' bytes live in a buffer that does not clear (`ByteBuf`, `vcs_rsl_world.cpp`), and `VCS_SFXMOD` is
+  read once. In the profile the memset and the `getenv` are gone, but memcpy went from 3.3 to 6.6 %: it now waits for the
+  memory the clearing used to bring in. Net 3.6 + 3.3 + 1.2 = 8.1 % to 6.6 %: about 1.5 % of the game thread, 0.1 ms.
+- **On the benchmark that is below the noise:** game ms, base 6.87; new 7.14 and 6.73. Two drives of the same build differ
+  by 0.41 ms. The PS2Recomp fixes of the same day (PS2RECOMP_PATCHES.md) are in `new` too: no gain and no loss to see.
+- **Measuring:** check that nothing else runs. A file comparison left in the background and another game under test had
+  put the same `base` build anywhere from 6.87 to 9.75 ms.
+- **Left as they are:** the list and entity guards (1.5 %), which are there for safety; the write watch's fold, whose place
+  in the frame is what makes skipping a copy correct; the matrix functions, already SSE.
+- Checked: `VCS_RSL_ITEMS_VERIFY=1` on the avenue, 4.6 million draws and ops and 815 thousand blocks, 0 differ; self-test 0
+  failures on the four backends; `scenes.py compare` 8/8.
+
+### PGO against ThinLTO on the same code (2026-12-23)
+
+The profile trained again on this code (`--opt pgo --train`), and a second build with most of the game's functions taken
+out of it: `llvm-profdata merge --no-function=...` dropped 9,665 of 21,143 entries. **889 of the game's functions were
+still in it** (named `fn_...` or after a library function, all ending in `_0x<address>`; the filter looked for `FUN_`), so
+the build below is not yet "our functions only", and that one was not measured. Avenue benchmark, game ms per drive (the
+first two of ThinLTO are from the comparison above, an hour earlier):
+
+| Build | Drives | Mean | Against ThinLTO | Frame |
+|---|---|---|---|---|
+| ThinLTO (what players get) | 7.14, 6.73, 7.09, 6.96 | 6.98 | | 8.19 ms |
+| PGO, whole profile | 6.43, 6.62, 6.55 | 6.53 | -6.4 % | 7.69 ms |
+| PGO, most game functions out | 6.63, 6.66, 6.83, 6.91 | 6.76 | -3.2 % | 7.88 ms |
+
+- Three drives left out: ThinLTO 8.27 and PGO 10.15 (before the load was recorded, cause unknown) and ThinLTO 8.69 (a
+  remote desktop session used 32 s of CPU during the drive).
+  With them in, the means are 7.48 / 7.44 / 6.76 and the medians 7.12 / 6.59 / 6.75.
+- The whole profile's drives are all faster than ThinLTO's; the other profile's overlap them. The 20-30 % noted in
+  October and December came from `bench.py`'s spots and older code; it does not show on the avenue now. Why was not looked
+  into (`bench.py` was not run again).
+- ThinLTO stays the default. A profile that is to be shipped must first lose every name ending in `_0x<address>` too, and
+  be measured again; it also has to be trained again as the code changes.
+
+## 2026-12-26 - Ideas from PengVIn: threads, pipelines made ahead, 2 MB code pages
+
+Studied in PengVIn (GPL-3.0; another architecture, the same card and driver) and written anew here. Ryzen 7 5800X, RX 7700 XT,
+RADV; the picture hidden, uncapped (`VCS_FPS=0 VCS_TIMING=1 VCS_MIN_STEP=0.05`), standing at (575, 175) and (-655, 755). Two runs of
+the game differ by more than these changes do (other traffic, other peds), so each was switched back and forth in one running game,
+A B B A, 2.3 s each (control commands `threads`, `largecode`), and the medians compared.
+
+- **Thread priorities** (`src/platform/thread_role.h`, on). The four threads a frame waits for - main, game, GS stage, render
+  worker - at nice -5 (Windows: above normal), those nobody waits for - saving caches, pipelines made ahead, the log - at 10 (below
+  normal). With 16 other busy processes: 70.9 -> 86.4 fps (+22 %) and 65.5 -> 75.4 (+15 %). On a quiet system: -0.9 % and +0.9 %,
+  the noise. Linux lets a user raise a priority only as far as RLIMIT_NICE (CachyOS: enough); where it is refused the log says so
+  once and nothing else changes.
+- **Threads on cores of their own** (`VCS_PIN_THREADS=1`, off): 174.3 -> 164.9 fps (-5.4 %) and 166.7 -> 161.8 (-3.0 %).
+- **Pipelines made ahead** (`src/rhi/vulkan/vk_used_pipelines.h`, on; Vulkan only). `VkPipelineCache` makes a known pipeline cheap
+  (0.1 ms), but after a driver or game update each is compiled at its first draw. The device now keeps what its pipelines are made
+  from (SPIR-V and state, 240 KB) and makes them on background threads while the game loads. A tour of three districts by day and
+  night with the driver's caches cold: 54 made on the render thread, 134 ms in all, the longest 6.7 ms -> 8, 20 ms, 5.4 ms (what
+  is left is made at start: compute). The first session ever still makes them as they come. A pipeline not used for 20 sessions
+  leaves the list.
+- **Code in 2 MB pages** (`src/platform/large_code.h`, `VCS_LARGE_CODE=1`, off; Linux). 48 of the 49 MB of code moved to 2 MB pages
+  (the file's own cannot be: the disc is NTFS), but the game thread's time went from 4.21 to 4.18 ms on average over six pairs, and
+  the frame rate by -1.7 % and +1.6 %: no gain, for 48 MB more memory.
+
+**Frames in step with the display** (`src/platform/display_pace.h`, Display > Follow the display, on). The main loop's timer
+runs at the rate SDL gives for the monitor; the monitor runs on its own clock. Each time the two drift past each other a frame is
+replaced before it is shown and the one before it stays for two refreshes. With `VK_EXT_present_timing` the driver tells when each
+frame's first pixel went out: the timer now keeps a whole number of refreshes between frames, at a fixed point between two, and
+leaves a point that shows frames unevenly for another. Measured on an invisible KWin (`kwin_wayland --virtual`, 60 Hz) with the
+timer 1 % off (`VCS_DISPLAY_HZ=60.6`), off and on by turns three times, 12 s each: 42 of 2184 frames uneven without it, 0 of 2160
+with it. The price is delay: from the present to the screen 19.8 ms instead of 17.5 (+2.3 ms). A drift of 1 % is far more than a real monitor's; how often it happens there was not measured, as it needs a window on the desktop. Not used: at a cap that is
+not a whole number of refreshes, on a variable refresh, with "allow tearing", on D3D11 / D3D12, and where the driver or desktop does
+not tell. The self-test runs it against a made-up display (six compositor deadlines, four drifts, jitter).
+
+**AMD Anti-Lag 2** (`VK_AMD_anti_lag`, Display > AMD Anti-Lag 2, off). The driver holds the main loop just before it reads the
+input until the card can take the frame. It only helps where the card is the limit. 3840x2160 with FSR 4.1 Quality, uncapped,
+83 fps: from input to the GPU being done 48.3 ms -> 42.3 ms once settled (-12 %), at the same 83 fps; off and on by turns three
+times in one run, 9 s each, without the tick before the present in either (`PS2X_PRE_PRESENT_TICK=0`), so the gain is the
+driver's. With it on, the tick before the present (`PS2X_PRE_PRESENT_TICK`) is skipped: it would read
+the input before the wait. The brightness probe of the control channel waits for the GPU every frame and hides all of this:
+measure with `PS2X_FRAME_STATS=0`.
+
+**What malloc keeps** (`src/platform/malloc_limits.h`, Linux). A soak on the invisible KWin rose from 976 to 1267 MB in 45 minutes, in
+steps of 17 MB, each at a switch between window and full screen. Not a leak in the game: with `MALLOC_ARENA_MAX=1` the same
+switches cost 8 MB and then nothing. glibc raises the size from which a block is a mapping of its own up to 32 MB, so big freed
+blocks stayed in the arena of each thread that had used one. With the threshold fixed at 2 MB: 24 switches +113 MB -> -10 MB, 32
+more +1 MB, and the save starts at 430 MB instead of 494. Uncapped at four spots, side by side: 133.2 / 133.6, 102.9 / 100.9, 76.8 /
+76.4, 119.1 / 119.8 fps, at most 4 page faults a frame. Windows' heap gives blocks of a megabyte and more a mapping of their own.
+
+**What is left of the growth** (2026-12-26, Linux, on an invisible KWin at 1080p, FSR 4.1, the AI driving). Memory of the process's
+own (RssAnon), with a new spot every 58 s for 110 minutes: 859 MB after 1 minute, 1052 after 30, 1070 after 60, 1080 after 80, 1093 at
+the end - 0.8, 0.5 and 0.3 MB a minute over the three half hours from minute 20, in steps with flat stretches between. Its parts:
+
+- The recordings (`VCS_RSL_RECORDINGS_MB`, 256): a spot every 20 s for 15 minutes ends at 988 MB with 256 and at 840 with 64, the
+  recordings holding 243 and 53 MB. They fill as new streets are driven, then stay under the limit.
+- Window and full screen: 695 switches in 50 minutes left nothing behind; the two states differ by about 15 MB.
+- The disc image is mapped: the pages read of it count in the process's total (459 MB after 46 minutes) and are the system's to take
+  back. They, not a leak, are why the total (VmRSS) goes on rising, to 1804 MB here.
+
+Not found: what the last small steps are. Lists that double when they are full would look like them.

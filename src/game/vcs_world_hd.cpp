@@ -91,12 +91,18 @@ namespace vcs::world_hd
         constexpr float kKeepMargin = 110.0f;
 
         std::atomic<int> g_radius{0};
+        std::atomic<int> g_dynCap{3};
+        int activeRadius()
+        {
+            return std::min(std::clamp(g_radius.load(std::memory_order_relaxed), 0, 3),
+                            std::clamp(g_dynCap.load(std::memory_order_relaxed), 1, 3));
+        }
         uint8_t *g_ram = nullptr;
         PS2Runtime::RecompiledFunction g_choose = nullptr, g_areaForPosition = nullptr, g_swap = nullptr, g_drop = nullptr,
                                        g_flush = nullptr, g_draw = nullptr, g_sector = nullptr, g_levelLoad = nullptr;
         constexpr uint32_t kSectorDraw = 0x00240ED8u; // FUN_00240ED8(level, record)
         constexpr uint32_t kPacketBuffer = 0x00520F90u; // the frame's packet buffer (FUN_00476770: its use)
-        std::atomic<uint32_t> g_sectorCalls{0}, g_sectorSkips{0}, g_bufferPeak{0};
+        uint32_t g_sectorCalls = 0, g_sectorSkips = 0, g_bufferPeak = 0;
         double g_costUs = 0.0, g_costPeakUs = 0.0;
         uint64_t g_costPeakFrame = 0;
         struct Cost // adds its scope's time to the frame's
@@ -401,7 +407,7 @@ namespace vcs::world_hd
         double g_lateQuietUntil = 0.0; // after a jump of the camera (teleport, campose)
         std::array<uint8_t, 0x8000> g_lateWhy{};   // g_oscWhy at the last build that left it out
         std::array<uint32_t, 0x8000> g_lateEntry{};
-        std::atomic<uint32_t> g_fadeDraws{0};
+        uint32_t g_fadeDraws = 0;
         const bool g_drawDiff = std::getenv("VCS_HD_DRAWDIFF") != nullptr; // (below: drawDiffFrame)
         uint32_t g_dropLogged = 0;
 
@@ -449,13 +455,42 @@ namespace vcs::world_hd
         }
 
         // ---- the geometry table ----
+        constexpr uint32_t kRingPush = 0x0023B830u, kHeapFree = 0x002BC9F8u, kPacketHeapObject = 0x006F3DB8u;
+        // Rule 1 toggle: VCS_HD_SWEEP_BOUNDS=0 restores unbounded kMaxGid scans across table & unguarded freePacket calls.
+        bool sweepBoundsGuard()
+        {
+            static const bool enabled = !(std::getenv("VCS_HD_SWEEP_BOUNDS") && *std::getenv("VCS_HD_SWEEP_BOUNDS") == '0');
+            return enabled;
+        }
+        uint32_t tableCount()
+        {
+            if (!sweepBoundsGuard())
+                return kMaxGid;
+            if (!g_ram || !valid(g_info, 0x130u))
+                return 0u;
+            const uint32_t count = rd32(g_info + 0x12Cu);
+            return count <= kMaxGid ? count : kMaxGid;
+        }
+        bool inPacketHeap(uint32_t packet)
+        {
+            if (!sweepBoundsGuard())
+                return g_ram && valid(packet, 16u);
+            if (!g_ram || !packet || (packet & 0xFu) != 0u || !valid(packet, 16u))
+                return false;
+            const uint32_t hBase = rd32(kPacketHeapObject + 0xCu);
+            const uint32_t hSize = rd32(kPacketHeapObject);
+            if (hBase >= 0x00100000u && hSize >= 0x1000u && packet >= hBase &&
+                uint64_t(packet) < uint64_t(hBase) + uint64_t(hSize))
+                return true;
+            return packet >= vcs::memory::kPacketHeapBase &&
+                   packet < vcs::memory::kPacketHeapBase + vcs::memory::kPacketHeapSize;
+        }
         uint32_t tableEntry(uint32_t gid) { return rd32(g_info) + gid * 0xCu; }
 
         // VCS_HD_PKTDEBUG=1: every cached packet put on the free ring (by the game: its caller; by us: 0xF000000n, the
         // site) and every free from the packet heap, checked: a packet put on twice before it is freed, a packet freed
         // while a table entry still holds it ([hdworld-pkt] lines)
         const bool g_pktDebug = std::getenv("VCS_HD_PKTDEBUG") != nullptr;
-        constexpr uint32_t kRingPush = 0x0023B830u, kHeapFree = 0x002BC9F8u, kPacketHeapObject = 0x006F3DB8u;
         PS2Runtime::RecompiledFunction g_ringPush = nullptr, g_heapFree = nullptr;
         struct Pending
         {
@@ -477,8 +512,9 @@ namespace vcs::world_hd
             if (!g_pktDebug || !packet)
                 return;
             uint32_t holder = 0;
+            const uint32_t count = tableCount();
             if (g_ram && valid(g_info, 4u))
-                for (uint32_t gid = 1, table = rd32(g_info); gid < kMaxGid && !holder; ++gid)
+                for (uint32_t gid = 1, table = rd32(g_info); gid < count && !holder; ++gid)
                     if (valid(table + gid * 0xCu, 0xCu) && rd32(table + gid * 0xCu + 4u) == packet)
                         holder = gid;
             std::lock_guard<std::mutex> lock(g_pendingMutex);
@@ -516,6 +552,45 @@ namespace vcs::world_hd
         std::unordered_map<uint32_t, uint32_t> g_registered; // gid -> the geometry of ours its table entry holds
         uint32_t g_maxGid = 0; // the highest gid any piece names (the table's used part)
 
+        // Flat mirrors indexed directly by gid for hot per-record visibility/texture checks in entryOk()/good();
+        // g_registered/g_game/g_gameCopies stay in sync for logging and VCS_HD_FLAT_MAP=0 fallback.
+        constexpr uint32_t kFlatGids = 0x10000u;
+        bool flatMapEnabled()
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("VCS_HD_FLAT_MAP");
+                return !(e && e[0] == '0');
+            }();
+            return on;
+        }
+        std::array<uint32_t, kFlatGids> g_registeredFlat{};
+        std::array<uint32_t, kFlatGids> g_gameCopyA{};
+        std::array<uint32_t, kFlatGids> g_gameCopyB{};
+        std::array<uint8_t, kFlatGids> g_gameCopyCount{};
+
+        void clearGameFlat() { g_gameCopyCount.fill(0u); }
+        void recordGameFlat(uint32_t gid, uint32_t val)
+        {
+            if (gid >= kFlatGids)
+                return;
+            const uint8_t n = g_gameCopyCount[gid];
+            if (n == 0u)
+            {
+                g_gameCopyA[gid] = val;
+                g_gameCopyCount[gid] = 1u;
+            }
+            else if (n == 1u)
+            {
+                if (g_gameCopyA[gid] != val)
+                {
+                    g_gameCopyB[gid] = val;
+                    g_gameCopyCount[gid] = 2u;
+                }
+            }
+            else if (n == 2u && g_gameCopyA[gid] != val && g_gameCopyB[gid] != val)
+                g_gameCopyCount[gid] = 3u;
+        }
+
         // What the game's slots hold now: gid -> geometry, from the pairs of every piece of its three cell slots and its
         // three area slots. An entry is good when it is ours or this; anything else is stale - the game never clears an
         // area's entries (geometry and textures alike) when it unloads it, and reads the next area into that buffer.
@@ -532,6 +607,7 @@ namespace vcs::world_hd
         {
             g_game.clear();
             g_gameCopies.clear();
+            clearGameFlat();
             // the current and the next slots only: the third (level + 0x258 / 0x25C) is the one being read into - its piece
             // pointers are recorded before the asynchronous read lands, over what the buffer held before
             for (uint32_t k = 0; k < 2; ++k)
@@ -548,10 +624,13 @@ namespace vcs::world_hd
                     for (uint32_t j = 0; j < count; ++j)
                     {
                         const uint32_t gid = rd32(pairs + j * 8u);
-                        if (gid < kMaxGid)
-                            g_maxGid = std::max(g_maxGid, gid);
-                        g_game.try_emplace(gid, rd32(pairs + j * 8u + 4u));
-                        g_gameCopies.insert(uint64_t(gid) << 32 | rd32(pairs + j * 8u + 4u));
+                        if (gid == 0 || gid >= tableCount())
+                            continue;
+                        g_maxGid = std::max(g_maxGid, gid);
+                        const uint32_t geom = rd32(pairs + j * 8u + 4u);
+                        g_game.try_emplace(gid, geom);
+                        g_gameCopies.insert(uint64_t(gid) << 32 | geom);
+                        recordGameFlat(gid, geom);
                     }
                 }
                 const uint32_t as = rd32(g_level + (k ? 0x254u : 0x24Cu));
@@ -565,8 +644,10 @@ namespace vcs::world_hd
                     continue;
                 for (uint32_t j = 0; j < count; ++j)
                 {
-                    g_game.try_emplace(rd16(pairs + j * 8u), rd32(pairs + j * 8u + 4u));
-                    g_gameCopies.insert(uint64_t(rd16(pairs + j * 8u)) << 32 | rd32(pairs + j * 8u + 4u));
+                    const uint32_t gid = rd16(pairs + j * 8u), geom = rd32(pairs + j * 8u + 4u);
+                    g_game.try_emplace(gid, geom);
+                    g_gameCopies.insert(uint64_t(gid) << 32 | geom);
+                    recordGameFlat(gid, geom);
                 }
             }
             g_gameState = slotState();
@@ -583,6 +664,19 @@ namespace vcs::world_hd
         {
             if (!now)
                 return false;
+            if (flatMapEnabled() && gid < kFlatGids)
+            {
+                if (g_registeredFlat[gid] == now)
+                    return true;
+                const uint8_t n = g_gameCopyCount[gid];
+                if (n == 0u)
+                    return false;
+                if (g_gameCopyA[gid] == now || (n >= 2u && g_gameCopyB[gid] == now))
+                    return true;
+                if (n <= 2u)
+                    return false;
+                return g_gameCopies.count(uint64_t(gid) << 32 | now) != 0;
+            }
             const auto mine = g_registered.find(gid);
             if (mine != g_registered.end() && mine->second == now)
                 return true;
@@ -594,8 +688,11 @@ namespace vcs::world_hd
         // our geometry into the entry when it is empty or stale (the game's current entries are never touched)
         void enter(const Piece &piece, uint32_t owner, Cell &cell)
         {
+            const uint32_t count = tableCount();
             for (const auto &[gid, geometry] : piece.pairs)
             {
+                if (gid == 0 || gid >= count)
+                    continue;
                 g_maxGid = std::max(g_maxGid, gid);
                 cell.geometry[gid] = geometry;
                 const uint32_t e = tableEntry(gid), now = rd32(e);
@@ -604,6 +701,8 @@ namespace vcs::world_hd
                 if (now)
                     ++g_reclaimed;
                 g_registered[gid] = geometry;
+                if (gid < kFlatGids)
+                    g_registeredFlat[gid] = geometry;
                 if (const uint32_t packet = rd32(e + 4u))
                 {
                     freePacket(packet, 1u);
@@ -622,7 +721,11 @@ namespace vcs::world_hd
                 const uint32_t e = tableEntry(gid);
                 const auto mine = g_registered.find(gid);
                 if (mine != g_registered.end() && mine->second == geometry)
+                {
                     g_registered.erase(mine);
+                    if (gid < kFlatGids)
+                        g_registeredFlat[gid] = 0u;
+                }
                 if (rd32(e) != geometry)
                     continue; // the game took the entry over
                 const auto game = g_game.find(gid);
@@ -685,7 +788,8 @@ namespace vcs::world_hd
             if (g_freed.empty() || !valid(g_info, 4u))
                 return;
             const uint32_t table = rd32(g_info);
-            for (uint32_t gid = 1; gid <= g_maxGid && gid < kMaxGid; ++gid)
+            const uint32_t count = tableCount();
+            for (uint32_t gid = 1; gid <= g_maxGid && gid < count; ++gid)
             {
                 const uint32_t e = table + gid * 0xCu, packet = rd32(e + 4u), geometry = rd32(e);
                 for (const auto &[from, to] : g_freed)
@@ -695,7 +799,7 @@ namespace vcs::world_hd
                         wr32(e, game != g_game.end() ? game->second : 0u);
                         break;
                     }
-                if (packet && packetPointsInto(packet))
+                if (packet && inPacketHeap(packet) && packetPointsInto(packet))
                 {
                     freePacket(packet, 3u);
                     wr32(e + 4u, 0);
@@ -734,14 +838,14 @@ namespace vcs::world_hd
             g_pushed.clear();
             if (!valid(g_info, 4u))
                 return;
-            const uint32_t table = rd32(g_info);
+            const uint32_t table = rd32(g_info), count = tableCount();
             for (bool more = true; more;)
             {
                 more = false;
-                for (uint32_t gid = 1; gid <= g_maxGid && gid < kMaxGid; ++gid)
+                for (uint32_t gid = 1; gid <= g_maxGid && gid < count; ++gid)
                 {
                     const uint32_t e = table + gid * 0xCu, packet = rd32(e + 4u);
-                    if (!packet || gone.count(packet) || !callsInto(packet, gone))
+                    if (!packet || !inPacketHeap(packet) || gone.count(packet) || !callsInto(packet, gone))
                         continue;
                     freePacket(packet, 4u);
                     wr32(e + 4u, 0);
@@ -1084,6 +1188,7 @@ namespace vcs::world_hd
             g_empty.clear();
             g_retry.clear();
             g_registered.clear();
+            g_registeredFlat.fill(0u);
             ++g_version;
         }
 
@@ -1338,8 +1443,11 @@ namespace vcs::world_hd
                     return true;
                 return good(gid, now);
             };
+            auto keepLod = [&](uint16_t id) {
+                return g_keepLod.test(id) || std::find(std::begin(kAlwaysKeepLod), std::end(kAlwaysKeepLod), id) != std::end(kAlwaysKeepLod);
+            };
             auto replaced = [&](uint16_t id, uint32_t r, bool fromExtra) {
-                if (g_keepLod.test(id) || std::find(std::begin(kAlwaysKeepLod), std::end(kAlwaysKeepLod), id) != std::end(kAlwaysKeepLod))
+                if (keepLod(id))
                     return false;
                 if (condGids.count(rd16(r + 2u)))
                     return fromExtra && slotCondHd.any(half(rd16(r + 4u)), half(rd16(r + 6u)), half(rd16(r + 0xAu)));
@@ -1395,6 +1503,8 @@ namespace vcs::world_hd
                     wr32(e, mine->second);
                     wr32(e + 8u, c->owner);
                     g_registered[gid] = mine->second;
+                    if (gid < kFlatGids)
+                        g_registeredFlat[gid] = mine->second;
                     ++g_reclaimed;
                     return true;
                 }
@@ -1516,12 +1626,19 @@ namespace vcs::world_hd
                         const bool isCond = !skipWhy && condGids.count(gid) != 0;
                         const bool skipTwin = !skipWhy && drawMode() >= 3 && id >= kLodIds && !isCond && twin(r);
                         const bool skipDupe = !skipWhy && id < kLodIds && !keepDupes && sameSphere(r, id, gid);
+                        static const bool showHiddenExtra = std::getenv("VCS_HD_SHOW_HIDDEN_EXTRA") && *std::getenv("VCS_HD_SHOW_HIDDEN_EXTRA") == '1';
+                        const int sw = skipWhy ? -1 : switched(id);
+                        // Respect the extra cell's own 0x8000 (hidden) flag unless an active switch or keepLod overrides it (#90);
+                        // forcing flag 1 -> 0 un-hid Fort Baxter LOD slabs (5889/5890) over detailed streets while cells reloaded.
+                        const bool cellHidden = !skipWhy && !showHiddenExtra && (rd16(r) & 0x8000u) != 0 && !keepLod(id);
+                        const int hide = sw >= 0 ? sw : (cellHidden ? 1 : 0);
                         if (probing && probeNear(r))
                             std::fprintf(stderr, "[hdprobe]   cell %d,%d id %5u gid %5u at %.0f,%.0f r %.0f mat 0x%08x flag %u -> %s\n", c->x, c->y, id, gid,
                                          half(rd16(r + 4u)), half(rd16(r + 6u)), half(rd16(r + 0xAu)), rd32(r + 0xCu), rd16(r) >> 15,
                                          skipWhy ? skipWhy : skipTwin ? "SKIPPED (twin)" : skipDupe ? "SKIPPED (dupe)" :
-                                         id >= kLodIds && replaced(id, r, true) ? "coarser, replaced" :
-                                         switched(id) == 1 ? "added, switched off" : switched(id) == 0 ? "added, switched on" : "added");
+                                         sw == 1 ? "added, switched off" : sw == 0 ? "added, switched on" :
+                                         cellHidden ? "hidden by cell" :
+                                         id >= kLodIds && replaced(id, r, true) ? "coarser, replaced" : "added");
                         if (skipWhy)
                             continue;
                         const float near = std::hypot(half(rd16(r + 4u)) - camX, half(rd16(r + 6u)) - camY); // (its centre)
@@ -1540,6 +1657,14 @@ namespace vcs::world_hd
                         }
                         if (skipDupe)
                             continue; // (the same detailed sector under another id: above)
+                        if (hide == 1)
+                        {
+                            taken.set(id);
+                            takenBy[id] = c;
+                            out[k].push_back({id, r, c->cx - scx, c->cy - scy, -zShift, 1});
+                            ++total;
+                            continue;
+                        }
                         const bool glowing = id >= kLodIds && replaced(id, r, true);
                         if (glowing && (!glowNow || isCond))
                         {
@@ -1548,10 +1673,7 @@ namespace vcs::world_hd
                         }
                         taken.set(id);
                         takenBy[id] = c;
-                        int hide = switched(id);
-                        if (hide < 0)
-                            hide = 0;
-                        if (id < kLodIds && hide != 1)
+                        if (id < kLodIds)
                             detailed.emplace(centreKey(r), Sphere{id, gid, half(rd16(r + 0xAu))});
                         out[k].push_back({id, r, c->cx - scx, c->cy - scy, -zShift, hide});
                         g_oscSource[id] = (uint64_t(uint32_t(c->y)) << 32 | uint32_t(c->x)) + 1u;
@@ -1811,6 +1933,8 @@ namespace vcs::world_hd
             {
                 if (g_level)
                     dropAll(false); // another level's data: the table is not what we entered into
+                if (sweepBoundsGuard())
+                    g_maxGid = 0;
                 g_level = level;
                 g_info = info;
                 g_levelLoaded = loaded;
@@ -1818,7 +1942,8 @@ namespace vcs::world_hd
             }
             if (loaded != rd32(kLevelId))
                 return false; // the other island's data is about to be read
-            if (!valid(info, 0x300u) || !valid(rd32(info), 0xC000u))
+            const uint32_t count = sweepBoundsGuard() && valid(info, 0x130u) ? rd32(info + 0x12Cu) : 0x1000u;
+            if (!valid(info, 0x300u) || count == 0u || count > kMaxGid || !valid(rd32(info), count * 0xCu))
                 return false;
             const uint32_t handle = rd32(level + 0x278u);
             if (handle >= 64u)
@@ -1827,13 +1952,46 @@ namespace vcs::world_hd
             return g_imageBase != 0;
         }
 
+        std::array<uint32_t, 40> g_lastSwitches{};
+
+        // Unload cached extra cells whose conditional pieces no longer match level + 0x418..+0x4B8 (or hour window).
+        void syncCondCells(bool checkHour)
+        {
+            std::array<uint32_t, 40> curSwitches{};
+            std::memcpy(curSwitches.data(), g_ram + ((g_level + 0x418u) & PS2_RAM_MASK), sizeof(curSwitches));
+            const bool switchesChanged = curSwitches != g_lastSwitches;
+            if (switchesChanged)
+                g_lastSwitches = curSwitches;
+            if ((!switchesChanged && !checkHour) || g_cells.empty())
+                return;
+            bool unloaded = false;
+            for (auto it = g_cells.begin(); it != g_cells.end();)
+            {
+                Cell &c = *it->second;
+                if (condMask(c.list.at, c.list.bytes) != c.condMask)
+                {
+                    forget(*it->second);
+                    it = g_cells.erase(it);
+                    ++g_stats.unloads;
+                    ++g_version;
+                    g_reenter = true;
+                    unloaded = true;
+                }
+                else
+                    ++it;
+            }
+            if (unloaded)
+                sweepPackets();
+        }
+
         void drawDiffFrame();
 
         // every frame, before the game's chooser: the extra cells around the camera
         void update()
         {
             ++g_frame;
-            g_stats.fading = g_fadeDraws.exchange(0, std::memory_order_relaxed);
+            g_stats.fading = g_fadeDraws;
+            g_fadeDraws = 0;
             drawDiffFrame();
             if (!g_arenaReady)
             {
@@ -1844,7 +2002,7 @@ namespace vcs::world_hd
                 g_arenaReady = true;
             }
             g_arena.settle(g_frame);
-            const int radius = std::clamp(g_radius.load(std::memory_order_relaxed), 0, 3);
+            const int radius = activeRadius();
             if (!levelUsable())
                 return;
             const uint32_t current = rd32(g_level + 0x248u);
@@ -1873,13 +2031,6 @@ namespace vcs::world_hd
             // too far now: dropped (and once a second for clock windows, or right away when any switch at level + 0x418 changes,
             // a cell whose conditional pieces switched - read again)
             const double t = seconds();
-            static std::array<uint32_t, 40> lastSwitches{};
-            std::array<uint32_t, 40> curSwitches{};
-            std::memcpy(curSwitches.data(), g_ram + ((g_level + 0x418u) & PS2_RAM_MASK), sizeof(curSwitches));
-            const bool switchesChanged = curSwitches != lastSwitches;
-            if (switchesChanged)
-                lastSwitches = curSwitches;
-            const bool checkConds = switchesChanged || (g_frame % 60u == 30u);
             for (auto it = g_cells.begin(); it != g_cells.end();)
             {
                 Cell &c = *it->second;
@@ -1894,7 +2045,7 @@ namespace vcs::world_hd
                     c.leaving = t;
                     ++g_version;
                 }
-                if ((far && t - c.leaving >= kFadeSeconds) || (checkConds && condMask(c.list.at, c.list.bytes) != c.condMask))
+                if (far && t - c.leaving >= kFadeSeconds)
                 {
                     forget(*it->second);
                     it = g_cells.erase(it);
@@ -1905,6 +2056,7 @@ namespace vcs::world_hd
                 else
                     ++it;
             }
+            syncCondCells(g_frame % 60u == 30u);
             sweepPackets();
             // the nearest wanted one not in yet (one a frame: ~0.2-0.7 MB copied from the mapped disc image)
             const int cy0 = int((camY + 2000.0f) * 0.009237875f);
@@ -1970,10 +2122,12 @@ namespace vcs::world_hd
                 ++g_stats.fallback[why];
                 return;
             }
-            // the game's slots changed since the entries were checked (this frame's chooser started a load into a buffer
-            // whose old entries are now stale): checked again before anything is drawn from them
-            if (slotState() != g_gameState)
+            // Sync conditional switches toggled during scripts this frame, and re-enter if the game's slots changed.
+            syncCondCells(false);
+            if (g_reenter || slotState() != g_gameState)
                 reenterAll();
+            if (g_cells.empty())
+                return;
             const uint32_t current = rd32(g_level + 0x248u), previous = rd32(g_level + 0x250u);
             const bool fading = int32_t(rd32(g_level + 0x264u)) >= 1 && valid(previous, 0x40u) && int32_t(rd32(previous + 8u)) >= 1;
             const std::pair<uint32_t, uint32_t> slots[2] = {{current, rd32(g_level + 0x24Cu)},
@@ -2018,11 +2172,10 @@ namespace vcs::world_hd
         }
 
         // ---- hooks: the work before the original (DECISIONS.md, hooks on recompiled functions) ----
-        // FUN_00476770: bytes used in the frame's packet buffer (two of 0xE6670, filled from both ends)
+        // FUN_00476770: bytes used in the frame's packet buffer (actual bytes across both ends)
         uint32_t bufferUsed()
         {
-            const uint32_t base = kPacketBuffer + rd32(kPacketBuffer + 0x14u) * 0xE6670u + 0x20u;
-            return ((rd32(kPacketBuffer + 0x18u) - (base - 0x10u)) >> 4) * 0x10u + (base + 0xE6670u - rd32(kPacketBuffer + 0x1Cu));
+            return vcs::memory::packetUsedRaw(g_ram, kPacketBuffer);
         }
 
         // counts only (FUN_00240ED8 returns at once when fewer than 0x12C00 bytes are free)
@@ -2041,6 +2194,12 @@ namespace vcs::world_hd
         {
             if (!now)
                 return true; // nothing drawn from it
+            if (flatMapEnabled() && gid < kFlatGids)
+            {
+                if (!g_registeredFlat[gid] && g_gameCopyCount[gid] == 0u && !inSlotBuffers(now) && !inArena(now))
+                    return now >= 0x00100000u && now < PS2_GUEST_RAM_SIZE;
+                return good(gid, now);
+            }
             if (!g_registered.count(gid) && !g_game.count(gid) && !inSlotBuffers(now) && !inArena(now))
                 return now >= 0x00100000u && now < PS2_GUEST_RAM_SIZE;
             return good(gid, now);
@@ -2070,10 +2229,11 @@ namespace vcs::world_hd
             return "OUR FREED MEMORY";
         }
 
-        bool drawableNow(uint32_t record, bool ours)
+        bool drawableNow(uint32_t record, int8_t knownOurs = -1)
         {
             const uint32_t table = rd32(g_info);
-            const uint32_t gid = rd16(record + 2u);
+            const uint32_t rawWord = rd32(record);
+            const uint32_t gid = rawWord >> 16;
             if (gid == 0 || gid >= kMaxGid)
                 return true;
             const uint32_t geometry = rd32(table + gid * 0xCu);
@@ -2098,10 +2258,11 @@ namespace vcs::world_hd
             }
             if (!why)
                 return true;
+            const bool ours = knownOurs >= 0 ? (knownOurs != 0) : fromBuiltList(record);
             if (g_refused++ < 60)
                 std::fprintf(stderr, "[hdworld] %s record %u (gid %u) bad: %s gid %u entry 0x%08x (%s) packet 0x%08x owner 0x%08x "
                              "(ours 0x%08x, game 0x%08x)\n",
-                             ours ? "built-list" : "GAME-list", rd16(record) & 0x7FFFu, gid, why, bad, value, whereIs(value),
+                             ours ? "built-list" : "GAME-list", rawWord & 0x7FFFu, gid, why, bad, value, whereIs(value),
                              rd32(table + bad * 0xCu + 4u), rd32(table + bad * 0xCu + 8u),
                              g_registered.count(bad) ? g_registered[bad] : 0u, g_game.count(bad) ? g_game[bad] : 0u);
             return !ours; // ours not drawn; the game's own drawn as it would be (logged: is it ours that broke it?)
@@ -2259,36 +2420,49 @@ namespace vcs::world_hd
         PS2_GUEST_CC void sectorHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             g_ram = rdram;
-            if (g_pktDebug && valid(getRegU32(ctx, 5), kRecord))
-                checkCalls(getRegU32(ctx, 5));
-            if (g_drawCheck && valid(getRegU32(ctx, 5), kRecord))
-                drawCheck(getRegU32(ctx, 5), getRegU32(ctx, 31));
-            if (g_drawDiff && valid(getRegU32(ctx, 5), kRecord))
-                noteDrawn(getRegU32(ctx, 5), "draw");
-            const uint32_t used = bufferUsed();
-            g_sectorCalls.fetch_add(1, std::memory_order_relaxed);
-            if (0xE6670u - used < 0x12C00u)
-                g_sectorSkips.fetch_add(1, std::memory_order_relaxed);
-            if (used > g_bufferPeak.load(std::memory_order_relaxed))
-                g_bufferPeak.store(used, std::memory_order_relaxed);
             const uint32_t record = getRegU32(ctx, 5);
+            const uint32_t ra = getRegU32(ctx, 31);
+            const bool validRec = valid(record, kRecord);
+            if (validRec)
+            {
+                if (g_pktDebug)
+                    checkCalls(record);
+                if (g_drawCheck)
+                    drawCheck(record, ra);
+                if (g_drawDiff)
+                    noteDrawn(record, "draw");
+            }
+            const uint32_t used = bufferUsed();
+            ++g_sectorCalls;
+            const uint32_t half = vcs::memory::packetHalfBytes(kPacketBuffer);
+            const uint32_t space = used < half ? (half - used) : 0u;
+            if (space < 0x12C00u)
+                ++g_sectorSkips;
+            if (used > g_bufferPeak)
+                g_bufferPeak = used;
             // (not while a cell is forced - interiors, cutscenes: nothing of ours is installed, and the forced slot's copies
             // are not among the ones gatherGame knows - every record of the shop's list was reported in shakedown.py)
-            if (!g_cells.empty() && valid(record, kRecord) && (rd32(g_level + 0x260u) == 0 || fromBuiltList(record)) &&
-                !drawableNow(record, fromBuiltList(record)))
+            if (!g_cells.empty() && validRec)
             {
-                ctx->pc = getRegU32(ctx, 31); // not drawn (FUN_00240ED8 returns nothing)
-                return;
+                const int8_t knownOurs = rd32(g_level + 0x260u) == 0 ? int8_t(-1) : (fromBuiltList(record) ? int8_t(1) : int8_t(0));
+                if (knownOurs != 0 && !drawableNow(record, knownOurs))
+                {
+                    ctx->pc = ra; // not drawn (FUN_00240ED8 returns nothing)
+                    return;
+                }
             }
-            if (g_glow && valid(record, kRecord) && g_fades[rd16(record) & 0x7FFFu].kind == kGlow)
+            const uint16_t sectorId = validRec ? (rd16(record) & 0x7FFFu) : 0u;
+            const uint8_t fadeKind = validRec ? g_fades[sectorId].kind : uint8_t(kNoFade);
+            if (g_glow && validRec && fadeKind == kGlow)
             {
                 // (VCS_HD_GLOW: where the glowing low-detail sectors are drawn from, every ~5 s)
                 static std::map<uint64_t, uint32_t> seen;
                 static auto at = std::chrono::steady_clock::now();
-                ++seen[uint64_t(getRegU32(ctx, 31)) << 8 | uint32_t(bucketOf(record) & 0xFF)];
+                const int bkt = bucketOf(record) & 0xFF;
+                ++seen[uint64_t(ra) << 8 | uint32_t(bkt)];
                 static const int watch = std::getenv("VCS_HD_GLOWID") ? std::atoi(std::getenv("VCS_HD_GLOWID")) : -1;
-                if (int(rd16(record) & 0x7FFFu) == watch)
-                    ++seen[uint64_t(0xFF0000u | (getRegU32(ctx, 31) & 0xFFFFu)) << 8 | uint32_t(bucketOf(record) & 0xFF)];
+                if (int(sectorId) == watch)
+                    ++seen[uint64_t(0xFF0000u | (ra & 0xFFFFu)) << 8 | uint32_t(bkt)];
                 if (std::chrono::steady_clock::now() - at > std::chrono::seconds(5))
                 {
                     at = std::chrono::steady_clock::now();
@@ -2301,26 +2475,25 @@ namespace vcs::world_hd
             }
             // a fading sector of ours, outside the game's own cross-fade: into the translucent list with its alpha
             // (drawn there, sorted far to near, through this function again from another caller)
-            if (kFadeSeconds > 0.0 && valid(record, kRecord) && g_fades[rd16(record) & 0x7FFFu].kind != kNoFade &&
-                (getRegU32(ctx, 31) == kMainWalkReturn ||
-                 (getRegU32(ctx, 31) == kLodWalkReturn && g_fades[rd16(record) & 0x7FFFu].kind == kGlow)))
+            if (kFadeSeconds > 0.0 && validRec && fadeKind != kNoFade &&
+                (ra == kMainWalkReturn || (ra == kLodWalkReturn && fadeKind == kGlow)))
             {
-                const bool glow = g_fades[rd16(record) & 0x7FFFu].kind == kGlow;
-                const double a = glow ? double(kGlowAlpha) / 255.0 : opacity(rd16(record), seconds());
+                const bool glow = fadeKind == kGlow;
+                const double a = glow ? double(kGlowAlpha) / 255.0 : opacity(sectorId, seconds());
                 const int k = a < 1.0 ? bucketOf(record) : -1;
                 if (k >= 0)
                 {
                     if (a < 0.04)
                     {
-                        ctx->pc = getRegU32(ctx, 31); // not yet / no more
+                        ctx->pc = ra; // not yet / no more
                         return;
                     }
-                    g_fadeDraws.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fadeDraws;
                     if (g_drawDiff && g_dropLogged < 200000u)
                     {
                         ++g_dropLogged;
                         std::fprintf(stderr, "[hdworld-fade] frame %llu: redirect id %u alpha %.2f bucket %d\n", (unsigned long long)g_frame,
-                                     rd16(record) & 0x7FFFu, a, k);
+                                     sectorId, a, k);
                     }
                     SET_GPR_U32(ctx, 6, uint32_t(k));
                     SET_GPR_U32(ctx, 7, glow ? kGlowAlpha : std::min(uint32_t(a * 255.0), kFadeAlphaMax));
@@ -2363,8 +2536,8 @@ namespace vcs::world_hd
                 // (FUN_0023BAF0's own loop frees every entry's packet before it clears the table: not a finding)
                 if (g_ram && valid(g_info, 4u) && g_pktLogged < 300 && getRegU32(ctx, 31) != 0x0023BBFCu)
                 {
-                    const uint32_t table = rd32(g_info);
-                    for (uint32_t gid = 1; gid <= g_maxGid && gid < kMaxGid; ++gid)
+                    const uint32_t table = rd32(g_info), count = tableCount();
+                    for (uint32_t gid = 1; gid <= g_maxGid && gid < count; ++gid)
                     {
                         const uint32_t e = table + gid * 0xCu;
                         if (!valid(e, 0xCu) || rd32(e + 4u) != packet)
@@ -2388,9 +2561,12 @@ namespace vcs::world_hd
             {
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
                 g_ram = rdram;
-                g_stats.sectors = g_sectorCalls.exchange(0);
-                g_stats.skipped = g_sectorSkips.exchange(0);
-                g_stats.bufferPeak = g_bufferPeak.exchange(0);
+                g_stats.sectors = g_sectorCalls;
+                g_sectorCalls = 0;
+                g_stats.skipped = g_sectorSkips;
+                g_sectorSkips = 0;
+                g_stats.bufferPeak = g_bufferPeak;
+                g_bufferPeak = 0;
                 g_stats.costUs = uint32_t(g_costUs);
                 if (g_costUs > g_costPeakUs || g_frame > g_costPeakFrame + 600u)
                 {
@@ -2449,6 +2625,7 @@ namespace vcs::world_hd
                     // the level's data is read again: our entries emptied, not handed back to the slots being torn down
                     g_game.clear();
                     g_gameCopies.clear();
+                    clearGameFlat();
                     g_gameState = slotState();
                     dropAll(true);
                 }
@@ -2510,7 +2687,8 @@ namespace vcs::world_hd
         }
     } // namespace
 
-    int radius() { return g_radius.load(std::memory_order_relaxed); }
+    int radius() { return activeRadius(); }
+    void setDynamicCap(int maxRadius) { g_dynCap.store(std::clamp(maxRadius, 1, 3), std::memory_order_relaxed); }
 
     void registerSettings()
     {

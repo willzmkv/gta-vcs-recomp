@@ -23,6 +23,7 @@ OUT/shots/<x>_<y>.png and OUT/summary.txt. Default OUT: build/tour/<date-time>. 
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -64,15 +65,36 @@ def perf_fields(line):
 
 
 def parse_gsdraws(reply):
-    """The rig's `gsdraws` answer -> {"frames", "draws", "vertices", "kinds": [[draws, vertices, kind], ...]}: the draws
-    still made from GS primitives per frame, by kind (gsHwDrawSourceReport in the renderer)."""
-    out = {"frames": 0, "draws": 0.0, "vertices": 0.0, "kinds": []}
-    for line in reply.split(" ;; "):
-        w = line.split()
+    """The rig's `gsdraws` answer -> {"frames", "draws", "vertices", "packed_draws", "packed_vertices", "kinds"}: the
+    draws still made from GS primitives per frame, by kind (gsHwDrawSourceReport in the renderer)."""
+    out = {"frames": 0, "draws": 0.0, "vertices": 0.0, "packed_draws": 0.0, "packed_vertices": 0.0, "kinds": []}
+    lines = reply.split(" ;; ") if " ;; " in reply else reply.splitlines()
+    has_packed_header = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[gsdraws]"):
+            s = s[len("[gsdraws]"):].lstrip()
+        m = re.match(r"^(\d+)\s+frames:\s+([\d.]+)\s+GS-path,\s+([\d.]+)\s+packed\s+\(([\d.]+)\s+v\b", s)
+        if m:
+            out["frames"] = int(m.group(1))
+            out["draws"] = float(m.group(2))
+            out["packed_draws"] = float(m.group(3))
+            out["packed_vertices"] = float(m.group(4))
+            has_packed_header = True
+            continue
+        m_leg = re.match(r"^(\d+)\s+frames:\s+([\d.]+)\s+draws\b.*?\b([\d.]+)\s+vert", s)
+        if m_leg:
+            out["frames"] = int(m_leg.group(1))
+            out["draws"] = float(m_leg.group(2))
+            out["vertices"] = float(m_leg.group(3))
+            continue
+        w = s.split()
         if len(w) >= 6 and w[1] == "frames:":
             out["frames"], out["draws"], out["vertices"] = int(w[0]), float(w[2]), float(w[5])
         elif len(w) >= 5 and w[1] == "draws" and w[3] == "verts":
             out["kinds"].append([float(w[0]), float(w[2]), " ".join(w[4:])])
+    if has_packed_header:
+        out["vertices"] = round(sum((k[1] for k in out["kinds"]), 0.0), 1)
     return out
 
 

@@ -46,6 +46,12 @@ namespace settings
         std::string help;    // one line, shown for the selected setting
         Type type = Type::Toggle;
         int defaultValue = 0;
+        // [vcs][sa] Safe defaults upgrade (Task 5.6): when an existing vcs.ini has `defaults.version < migratedVersion`
+        // and does not explicitly contain `key`, `legacyDefault` preserves the old install's behaviour while fresh
+        // installs receive `defaultValue`.
+        bool hasLegacyDefault = false;
+        int legacyDefault = 0;
+        int migratedVersion = 0;
         int min = 0, max = 1;          // Integer
         std::string format = "%d";     // Integer, as shown
         std::vector<Choice> choices;   // Choice
@@ -62,6 +68,7 @@ namespace settings
         std::function<bool()> locked;
         int lockedValue = 0;
         std::string lockedNote;
+        std::function<std::string()> lockedText; // optional: shown instead of lockedValue's (empty: lockedValue's)
 
         // Key: 0 (unbound) is a valid value. A control binding; the menu clears one with a right click.
         bool optional = false;

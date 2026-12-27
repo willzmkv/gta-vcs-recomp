@@ -15,7 +15,7 @@ option(VCS_BUILD_TOOLS "Build the PS2Recomp recompiler/analyzer" ON)
 
 set(PS2X_BUILD_RECOMP ${VCS_BUILD_TOOLS} CACHE BOOL "" FORCE)
 set(PS2X_BUILD_ANALYZER ${VCS_BUILD_TOOLS} CACHE BOOL "" FORCE)
-set(PS2X_BUILD_TEST OFF CACHE BOOL "" FORCE)
+option(PS2X_BUILD_TEST "Build PS2Recomp ps2xTest unit tests" OFF)
 set(PS2X_BUILD_STUDIO OFF CACHE BOOL "" FORCE)
 
 # Linux (docs/LINUX.md) and Windows' llvm-mingw (DECISIONS.md 2026-11-03): clang 19+ only - the same compiler as
@@ -62,10 +62,14 @@ file(GLOB_RECURSE VCS_SOURCES CONFIGURE_DEPENDS
 )
 list(REMOVE_ITEM VCS_SOURCES "${CMAKE_SOURCE_DIR}/src/main.cpp")
 # The platform layer, RHI and renderer are their own libraries (src/*/CMakeLists.txt), linked into the runtime.
-list(FILTER VCS_SOURCES EXCLUDE REGEX "/src/(platform|rhi|render)/")
+list(FILTER VCS_SOURCES EXCLUDE REGEX "/src/(platform|rhi|render|menu)/")
 # VU1 microprograms compiled to C++ by tools/vu1_recomp.py (from the user's ELF; see game/vcs/vu1_uploads.txt)
-if(EXISTS "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
-    list(APPEND VCS_SOURCES "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
+set(_vcs_vu1_compiled "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
+file(GLOB _vcs_vu1_parts CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled_part*.cpp")
+if(EXISTS "${_vcs_vu1_compiled}")
+    # Larger / untimed parts sit near the end: reverse so Ninja starts the slowest TUs first.
+    list(REVERSE _vcs_vu1_parts)
+    list(INSERT VCS_SOURCES 0 ${_vcs_vu1_parts} "${_vcs_vu1_compiled}")
 endif()
 # Worker copies of the animation node code (tools/anim_worker_gen.py, from generated/ee; src/game/vcs_anim.cpp): made
 # again when the generated code or the tool changes
@@ -110,11 +114,20 @@ set(PS2X_RUNNER_MAIN "${CMAKE_SOURCE_DIR}/src/main.cpp" CACHE FILEPATH "" FORCE)
 
 set(PS2X_PARALLEL_GS_DIR "${CMAKE_SOURCE_DIR}/third_party/parallel-gs" CACHE PATH "" FORCE)
 if(VCS_HAVE_GENERATED)
+    # [vcs][sa] Sandboxed Lua 5.4 runtime for mod scripts (third_party/lua, MIT; no os/io/package/debug libs).
+    file(GLOB VCS_LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/third_party/lua/*.c")
+    add_library(vcs_lua_core STATIC ${VCS_LUA_SOURCES})
+    target_include_directories(vcs_lua_core PUBLIC "${CMAKE_SOURCE_DIR}/third_party/lua")
+    if(NOT MSVC)
+        target_compile_options(vcs_lua_core PRIVATE -Wno-everything)
+    endif()
+
     add_subdirectory(src/platform)
     add_subdirectory(src/rhi)
     add_subdirectory(src/render)
+    add_subdirectory(src/menu)
     add_library(vcs_host INTERFACE)
-    target_link_libraries(vcs_host INTERFACE vcs_platform vcs_render)
+    target_link_libraries(vcs_host INTERFACE vcs_menu vcs_platform vcs_render vcs_lua_core)
     set(PS2X_HOST_PLATFORM_TARGET vcs_host CACHE STRING "" FORCE)
 endif()
 add_subdirectory(third_party/PS2Recomp)
@@ -133,6 +146,9 @@ if(VCS_HAVE_GENERATED)
         set_target_properties(ps2EntryRunner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/build")
     endif()
     target_include_directories(ps2EntryRunner PRIVATE "${CMAKE_SOURCE_DIR}/src")
+    # the global menu finds launcher/assets there
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/ui/global_menu.cpp" TARGET_DIRECTORY ps2EntryRunner
+        PROPERTIES COMPILE_DEFINITIONS "VCS_SOURCE_ROOT=\"${CMAKE_SOURCE_DIR}\"")
     target_link_libraries(ps2EntryRunner PRIVATE vcs_host) # main.cpp: settings menu (Dear ImGui), presenter aspect
     # Windows: our manifest in place of the linker's, for the UTF-8 code page (non-ASCII folders; src/vcs.manifest)
     # ... and the exe's icon and version information (src/vcs.rc): VERSION in the repository root, as a header only
@@ -157,6 +173,18 @@ if(VCS_HAVE_GENERATED)
         if(MSVC)
             target_link_options(ps2EntryRunner PRIVATE /MANIFEST:NO)  # lld in mingw mode makes none of its own
         endif()
+    endif()
+    # AMD's FSR 3.1 / 4.1 DLLs beside the game (x86-64 Linux runs the Vulkan one through src/rhi/pe_loader.cpp)
+    if(WIN32 OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        include("${CMAKE_SOURCE_DIR}/third_party/fidelityfx/fidelityfx.cmake")
+        vcs_stage_fsr(ps2EntryRunner)
+    endif()
+    # [gta-recomp][sa] Keep register_functions*.cpp out of unity batches so split parts compile in parallel
+    # instead of collapsing back into one giant translation unit.
+    file(GLOB _vcs_register_sources CONFIGURE_DEPENDS "${VCS_GENERATED_DIR}/register_functions*.cpp")
+    if(_vcs_register_sources)
+        set_source_files_properties(${_vcs_register_sources} TARGET_DIRECTORY ps2EntryRunner
+                                    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
     endif()
     # Our own sources aren't generated code; keep them out of the unity batches.
     set_source_files_properties(${VCS_SOURCES} "${CMAKE_SOURCE_DIR}/src/main.cpp"

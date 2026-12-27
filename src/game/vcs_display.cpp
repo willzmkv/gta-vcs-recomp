@@ -22,11 +22,13 @@
 // VCS_WIDESCREEN=1 forces the PS2's mode on (comparisons), VCS_WIDESCREEN=game leaves it to the game (before).
 #include "game/vcs_display.h"
 
+#include "game/vcs_hook.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_hw.h"
 #include <ps2_recompiled_functions.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,8 @@ namespace vcs
 {
     namespace
     {
+        using CheckpointDeferGuard = vcs_hook::CheckpointDefer;
+
         constexpr uint32_t kPrefsPointer = 0x0048F3D0u; // -> the game's preferences / menu object
         constexpr uint32_t kWidescreenField = 0x30u;    // int: 1 = the game's (Vert-) widescreen; FUN_002af658 reads it
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
@@ -179,6 +183,206 @@ namespace vcs
             FUN_002af660_0x2af660(rdram, ctx, runtime);
         }
 
+        PS2Runtime::RecompiledFunction g_origCloudsFogReset = nullptr;
+        PS2Runtime::RecompiledFunction g_origCalcScreenCoors = nullptr;
+        PS2Runtime::RecompiledFunction g_origRwRenderStateSet = nullptr;
+        PS2Runtime::RecompiledFunction g_origRenderOneXluSprite = nullptr;
+        bool g_moonFix = true;
+
+        uint16_t load16(const uint8_t *rdram, uint32_t addr)
+        {
+            uint16_t v;
+            std::memcpy(&v, rdram + (addr & kRamMask), 2);
+            return v;
+        }
+
+        void storeBytes(uint8_t *rdram, uint32_t addr, const void *src, size_t n)
+        {
+            std::memcpy(rdram + (addr & kRamMask), src, n);
+        }
+
+        // The sprite routine cuts each corner to a whole PS2 pixel (6 x 4.8 pixels at 4K) on its own, so the disc's width and
+        // height changed by one from frame to frame while the camera moved. The packet Im2D has just written (FUN_002FB690,
+        // game-internals.md 6f: CNT + DIRECT of 13 qwords, a GIFtag, 4 vertices of ST, RGBAQ, XYZ2) gets the exact corners,
+        // all of the texture with them: the routine also cuts at the screen's edges, which the GS does itself.
+        bool placeMoon(uint8_t *rdram, const MoonCorners &c)
+        {
+            constexpr uint32_t kPacketEnd = 0x00520FA8u, kBytes = 14u * 16u;
+            const uint32_t end = load32(rdram, kPacketEnd) & kRamMask;
+            if (end < kBytes || end > PS2_RAM_SIZE)
+                return false;
+            const uint32_t at = end - kBytes;
+            if (load32(rdram, at) != 0x1000000Du || load32(rdram, at + 12u) != 0x5000000Du || load32(rdram, at + 16u) != 0x8004u)
+                return false;
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                const uint32_t v = at + 32u + i * 48u;
+                const bool right = i >= 2u, low = i == 1u || i == 2u; // a fan: top left, bottom left, bottom right, top right
+                const float st[2] = {right ? 1.0f : 0.0f, low ? 1.0f : 0.0f};
+                const int32_t xy[2] = {(right ? c.x1 : c.x0) + 0x6C0 * 16 - 8, (low ? c.y1 : c.y0) + 0x720 * 16 - 8};
+                storeBytes(rdram, v, st, sizeof(st));
+                storeBytes(rdram, v + 32u, xy, sizeof(xy));
+            }
+            return true;
+        }
+
+        // Fixed Moon pass for CClouds::Render (0x0018CE80):
+        // 1) Vanilla skips Moon whenever |Hours*60+Min+Sec/60 - 180| >= 180 (missing from dusk until 00:01 and very dim
+        //    near midnight), and zeroes alpha whenever CloudCoverage==1.0 (weather 1/6) or Foggyness==1.0 (weather 3,
+        //    plus Rockstar's CWeather::Update bug at 0x3E3D10..0x3E3D64 that leaves Foggyness pinned at 1.0 for the whole
+        //    hour transitioning out of weather 3 even under clear skies). Draw across dusk-to-dawn night hours
+        //    (fade in 19:00..20:30, peak 180 across 20:30..05:00, fade out 05:00..06:00) with bounded weather attenuation
+        //    so cloudy, rainy, and foggy nights soften the Moon without erasing it under open night skies.
+        // 2) Normalize halfW for the actual display aspect ratio so Hor+ widescreen keeps a 1:1 circular Moon.
+        // 3) One size wherever it is on the screen, its corners in the GS's sixteenths of a pixel (moonCorners).
+        // 4) Bracket guest sub-calls with CheckpointDeferGuard and match unique return PCs (0x0018CF4C / 0x0018D1AC)
+        //    rather than a thread-local bool, preventing EE scheduler unwinds from leaking a stretched vanilla Moon.
+        void drawFixedMoon(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (!g_origCalcScreenCoors || !g_origRwRenderStateSet || !g_origRenderOneXluSprite)
+                return;
+            const uint8_t hours = rdram[0x004CD148u & kRamMask];
+            const uint8_t mins = rdram[0x004CD149u & kRamMask];
+            const uint16_t secs = load16(rdram, 0x004CD2C4u);
+            const float t = static_cast<float>(hours) * 60.0f + static_cast<float>(mins) + static_cast<float>(secs) / 60.0f;
+            float timeFrac = 0.0f;
+            if (t >= 1140.0f && t < 1230.0f)
+                timeFrac = (t - 1140.0f) / 90.0f;
+            else if (t >= 1230.0f || t <= 300.0f)
+                timeFrac = 1.0f;
+            else if (t > 300.0f && t < 360.0f)
+                timeFrac = (360.0f - t) / 60.0f;
+            if (timeFrac <= 0.0f)
+                return;
+
+            const float fog = std::clamp(loadFloat(rdram, 0x004CD14Cu), 0.0f, 1.0f);
+            const float rain = std::clamp(loadFloat(rdram, 0x004CD144u), 0.0f, 1.0f);
+            const float cloud = std::clamp(loadFloat(rdram, 0x004CD2C8u), 0.0f, 1.0f);
+            const float weatherFade =
+                (1.0f - 0.40f * fog) * (1.0f - 0.35f * rain) * (1.0f - 0.35f * cloud);
+            const int alpha = std::clamp(static_cast<int>(timeFrac * 180.0f * weatherFade), 0, 255);
+            if (alpha <= 0)
+                return;
+
+            const uint32_t sp = (GPR_U32(ctx, 29) - 128u) & ~0xFu;
+            if (sp < 0x00100000u || (sp & kRamMask) + 128u > PS2_RAM_SIZE)
+                return;
+
+            CheckpointDeferGuard deferGuard;
+
+            const float moonPos[3] = {loadFloat(rdram, 0x006F4500u), loadFloat(rdram, 0x006F4504u) - 100.0f,
+                                      loadFloat(rdram, 0x006F4508u) + 15.0f};
+            const float zeros[5] = {};
+            const uint32_t bufPos = sp + 64u;
+            const uint32_t bufScreen = sp + 80u;
+            const uint32_t bufOutW = sp + 96u;
+            const uint32_t bufOutH = sp + 100u;
+            storeBytes(rdram, bufPos, moonPos, sizeof(moonPos));
+            storeBytes(rdram, bufScreen, zeros, 20u);
+
+            SET_GPR_U64(ctx, 4, bufPos);
+            SET_GPR_U64(ctx, 5, bufScreen);
+            SET_GPR_U64(ctx, 6, bufOutW);
+            SET_GPR_U64(ctx, 7, bufOutH);
+            SET_GPR_U64(ctx, 8, 0u);
+            SET_GPR_U32(ctx, 29, sp);
+            SET_GPR_U32(ctx, 31, 0x0018CF4Cu);
+            ctx->pc = 0x0039FC48u;
+            g_origCalcScreenCoors(rdram, ctx, runtime);
+            if (GPR_S32(ctx, 2) == 0)
+                return;
+
+            const float sx = loadFloat(rdram, bufScreen);
+            const float sy = loadFloat(rdram, bufScreen + 4u);
+            const float sz = loadFloat(rdram, bufScreen + 8u);
+            const float outH = loadFloat(rdram, bufOutH);
+            if (!(sz > 0.0f) || !(outH > 0.0f))
+                return;
+
+            const uint32_t texPtr = load32(rdram, 0x00487760u);
+            if (texPtr < 0x00100000u || (texPtr & kRamMask) + 4u > PS2_RAM_SIZE)
+                return;
+            const uint32_t tex = load32(rdram, texPtr);
+            if (tex == 0u)
+                return;
+
+            SET_GPR_U64(ctx, 4, 1u);
+            SET_GPR_U64(ctx, 5, tex);
+            SET_GPR_U32(ctx, 29, sp);
+            SET_GPR_U32(ctx, 31, 0x0018CF4Cu);
+            ctx->pc = 0x00175198u;
+            g_origRwRenderStateSet(rdram, ctx, runtime);
+
+            const uint32_t moonSize = load32(rdram, 0x004878B4u);
+            const uint32_t activeCam = rdram[0x006F4520u & kRamMask];
+            const uint32_t camIdx = activeCam < 3u ? activeCam : 0u;
+            const float fov = loadFloat(rdram, 0x006F44D0u + camIdx * 0x270u + 0x1A8u);
+            if (!(fov > 0.05f))
+                return;
+            const float sizeBase = static_cast<float>(moonSize) * 2.0f + 4.0f;
+            // CalcScreenCoors divides by the depth along the camera's direction, so the disc grew towards the screen's
+            // sides (by 40 % at 45 degrees) as the car turned: by the distance instead, which is always the same
+            const float distance = std::hypot(100.0f, 15.0f);
+            // `fov` is tan(35 degrees) / tan(FOV / 2): 0.84 with the 80 degrees a fast car's camera opens to, so the Moon
+            // shrank and grew with the speed. A closer view (a scope) still enlarges it.
+            const float halfH = sizeBase * outH * sz / distance * std::max(fov, 1.0f);
+            const float wid = std::clamp(g_widening.load(std::memory_order_relaxed), 0.5f, 4.0f);
+            const float displayAspect = (4.0f / 3.0f) * wid;
+            const float halfW = halfH * (640.0f / 448.0f) / displayAspect;
+
+            ctx->f[12] = sx;
+            ctx->f[13] = sy;
+            ctx->f[14] = sz;
+            ctx->f[15] = halfW;
+            ctx->f[16] = halfH;
+            ctx->f[17] = 1.0f / sz;
+            SET_GPR_U64(ctx, 4, static_cast<uint64_t>(alpha));
+            SET_GPR_U64(ctx, 5, static_cast<uint64_t>(alpha));
+            SET_GPR_U64(ctx, 6, static_cast<uint64_t>(alpha));
+            SET_GPR_U64(ctx, 7, 255u);
+            SET_GPR_U64(ctx, 8, 255u);
+            SET_GPR_U32(ctx, 29, sp);
+            SET_GPR_U32(ctx, 31, 0x0018CF4Cu);
+            ctx->pc = 0x003A03A8u;
+            g_origRenderOneXluSprite(rdram, ctx, runtime);
+            const MoonCorners c = moonCorners(sx, sy, halfW, halfH);
+            const bool placed = placeMoon(rdram, c);
+            static const bool trace = std::getenv("VCS_TRACE_MOON") != nullptr; // the size before (whole pixels) and now
+            if (trace)
+            {
+                const float w = sizeBase * outH * fov * (640.0f / 448.0f) / displayAspect, h = sizeBase * outH * fov;
+                std::fprintf(stderr, "[moon] %.2f %.2f depth %.2f before %d %d now %.4f %.4f placed %d\n", sx, sy, sz,
+                             static_cast<int>(sx + w) - static_cast<int>(sx - w), static_cast<int>(sy + h) - static_cast<int>(sy - h),
+                             (c.x1 - c.x0) / 16.0f, (c.y1 - c.y0) / 16.0f, placed);
+            }
+        }
+
+        PS2_GUEST_CC void cloudsFogReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t ra = GPR_U32(ctx, 31);
+            const bool fromClouds = g_moonFix && ra == 0x0018CF4Cu;
+            g_origCloudsFogReset(rdram, ctx, runtime);
+            if (fromClouds)
+            {
+                const R5900Context saved = *ctx;
+                drawFixedMoon(rdram, ctx, runtime);
+                *ctx = saved;
+                ctx->pc = ra;
+            }
+        }
+
+        PS2_GUEST_CC void renderOneXluSprite(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            // Skip vanilla Moon call inside CClouds::Render (drawn by drawFixedMoon instead),
+            // matched strictly by unique return address 0x0018D1AC so scheduler unwinds cannot bypass it.
+            if (g_moonFix && GPR_U32(ctx, 31) == 0x0018D1ACu)
+            {
+                ctx->pc = 0x0018D1ACu;
+                return;
+            }
+            g_origRenderOneXluSprite(rdram, ctx, runtime);
+        }
+
         // FUN_002804C8(cutscene manager a0): the cutscene letterbox - two black bars, 0..34 and 238..272 of the 2D pass's
         // 272, while the manager's +0x34 is set and the widescreen preference is off. Draws nothing else.
         PS2_GUEST_CC void cutsceneBars(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -190,6 +394,13 @@ namespace vcs
             }
             FUN_002804c8_0x2804c8(rdram, ctx, runtime);
         }
+    }
+
+    MoonCorners moonCorners(float x, float y, float halfW, float halfH)
+    {
+        auto sixteenths = [](float v) { return static_cast<int32_t>(std::lround(v * 16.0f)); };
+        const int32_t x0 = sixteenths(x - halfW), y0 = sixteenths(y - halfH);
+        return {x0, y0, x0 + sixteenths(halfW * 2.0f), y0 + sixteenths(halfH * 2.0f)};
     }
 
     void setCutsceneBars(bool on) { g_cutsceneBars.store(on, std::memory_order_relaxed); }
@@ -217,6 +428,21 @@ namespace vcs
         if (g_gamePreference.load(std::memory_order_relaxed) >= 0)
             runtime.replaceFunction(0x002AF660u, &setWidescreenPreference);
         runtime.replaceFunction(0x002804C8u, &cutsceneBars);
+        if (const char *e = std::getenv("VCS_MOON_FIX"); e && *e == '0')
+            g_moonFix = false;
+        if (g_moonFix)
+        {
+            g_origCloudsFogReset = runtime.lookupFunction(0x0039FED8u);
+            g_origCalcScreenCoors = runtime.lookupFunction(0x0039FC48u);
+            g_origRwRenderStateSet = runtime.lookupFunction(0x00175198u);
+            g_origRenderOneXluSprite = runtime.lookupFunction(0x003A03A8u);
+            if (g_origCloudsFogReset && g_origCalcScreenCoors &&
+                g_origRwRenderStateSet && g_origRenderOneXluSprite)
+            {
+                runtime.replaceFunction(0x0039FED8u, &cloudsFogReset);
+                runtime.replaceFunction(0x003A03A8u, &renderOneXluSprite);
+            }
+        }
         // VCS's render targets by what they are (game-internals.md 6g; docs/FULLY_NATIVE.md step 3d). The reflection map
         // is only ever sampled (vehicles' paint), so it follows "Internal resolution: Match window" like the picture.
         gsHwSetTargetRole(140u, 10u, "frame", false);

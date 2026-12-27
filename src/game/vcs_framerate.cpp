@@ -17,6 +17,7 @@
 // - the limiter's VBlank wait paces on the host clock to the frame-rate cap instead, brings the emulated clock up to
 //   real time (VBlank events, timers and the IOP follow it) and presents the frame (runtime/ps2_present.h).
 #include "game/vcs_framerate.h"
+#include "game/vcs_loading.h"
 
 #include "platform/platform.h"
 #include "ps2_runtime.h"
@@ -57,6 +58,7 @@ namespace vcs
         constexpr uint32_t kTimeStepNonClipped = 0x004CD300u;
 
         constexpr uint64_t kBusHz = 147456000ull;     // the tick rate (CTimer: ms = ticks / 147456)
+        constexpr uint64_t kTicksPerMs = kBusHz / 1000u; // 147456
         constexpr double kEeCyclesPerNs = 0.294912;   // EE clock 294.912 MHz
         // Independent timing's frame-rate ceiling and the step floor that goes with it (CTimer's step: 1.0 = 1/50 s).
         // The game floors the step at 0.5 (100 fps); below that peds ran at a quarter of their speed - FUN_001f1d38
@@ -67,11 +69,23 @@ namespace vcs
         // lowers the floor further for experiments (then an unlimited cap is unlimited).
         constexpr double kMaxFps = 240.0;
         constexpr float kDefaultMinStep = static_cast<float>(50.0 / kMaxFps);
+        constexpr float kExactMinStep = 0.001f;
         float minStep()
         {
             static const float step = [] {
                 const char *v = std::getenv("VCS_MIN_STEP");
                 return v && *v ? static_cast<float>(std::atof(v)) : kDefaultMinStep;
+            }();
+            return step;
+        }
+        float timerMinStep()
+        {
+            static const float step = [] {
+                const char *v = std::getenv("VCS_MIN_STEP");
+                if (v && *v)
+                    return minStep();
+                const char *exact = std::getenv("VCS_EXACT_STEP");
+                return (exact && exact[0] == '0') ? kDefaultMinStep : kExactMinStep;
             }();
             return step;
         }
@@ -167,7 +181,6 @@ namespace vcs
             // Whole milliseconds, the rest carried to the next frame: CTimer adds each frame's milliseconds truncated
             // to its clock (m_snTimeInMilliseconds), which lost up to 1 ms a frame - 1.5% slow at 30 fps, ~5% at 100
             // (game-internals.md 4). Whole-ms deltas convert back exactly (checked for 1-399 ms).
-            constexpr uint64_t kTicksPerMs = kBusHz / 1000u;
             SET_GPR_U64(ctx, 2, base + elapsed / kTicksPerMs * kTicksPerMs);
             ctx->pc = GPR_U32(ctx, 31);
         }
@@ -187,7 +200,7 @@ namespace vcs
                 const float step = t * readF(rdram, kTimeScale) * k;
                 if (step < 0.5f)
                 {
-                    const float lifted = std::max(step, minStep());
+                    const float lifted = std::max(step, timerMinStep());
                     writeF(rdram, kTimeStep, lifted);
                     writeF(rdram, kTimeStepNonClipped, lifted);
                 }
@@ -240,7 +253,8 @@ namespace vcs
                 const char *v = std::getenv("VCS_EE_CHARGE_SHIFT");
                 return v && *v ? static_cast<uint32_t>(std::atoi(v)) : 2u;
             }();
-            scheduler.setGuestChargeShift(chargeShift);
+            if (!vcs::loading::chargeShiftActive())
+                scheduler.setGuestChargeShift(chargeShift);
             const uint64_t now = hostNs();
             scheduler.syncToRealTime(static_cast<uint64_t>(200e6 * kEeCyclesPerNs)); // a longer hitch is forgiven
             { // VCS_TIMING_LOG=1: frames, sleep, emulated-clock top-up, every 2 s
@@ -297,6 +311,24 @@ namespace vcs
                 write32(rdram, kFrameCounter, g_realCounter);
                 g_counterSwapped = false;
             }
+            // Original timing: Update adds each frame's milliseconds truncated, so frames under 1 ms (the unlimited main
+            // loop while a new game loads: ~1100 fps) never moved the clock and the first mission's script waited
+            // forever. The PS2 has no such frames. Give the last frame's ticks back to the count when they made no whole
+            // millisecond: they add up until one does. Longer frames are left as the game counts them.
+            if (!independent())
+            {
+                const uint32_t ticks = read32(rdram, kFrameTicks); // zeroed by Update while paused
+                if (ticks != 0u && ticks < kTicksPerMs)
+                {
+                    uint64_t previous;
+                    std::memcpy(&previous, rdram + kPrevTicks, 8);
+                    if (previous >= ticks)
+                    {
+                        previous -= ticks;
+                        std::memcpy(rdram + kPrevTicks, &previous, 8);
+                    }
+                }
+            }
             g_origUpdate(rdram, ctx, runtime);
         }
 
@@ -340,7 +372,8 @@ namespace vcs
             if (g_appliedFpsMilli.exchange(static_cast<int64_t>(fps * 1000.0), std::memory_order_relaxed) !=
                 static_cast<int64_t>(fps * 1000.0))
                 std::fprintf(stderr, "[framerate] cap %.2f fps (%s timing)\n", fps, independent() ? "independent" : "original");
-            platform::setFrameRate(independent() ? (fps > 0.0 ? std::max(60.0, fps) : 1000.0) : 60.0);
+            const int cap = g_cap.load(std::memory_order_relaxed);
+            platform::setFrameRate(independent() ? (cap != kCapUnlimited && fps > 0.0 ? std::max(60.0, fps) : 1000.0) : 60.0);
             // the host runs at the cap: its frames can pace the game's (docs/PERFORMANCE.md 19)
             ps2SetHostPacedFrames(independent() && (fps <= 0.0 || fps >= 60.0) && !forcedStepFps());
         }

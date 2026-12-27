@@ -491,22 +491,25 @@ namespace ps2_syscalls
                                        : 0u;
         if (stack == 0xFFFFFFFFu)
         {
+            const bool legacyBaseSp = [] {
+                const char *e = std::getenv("PS2X_SETUPTHREAD_LOW_SP");
+                return e && e[0] == '1';
+            }();
+            sp = PS2_GUEST_RAM_SIZE;
+            initialStack = sp & ~0xFu;
             if (stackSizeSigned > 0)
             {
-                // [gta-recomp] the top of the PS2's 32 MB, not of the host's larger RAM: the game's layout stays the PS2's
+                // [gta-recomp] [sa] the top of the PS2's 32 MB, not of the host's larger RAM: initialStack is the low
+                // base while $sp starts at PS2_GUEST_RAM_SIZE and grows downward (PS2X_SETUPTHREAD_LOW_SP=1 restores old sp).
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
                 if (requestedSize < PS2_GUEST_RAM_SIZE)
                 {
-                    sp = PS2_GUEST_RAM_SIZE - requestedSize;
+                    initialStack = (PS2_GUEST_RAM_SIZE - requestedSize) & ~0xFu;
+                    if (legacyBaseSp)
+                    {
+                        sp = initialStack;
+                    }
                 }
-                else
-                {
-                    sp = PS2_GUEST_RAM_SIZE;
-                }
-            }
-            else
-            {
-                sp = PS2_GUEST_RAM_SIZE;
             }
         }
         else if (stack != 0u)
@@ -519,17 +522,10 @@ namespace ps2_syscalls
             {
                 sp = stack;
             }
+            initialStack = stack;
         }
 
         sp &= ~0xFu;
-        if (stack == 0xFFFFFFFFu)
-        {
-            initialStack = sp;
-        }
-        else if (stack != 0u)
-        {
-            initialStack = stack;
-        }
 
         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
         setReturnU32(ctx, sp);

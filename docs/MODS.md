@@ -32,6 +32,7 @@ Texture replacement is not one of these mods: it comes from upstream PR #8 (PCSX
 | Sun rays | Post pass: sun position from the time cycle + depth occlusion | T7, on T3 |
 | PS2 lighting, PS2 water, PS2 env map, dual-pass alpha, no backface culling, PS2 load screens (SkyGFX) | Already the case: the PS2's own renderer, reproduced | Nothing to do |
 | Leeds radiosity / trails (SkyGFX `radiosity`, `trailsSwitch`) | VCS's own (the trails / bloom targets, game-internals.md 6g) | Already there |
+| Stochastic texture tiling (SkyGFX Extended `stochastic`, Deliot & Heitz) | Procedural simplex cell blending in `gs_draw.hlsl` (`SAMPLE_MODE 7`) + `isStochasticSurface` in `gs_hw.cpp` (`VcsWorld` repeating terrain, game-internals.md 6p) | **Done** 2026-11-25 - Graphics > Effects: Stochastic texturing (Off on PS2/Original preset; D3D11/D3D12/Vulkan) |
 | Larger reflection map (SkyGFX `envMapSize`) | The 128x128 reflection target (420, role set in `vcs_display.cpp`) | Backlog |
 | Xbox rim light / gloss / screen water drops (SkyGFX neo) | Native shader variants in `vcs_hle_world.cpp` / `gs_draw.hlsl` | Backlog |
 | Per-pixel lit pipelines, shadow maps, deferred lights, car paint reflections, rain on cars, PBR sky, volumetric clouds | The native renderer drawing the scene a second time (light view) and new shaders | Backlog; milestone-sized each |
@@ -46,9 +47,10 @@ PC GTA's Mod Loader (LINK/2012; the copy in `Mods/ModLoader/`) made mods folders
 on disc, everything is injected at run time, each mod can be switched off in a menu, and mods can be swapped while
 the game runs. `src/mods/modloader.cpp` does the same for this port:
 
-- **Where**: `modloader/` beside vcs.exe, or in the checkout's root when vcs.exe is in `build/` (`VCS_MODLOADER_DIR`
-  elsewhere). Not `mods/`: on Windows that is the `Mods/` folder of PC mods kept for reference. `modloader/README.md`
-  is the only file of it in git.
+- **Where**: `modloader/` beside `vcs.exe`, or in the checkout's root when `vcs.exe` is in `build/` (`VCS_MODLOADER_DIR`
+  overrides; `VCSLauncher.exe` passes `VCS_MODLOADER_DIR` to `vcs.exe` using `GameConfig::modloaderDir(root, build)` so
+  custom build folders load and toggle the exact same `modloader/` seen in the Launcher). Not `mods/`: on Windows
+  that is the `Mods/` folder of PC mods kept for reference. `modloader/README.md` is the only file of it in git.
 - **A mod** is any folder in it (a leading `.` hides one). `modloader/modloader.ini` is read in Mod Loader's own
   format, so a player's knowledge carries over: `[Folder.Config] Profile`, and the profile's `[...Priority]
   Mod=1..100` (50 by default, 0 ignores the mod; a higher one wins a file two mods have), `[...IgnoreMods]`
@@ -86,10 +88,14 @@ those from the mod. VCS's model archive has no directory on the disc (game-inter
 each entry its sectors, and its model infos keep each name's key, so a file named after a model finds its entry.
 
 - **In a mod**: `<model name>.mdl` (`admiral.mdl`), `<texture dictionary>.xtx` (`admiral.xtx`: the TXD store's
-  names) or `#<streaming index>.<anything>` (`#1234.bin`) for an archive entry, and a loose disc file by its own name (`AMERICAN.GXT`, `ENGLISH.GXT`, `MAIN.SCM`), anywhere in the mod's folder. The priority slider decides between two mods with the same entry. **Any size**: a smaller file is
+  names) or `#<streaming index>.<anything>` (`#1234.bin`) for an archive entry, and a loose disc file by its own name (`AMERICAN.GXT`, `ENGLISH.GXT`, `MAIN.SCM`, a start-up screen `SPLASH/*.XTX` in a folder of that name, `MASTER.PSP` and other `.psp` frontend layouts), anywhere in the mod's folder. The priority slider decides between two mods with the same entry. **Any size**: a smaller file is
   padded with zeros; a larger one has its record moved past the end of the disc (the streaming info's offset and
   size, LSN 0x180000 on, and the archive's size raised to reach it), where only the mod's bytes are served - the
   game allocates the mod's size and the entry touches no neighbour; the game's values come back when the mod goes.
+- **Wide loading screens**: `SPLASH/LOADSC0.png` .. `LOADSC11.png` in the mod's folder, any size and shape (16:9 at 2880x1620, say). Shown
+  in place of the disc's 4:3 picture of that name when the game's shape is wider than 4:3; a plain background goes on to wider screens
+  (`src/game/vcs_splash.cpp`). `MOVIES/STINGS.PSS` and `INTRO.PSS` replace the logos and the intro the same way: the disc's format (an MPEG-2
+  program stream, SShd / SSbd PCM sound in private stream 1), any picture size (`src/game/vcs_movie.cpp`).
 - **How**: the mod loader hands the list to the stream layer (`vcs::setStreamFiles`); at the next read the stream
   thread resolves each name against the game's tables (the disc's file table for GTA3PS2.IMG's LSN, the model infos'
   keys, the streaming info's offset / size) and lays the mod's bytes over every disc read that covers the entry. An

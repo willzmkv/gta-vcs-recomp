@@ -132,6 +132,7 @@ def main():
             tc.fail("build finished but " + tc.show(tc.VCS_EXE) + " is missing", "build_failed")
         move_from_old_place()
         iso = remember_iso(iso_arg or None)
+        menu_backdrop(iso)
         write_build_info(iso)
         print("[build] ok: " + tc.show(tc.VCS_EXE) + " (" + built_opt() + ")")
         tc.event(result="ok", exe=tc.show(tc.VCS_EXE).replace(os.sep, "/"), opt=built_opt())
@@ -145,7 +146,8 @@ def write_build_info(iso):
     (tools/doctor.py) to tell "Play" from "Update the build"."""
     import recompile
     stamp = recompile.read_stamp() or {}
-    info = {"source": tc.source_version(), "generated_inputs": stamp.get("inputs", ""), "opt": built_opt(),
+    info = {"source": tc.source_version(), "game_inputs": tc.game_inputs_hash(),
+            "generated_inputs": stamp.get("inputs", ""), "opt": built_opt(),
             "cpu": tc.cached_value(tc.BUILD_DIR, "PS2X_CPU") or "AVX2", "iso": iso or "", "time": int(time.time())}
     with open(BUILD_INFO, "w", encoding="utf-8") as f:
         json.dump(info, f, indent=1)
@@ -271,6 +273,18 @@ def remember_iso(given):
         f.write("\n".join(lines + ["iso=" + iso]) + "\n")
     print("[build] disc for vcs.exe: " + iso + " (iso= in " + tc.show(ini) + ")")
     return iso
+
+
+def menu_backdrop(iso):
+    """The global menu's palms and map, out of the player's disc into menu_art/ next to vcs.exe (tools/menu_art.py,
+    tools/menu_map.py; made once). The menu does without them, so a failure is only told."""
+    if not iso:
+        return
+    for name, what in (("menu_art", "backdrop"), ("menu_map", "map")):
+        try:
+            __import__(name).make(iso, os.path.join(os.path.dirname(tc.VCS_EXE), "menu_art"))
+        except Exception as e:  # noqa: BLE001
+            print("[build] the menu's %s could not be made (the menu works without it): %s" % (what, e))
 
 
 def game_link_stage():

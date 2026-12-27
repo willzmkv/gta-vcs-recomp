@@ -38,6 +38,7 @@
 
 #include "game/vcs_display.h"
 #include "game/vcs_distance.h"
+#include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
@@ -72,8 +73,7 @@ namespace vcs::world
         constexpr uint32_t kFov = 0x00487484u;     // degrees
         constexpr uint32_t kPedPool = 0x00487A94u;
         constexpr uint32_t kVehiclePool = 0x00487A98u;
-        constexpr uint32_t kPackets = 0x00520F90u; // +0x14 half in use, +0x18 cursor up, +0x1C data down, halves from +0x20
-        constexpr uint32_t kPacketHalf = 0xE6670u;
+        constexpr uint32_t kPackets = 0x00520F90u; // +0x14 half in use, +0x18 cursor up, +0x1C data down
 
         constexpr int kMaxPercent = 300;
         constexpr int kCarCapMax = 28;       // FUN_00430148 stops at 30 random cars on its own
@@ -351,13 +351,11 @@ namespace vcs::world
         // bytes used in the packet buffer's current half (FUN_00476770): the frame being kicked (reported only)
         uint32_t packetUse(const uint8_t *ram)
         {
-            const uint32_t half = rd32(ram, kPackets + 0x14);
-            if (half > 1)
+            uint32_t start = 0, end = 0;
+            if (!vcs::memory::activeHalfBounds(ram, start, end, kPackets))
                 return 0;
-            const uint32_t start = kPackets + 0x20 + half * kPacketHalf;
-            const uint32_t cursor = rd32(ram, kPackets + 0x18) & 0x01FFFFFFu;
-            const uint32_t data = rd32(ram, kPackets + 0x1C) & 0x01FFFFFFu;
-            const uint32_t end = start + kPacketHalf;
+            const uint32_t cursor = rd32(ram, kPackets + 0x18) & PS2_RAM_MASK;
+            const uint32_t data = rd32(ram, kPackets + 0x1C) & PS2_RAM_MASK;
             if (cursor < start - 0x10 || cursor > end || data < start || data > end || cursor > data + 0x10)
                 return 0;
             return ((cursor - (start - 0x10)) & ~0xFu) + (end - data);

@@ -205,7 +205,7 @@ namespace render
         return cp;
     }
 
-    bool fontsInit(std::string &error)
+    bool fontsInit(std::string &error, const FontFiles &files)
     {
         if (!raster::init(error))
             return false;
@@ -228,6 +228,11 @@ namespace render
                                            R{"DejaVu Sans Mono", 400}, R{"monospace", 400}});
         const int symbols = raster::loadFace({R{"Noto Sans Symbols 2", 400}, R{"DejaVu Sans", 400}});
 #endif
+        auto fromFile = [](const std::string &path, int otherwise) {
+            const int face = path.empty() ? -1 : raster::loadFaceFile(path);
+            return face >= 0 ? face : otherwise;
+        };
+        const int body = fromFile(files.body, ui), semibold = fromFile(files.semibold, uiSemi), head = fromFile(files.display, display);
         const int icons = symbols; // the icons themselves are drawn by render/icons.cpp, not a font
         // Pricedown's licence (Typodermic's desktop EULA) lets each person install it on their own PC, not ship it in
         // software: it is used when installed, never bundled (DECISIONS.md 2026-11-01). VCS_BRAND_FONT: a font file of
@@ -242,9 +247,9 @@ namespace render
             return false;
         }
         const int faces[kFontCount][3] = {
-            {ui, symbols, -1},
-            {uiSemi >= 0 ? uiSemi : ui, ui, symbols},
-            {display >= 0 ? display : uiSemi, ui, symbols},
+            {body, body != ui ? ui : symbols, body != ui ? symbols : -1},
+            {semibold >= 0 ? semibold : ui, ui, symbols},
+            {head >= 0 ? head : uiSemi, ui, symbols},
             {icons, symbols, ui},
             {mono >= 0 ? mono : ui, ui, symbols},
             {brand >= 0 ? brand : display >= 0 ? display : uiSemi, display >= 0 ? display : ui, ui},

@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include "runtime/ps2_mc_util.h" // [gta-recomp][sa] formatMcDateTime
 
 #include <chrono>
 #include <fstream>
@@ -679,10 +680,28 @@ namespace ps2_stubs
             std::memcpy(dst, value.c_str(), value.size() + 1u);
         }
 
-        void writeMcDateTime(SceMcStDateTime &out, std::time_t value)
+        void writeMcDateTimeWithMode(SceMcStDateTime &out, std::time_t value, bool hostLocal)
         {
             std::tm tm{};
-            if (!localtimeSafeMc(&value, &tm))
+            // [gta-recomp][sa] PS2 memory cards store timestamps in JST (UTC+9) and games convert using the console's
+            // OSD timezone offset. PS2X_MC_TIME_LOCAL=1 reverts to host local time (Rule 1 fallback).
+            bool ok = false;
+            if (hostLocal)
+                ok = localtimeSafeMc(&value, &tm);
+            else
+            {
+                constexpr std::time_t kJstOffsetSec = static_cast<std::time_t>(9 * 60 * 60);
+                if (value <= std::numeric_limits<std::time_t>::max() - kJstOffsetSec)
+                {
+                    const std::time_t jst = value + kJstOffsetSec;
+#ifdef _WIN32
+                    ok = gmtime_s(&tm, &jst) == 0;
+#else
+                    ok = gmtime_r(&jst, &tm) != nullptr;
+#endif
+                }
+            }
+            if (!ok)
             {
                 std::memset(&out, 0, sizeof(out));
                 return;
@@ -695,6 +714,15 @@ namespace ps2_stubs
             out.Day = static_cast<uint8_t>(tm.tm_mday);
             out.Month = static_cast<uint8_t>(tm.tm_mon + 1);
             out.Year = static_cast<uint16_t>(tm.tm_year + 1900);
+        }
+
+        void writeMcDateTime(SceMcStDateTime &out, std::time_t value)
+        {
+            static const bool hostLocal = [] {
+                const char *e = std::getenv("PS2X_MC_TIME_LOCAL");
+                return e && e[0] == '1';
+            }();
+            writeMcDateTimeWithMode(out, value, hostLocal);
         }
 
         void fillMcDirTableEntry(SceMcTblGetDir &entry,
@@ -1161,6 +1189,14 @@ namespace ps2_stubs
                 std::fprintf(stderr, "[MC] card backup failed: %s\n", e.what());
             }
         }
+    }
+
+    // [gta-recomp][sa] Testable seam for writeMcDateTime (declared in runtime/ps2_mc_util.h).
+    void formatMcDateTime(uint8_t out[8], std::time_t value, bool hostLocal)
+    {
+        SceMcStDateTime dt{};
+        writeMcDateTimeWithMode(dt, value, hostLocal);
+        std::memcpy(out, &dt, sizeof(dt));
     }
 
     MemoryCardDebugSnapshot getMemoryCardDebugSnapshot()

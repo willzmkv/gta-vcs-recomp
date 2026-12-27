@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "ps2recomp/control_flow_analyzer.h"
+#include "ps2recomp/Emitters/function_table_emitter.h"
 
 namespace ps2recomp
 {
@@ -42,6 +43,10 @@ namespace ps2recomp
 
         std::string generateFunction(const Function &function, const std::vector<Instruction> &instructions, const bool &useHeaders);
         std::string generateFunctionRegistration(const std::vector<Function> &functions, const std::map<uint32_t, std::string> &stubs);
+        // [gta-recomp][sa] register_functions.cpp and split register_functions_partNN.cpp (splitCount: see FunctionTableEmitter)
+        FunctionRegistrationFiles generateFunctionRegistrationFiles(const std::vector<Function> &functions,
+                                                                    const std::map<uint32_t, std::string> &stubs,
+                                                                    uint32_t splitCount);
         std::string handleBranchDelaySlots(const Instruction &branchInst, const Instruction &delaySlot,
                                            const Function &function, const AnalysisResult &analysisResult);
         std::string handleBranchDelaySlots(const Instruction &branchInst, const Instruction &delaySlot,
@@ -54,6 +59,8 @@ namespace ps2recomp
         void setConfiguredJumpTables(const std::vector<JumpTable> &jumpTables);
         void setResumeEntryTargets(const std::unordered_map<uint32_t, std::vector<uint32_t>> &resumeTargetsByOwner);
         void setEmitInstructionComments(bool emitInstructionComments);
+        void setLocalRegCache(bool enabled) { m_localRegCache = enabled; }
+        void setLoopCheckpointInterval(uint32_t interval) { m_loopCheckpointInterval = interval; }
         void setReporter(RecompilerReporter *reporter);
 
         AnalysisResult collectInternalBranchTargets(const Function &function,
@@ -69,6 +76,8 @@ namespace ps2recomp
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        bool m_localRegCache = false;
+        uint32_t m_loopCheckpointInterval = 0;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
 

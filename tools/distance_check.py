@@ -53,8 +53,9 @@ def check(out, save=None, port=None):
     os.makedirs(out, exist_ok=True)
     # the population distance at the game's own whatever the player's vcs.ini says: LODDistMultiplier is the generation
     # multiplier times the scale only then (the population scales the generation multiplier's readers)
+    # and the dynamic draw distance off (on by default): it trims the distance when a frame takes long
     g = rig.Game.start(save=save, name="distance_check", port=port, data_dir=os.path.join(out, "data"),
-                       env={"VCS_POPULATION_DISTANCE": "0"})
+                       env={"VCS_POPULATION_DISTANCE": "0", "VCS_DYN_DIST": "0"})
     try:
         if save:
             g.wait_ingame()

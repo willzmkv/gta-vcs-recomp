@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <string>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -107,6 +108,9 @@ namespace ps2x::iop::detail
         m_cycle = 0;
         m_nextSampleCycle = kCyclesPerSample;
         m_outBuffer.clear();
+        m_auxBuffer.clear();
+        m_auxL = m_auxR = 0;
+        m_limGain = 1.0f; // [gta-recomp][sa] reset limiter gain on SPU2 reset
     }
 
     int16_t IopSpu2::fixedVolume(uint16_t reg, Sweep &current)
@@ -682,6 +686,12 @@ namespace ps2x::iop::detail
                     v.dbgPeak = std::max<int32_t>(v.dbgPeak, std::max(std::abs(l), std::abs(r)));
                     v.dbgSamplePeak = std::max<int32_t>(v.dbgSamplePeak, std::abs(s));
                 }
+                if (m_traceSpu2) // [gta-recomp][sa] stereo diagnostics (gated on PS2X_TRACE_SPU2)
+                {
+                    m_stats.voiceLL += static_cast<double>(l) * l;
+                    m_stats.voiceRR += static_cast<double>(r) * r;
+                    m_stats.voiceLR += static_cast<double>(l) * r;
+                }
                 const uint32_t bit = 1u << vi;
                 if (auxMask & bit) // [gta-recomp] an aux voice: the second output only
                 {
@@ -717,6 +727,12 @@ namespace ps2x::iop::detail
                 // (no sweep mode), as PCSX2 has it
                 const int32_t l = (inL * static_cast<int16_t>(c.bvolL)) >> 15;
                 const int32_t r = (inR * static_cast<int16_t>(c.bvolR)) >> 15;
+                if (m_traceSpu2) // [gta-recomp][sa] stereo diagnostics (gated on PS2X_TRACE_SPU2)
+                {
+                    m_stats.admaLL += static_cast<double>(inL) * inL;
+                    m_stats.admaRR += static_cast<double>(inR) * inR;
+                    m_stats.admaLR += static_cast<double>(inL) * inR;
+                }
                 if (c.mmix & 0x80u)
                     mixL += l;
                 if (c.mmix & 0x40u)
@@ -731,8 +747,8 @@ namespace ps2x::iop::detail
             // (full) / BVOL 0, so everything on core 0 came out silent (0x7FFF read as a fixed volume is -2).
             if (ci == 1u)
             {
-                const int32_t l = (core0L * static_cast<int16_t>(c.avolL)) >> 15;
-                const int32_t r = (core0R * static_cast<int16_t>(c.avolR)) >> 15;
+                const int32_t l = static_cast<int32_t>((static_cast<int64_t>(core0L) * static_cast<int16_t>(c.avolL)) >> 15);
+                const int32_t r = static_cast<int32_t>((static_cast<int64_t>(core0R) * static_cast<int16_t>(c.avolR)) >> 15);
                 if (c.mmix & 0x08u)
                     mixL += l;
                 if (c.mmix & 0x04u)
@@ -760,21 +776,46 @@ namespace ps2x::iop::detail
                 mixR += revR;
             }
             const int32_t mvL = fixedVolume(c.mvolL, c.curMvolL), mvR = fixedVolume(c.mvolR, c.curMvolR);
-            const int32_t l = clamp16((mixL * mvL) >> 15);
-            const int32_t r = clamp16((mixR * mvR) >> 15);
+            // [gta-recomp][sa] With limiter on, keep 24-bit headroom from Core 0 -> Core 1 and apply zero-latency
+            // -1 dBFS soft peak limiter on final mix (PS2X_AUDIO_LIMITER=0 restores hardware 16-bit clamps).
+            const int32_t lu = static_cast<int32_t>(
+                std::clamp<int64_t>((static_cast<int64_t>(mixL) * mvL) >> 15, -(1 << 24), 1 << 24));
+            const int32_t ru = static_cast<int32_t>(
+                std::clamp<int64_t>((static_cast<int64_t>(mixR) * mvR) >> 15, -(1 << 24), 1 << 24));
             if (ci == 0u)
             {
-                core0L = l;
-                core0R = r;
-                m_auxL = (auxL * mvL) >> 15; // [gta-recomp] (core 1's main volume below, as core 0's mix gets it)
-                m_auxR = (auxR * mvR) >> 15;
+                core0L = m_limiter ? lu : clamp16(lu);
+                core0R = m_limiter ? ru : clamp16(ru);
+                m_auxL = static_cast<int32_t>((static_cast<int64_t>(auxL) * mvL) >> 15); // [gta-recomp] DualSense aux
+                m_auxR = static_cast<int32_t>((static_cast<int64_t>(auxR) * mvR) >> 15);
             }
             else
             {
+                int32_t l = m_limiter ? lu : clamp16(lu);
+                int32_t r = m_limiter ? ru : clamp16(ru);
+                if (m_limiter)
+                {
+                    constexpr float kCeiling = 29204.0f; // -1 dBFS peak ceiling
+                    const float peak = static_cast<float>(std::max(std::abs(l), std::abs(r)));
+                    if (peak * m_limGain > kCeiling)
+                        m_limGain = kCeiling / peak;
+                    else if (m_limGain < 1.0f)
+                        m_limGain = std::min(1.0f, m_limGain + (1.0f - m_limGain) * (1.0f / 7200.0f) + 1e-6f);
+                    if (m_limGain < 1.0f)
+                    {
+                        l = static_cast<int32_t>(l * m_limGain);
+                        r = static_cast<int32_t>(r * m_limGain);
+                        ++m_stats.limited;
+                    }
+                    l = clamp16(l);
+                    r = clamp16(r);
+                }
                 outL = static_cast<int16_t>(l);
                 outR = static_cast<int16_t>(r);
-                m_auxL = clamp16(((m_auxL * mvL) >> 15) + ((auxL * mvL) >> 15));
-                m_auxR = clamp16(((m_auxR * mvR) >> 15) + ((auxR * mvR) >> 15));
+                m_auxL = clamp16(static_cast<int32_t>(((static_cast<int64_t>(m_auxL) * mvL) >> 15) +
+                                                      ((static_cast<int64_t>(auxL) * mvL) >> 15)));
+                m_auxR = clamp16(static_cast<int32_t>(((static_cast<int64_t>(m_auxR) * mvR) >> 15) +
+                                                      ((static_cast<int64_t>(auxR) * mvR) >> 15)));
             }
         }
     }
@@ -794,6 +835,20 @@ namespace ps2x::iop::detail
                          (unsigned long long)m_stats.admaSamples, (unsigned long long)m_stats.irqs, m_stats.peak, m_cores[0].attr,
                          m_cores[0].mmix, m_cores[0].mvolL, m_cores[0].mvolR, m_cores[0].admas, m_cores[1].attr, m_cores[1].mmix,
                          m_cores[1].mvolL, m_cores[1].mvolR, m_cores[1].admas);
+        if (trace)
+        {
+            // [gta-recomp][sa] Limiter & stereo L/R correlation diagnostics
+            auto corr = [](double ll, double rr, double lr) { return ll > 0.0 && rr > 0.0 ? lr / std::sqrt(ll * rr) : 0.0; };
+            std::fprintf(stderr, "[spu2] limiter: %s, active in %llu of 240000 samples\n", m_limiter ? "on" : "off",
+                         static_cast<unsigned long long>(m_stats.limited));
+            std::fprintf(stderr,
+                         "[spu2] stereo: L/R correlation voices %.3f (rms %.0f/%.0f) adma %.3f (rms %.0f/%.0f) out %.3f (rms %.0f/%.0f)\n",
+                         corr(m_stats.voiceLL, m_stats.voiceRR, m_stats.voiceLR), std::sqrt(m_stats.voiceLL / 240000.0),
+                         std::sqrt(m_stats.voiceRR / 240000.0), corr(m_stats.admaLL, m_stats.admaRR, m_stats.admaLR),
+                         std::sqrt(m_stats.admaLL / 240000.0), std::sqrt(m_stats.admaRR / 240000.0),
+                         corr(m_stats.outLL, m_stats.outRR, m_stats.outLR), std::sqrt(m_stats.outLL / 240000.0),
+                         std::sqrt(m_stats.outRR / 240000.0));
+        }
         if (trace)
             for (uint32_t ci = 0; ci < 2; ++ci)
             {
@@ -817,6 +872,12 @@ namespace ps2x::iop::detail
             int16_t l = 0, r = 0;
             mixOne(l, r);
             m_stats.peak = std::max<int32_t>(m_stats.peak, std::max(std::abs(l), std::abs(r)));
+            if (m_traceSpu2) // [gta-recomp][sa] stereo diagnostics (gated on PS2X_TRACE_SPU2)
+            {
+                m_stats.outLL += static_cast<double>(l) * l;
+                m_stats.outRR += static_cast<double>(r) * r;
+                m_stats.outLR += static_cast<double>(l) * r;
+            }
             if ((++m_stats.frames % (48000u * 5u)) == 0u)
                 reportStats();
             if (m_voiceLog && (m_nextSampleCycle / kCyclesPerSample) % 4800u == 0u)

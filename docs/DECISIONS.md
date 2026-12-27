@@ -1847,3 +1847,185 @@ weeks of work on its own; the rest of 1.0.0 is days. The player's decision: the 
 condition that F2 becomes as tidy and good-looking as the launcher for 1.0.0 (#80) - the launcher's palette and type,
 pages in a side list, sections as cards, the launcher's controls - while staying ImGui over the same settings registry
 (presentation only, so its checks and the gamepad navigation keep working).
+
+## 2026-12-14 - Shared `vcs_hook.h` helpers and Rule 2 post-call exceptions (Frente 3 Task 3.1)
+
+- Hooks installed via `vcs_hook::tryReplace` / `vcs_hook::replace` (`src/game/vcs_hook.h`) remain **before-only** or
+  full-replacement by default, preserving the 2026-10-22 rule above because resumed functions re-enter directly at the
+  resume slot rather than the wrapper entry.
+- Post-call inspection or state restoration using `vcs_hook::callGuest` / `finishGuestCall` is allowed **only** when all
+  four conditions hold and are documented here per exception site:
+  (a) the target guest callee is proven a bounded leaf without blocking syscalls or `DelayThread`;
+  (b) `vcs_hook::CheckpointDefer` wraps the guest call;
+  (c) post-call code explicitly checks `!g_checkpointUnwind && ctx->pc == ra`;
+  (d) the specific hook exception is approved and recorded in this file.
+
+## 2026-12-15 - Approved Rule 2 post-call exceptions for live eviction (`0x003C8618`) and Lua SCM bridge (`0x002560D8`)
+
+- **`src/game/vcs_stream.cpp::callRemoveModelSafe` (`0x003C8618` `CStreaming::RemoveModel`):**
+  - (a) Callee graph (`0x432F08`, `0x3C66B0`, `0x2208D0`, `0x3C6720`, `0x3C8BC8`, `0x3C6510`, `0x476968`, `0x3A5A30`, `0x10CE80`, `0x46FE00`, `0x225610`) performs synchronous pool/list/heap teardown with no blocking syscalls or `DelayThread`;
+  - (b) wrapped in `vcs_hook::CheckpointDefer defer(true)`;
+  - (c) checks `finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kEvictReturnSentinel` before restoring `*ctx = saved`;
+  - (d) approved for `VCS_LIVE_EVICT` (`#68`, disable via `VCS_LIVE_EVICT=0`).
+- **`src/game/vcs_script.cpp::execOnGameThread` (`0x002560D8` `CRunningScript::ProcessOneCommand`):**
+  - (a) Invoked only on a scratch unlinked `CRunningScript` on the game thread with `isUnsafeDirectOpcode()` rejecting blocking/flow-control opcodes (`WAIT`, `GOTO`, `TERMINATE_THIS_SCRIPT`, `START_NEW_SCRIPT`, `DO_FADE`, `LOAD_ALL_MODELS_NOW`, `LOAD_SCENE`, `LAUNCH_MISSION`);
+  - (b) wrapped in `vcs_hook::CheckpointDefer`;
+  - (c) checks `finished && !g_checkpointUnwind && !runtime->isStopRequested() && ctx->pc == kReturnSentinel` before reading outputs or restoring `*ctx = saved`;
+  - (d) approved for `VCS_LUA` (`vcs_lua.cpp`, disable via `VCS_LUA=0`).
+- **`src/game/vcs_aim.cpp::reactAimedPed` (`0x002FCE00` `CanSeeEntity` + `0x0021FB38` `ReactToPointGun`):**
+  - (a) Called synchronously from the `CGame::Process` entry (`gameProcess`) on the EE game thread (matching `CPed::ProcessControl` `0x001F8DD0`/`0x001F8DE4`), never calling `DelayThread`;
+  - (b) wrapped in `vcs_hook::CheckpointDefer defer(true)`;
+  - (c) checks `!ok || g_checkpointUnwind || runtime->isStopRequested() || ctx->pc != kAimReactReturnSentinel` after each guest call before continuing or restoring `*ctx = saved` (returning `false` immediately so `gameProcess` aborts cleanly without invoking `g_origGame`);
+  - (d) approved for `VCS_AIM_REACT` (free-aim ped reactions, disable via `VCS_AIM_REACT=0`).
+
+## 2026-12-16 - Arena virtual direta de 1.5 GiB + máscara `0x5FFFFFFF` + `MEM_WRITE_WATCH` (Frente A / Passo 3.1)
+
+- Em vez de reservar `4 GiB` sem máscara (que trapava `~940k` acessos a espelhos uncached `0x20xxxxxx` em `5s` e exigia `5.3%` de CPU em `KiUserExceptionDispatcher`) ou mascarar `& 0x1FFFFFFF` (que colapsaria Scratchpad `0x70000000`), a arena direta (`PS2X_DIRECT_ARENA`) reserva `0x60010000` bytes (`1.5 GiB + 64 KiB` de guarda), mantém RDRAM `[0..128 MB)` na base, commita Scratchpad em `base + 0x50000000`, e aplica uma única instrução `addr & 0x5FFFFFFFu` nos acessos diretos (`ps2ReadDirect` não-volátil / `ps2WriteDirect` volátil):
+  - `0x00000000..0x07FFFFFF`, espelhos `0x20/0x80/0xA0` -> mapeiam todos em `base + 0x00000000..0x07FFFFFF` sem nenhum trap;
+  - `0x70000000..0x70003FFF` -> `0x70000000 & 0x5FFFFFFF == 0x50000000` (Scratchpad direto sem trap);
+  - `0x10000000..0x1FFFFFFF` (I/O MMIO) -> `0x10000000 & 0x5FFFFFFF == 0x10000000` (página `PAGE_NOACCESS`, tratada via VEH/`SIGSEGV` com tabela `.ps2pc$m` de 8 bytes/entrada e zero relocs).
+- **Preservação de `PS2X_WRITE_WATCH=1`:** Testado e confirmado que no Windows 10/11 `VirtualAlloc(nullptr, 0x60010000ULL, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS)` não consome commit pelos `1.5 GiB` e funciona junto com `VirtualProtect(..., PAGE_READONLY/PAGE_NOACCESS)` de `VCS_WATCH`/`VCS_RWATCH` sem quebrar `GetWriteWatch` (desabilitar `PS2X_WRITE_WATCH=0` regrediu `worker` em `+0.9 ms`, portanto `MEM_WRITE_WATCH` foi preservado).
+- Qualquer falha cujo endereço não pertença à faixa `[base, base + 0x60010000)` ou sem `mov` guest decodificável retorna `EXCEPTION_CONTINUE_SEARCH` / encadeia para `crash.cpp` (`verifyOutOfArenaChaining()` validado no selftest).
+
+## 2026-12-16 - Overhaul de Codegen `ps2xRecomp` & Fast Dispatch Script VM (Frente B / Passos 3.3 & 3.2)
+
+- **`SPECIAL_JALR` vs `indirectFallbackEntryPoints`:** No `ControlFlowAnalyzer`, `SPECIAL_JALR` é sempre chamada de função indireta (cuja retomada é `address + 8u`) e nunca um switch intra-função. Antes desta correção, toda função com chamada virtual C++ (`0x0034FD60`, `0x0013A0A0`, `0x00141FE8`, `0x001F4BF0`) promovia 100% das suas instruções a `case 0x...: goto label_...;`, fragmentando blocos básicos a cada 4 bytes (`populated=74396` legítimos vs `>200k` antes em `selftest.cpp`).
+- **`local_reg_cache = false` (desativado por padrão em `game/vcs/{overrides,vcs}.toml`):** Após corrigir o CFG do `JALR`, o qualificador `R5900Context* __restrict ctx` já permite à LTO/SROA do Clang manter registradores em SSA através de blocos básicos; a cópia explícita em bloco local `_lrK`/`_lfM` adicionou carga antecipada/pressão de registradores e mediu `+0.1..+0.2 ms` mais lenta em A/B (`bench_nolrc` vs `bench_step3_3`), portanto o suporte fica atrás de `[general].local_reg_cache` (`false` por padrão).
+- **Throttle seguro de loops (`[general].loop_checkpoint_interval = 32`):** Spin-waits de polling em RAM sem incremento de contador (`FUN_003703b8` `lw $v0, 0x4268($v1); beqz $v0, ...`) **nunca** podem ser podados/adiados (testado: saltou para `23.6%` em `VCS_PROFILE` até exigirmos `hasCounterUpdate` e exclusão de spin-polls em `isSafePureLoop`).
+- **Script VM (`0x002560D8` `scriptVmDispatchNative`):** Mantém `g_currentScript` e empurra frame guest (`$sp - 0x20`, `$ra` salvo em `+0x10`) antes de despachar pelo cache `s_cache[2048]`, garantindo retomada segura no epílogo `0x00256164` caso um handler faça checkpoint/yield (`WAIT`), além de aplicar extensão de sinal de 8 bits em `$a0` e `$v0`.
+
+## 2026-12-23 - 2.0: the global menu stays in, GPU skinning and Simulation LOD off by default, Lua takes text only
+
+- **The global menu (issues #48-#53) is part of 2.0** (the user's decision, against the audit's advice to move it to 2.1), due 2026-12-31.
+- **GPU skinning (`PS2X_GPU_SKIN`) and Simulation LOD (`VCS_SIM_LOD`, `world.sim_lod`) are off by default** (the user's
+  decision). On the avenue benchmark (4K window, FSR 67 %, `--opt pgo`) GPU skinning took the frame from 8.485 to 8.38 ms, within the runs' noise, with 38 %
+  more draws (3600 -> 4967) and 9 % more host time (2.285 -> 2.485 ms); Simulation LOD took it from 8.695 to 8.675 ms with
+  the game thread at 6.995 -> 7.075 ms. Both also have open defects: GPU skinning doesn't write the skinned positions back to VU
+  memory, and Simulation LOD works after the original returns (Rule 2). Both stay available: `=1`, and the menu row for Simulation LOD.
+- **Mod scripts (Lua) are loaded as text only.** `load` accepted bytecode, which Lua does not verify: a crafted chunk reaches memory outside
+  the sandbox. `load` now always uses mode "t" and `string.dump` is gone.
+- **The menu is drawn by the launcher's own UI code**, compiled a second time for the game with its namespaces renamed
+  (`src/menu/CMakeLists.txt`), not by Dear ImGui and not by a copy: a fix in the launcher's widgets reaches both.
+- **The menu looks like the Liberty City Stories port's, which follows GTA VI, in Vice City Stories' colours** (the user's
+  choice; it replaces the mockup in the style of the Definitive Edition): a hub panel over the blurred game, full pages
+  with slanted tabs, a selection that is white fading out, the help on the right. Inter for text, Oswald for titles (both OFL,
+  `assets/fonts`).
+- **Escape and Start open it** (the user's plan of 2026-11-17), only where the game would open its own menu and the game can be
+  paused; the setting `controls.new_pause_menu` gives the original back. The game's own menu stays for the pages the new one
+  does not have yet, so every step can be released. The original silences all sound while it is up; the new one stops the sound
+  driver's time instead (`vcs::holdSound`), so that the radio and speech go on where they were.
+- **F2 and F5 open it at its settings and its trainer** (2026-12-23), a step towards the user's plan, in which both panels
+  go: their own panels open only with `controls.new_pause_menu` off or over the game's own menu. Both menus share what they
+  show: the settings registry, the binding rules (`settings/keybind.h`) and the trainer's rows (`ui/trainer_pages.h`), so
+  they cannot drift apart. A trainer row whose effect is out in the world (a vehicle, a teleport, a mission) closes the menu.
+- **Saving, loading and deleting are still done by the game's own menu** (2026-12-23), opened out of sight behind the new one and driven
+  by its items' names (`vcs::frontend::startErrand`): the new menu only chooses, and reads the slots from the card's folder. No card
+  code of our own, so no new way to lose a save. A page it does not know is left without a Yes, and it never formats.
+  Saving works anywhere on foot outside missions, not only at a safehouse's bed; the saved game starts at the last safehouse, as ever.
+- **Brief and Stats are written by the game** (2026-12-23): `vcs_records.cpp` calls the routines behind the original pages at the frame kick
+  (`vcs_hook::callGuest`, rule 2's conditions: they look texts up and print numbers, no blocking call when the text object exists,
+  which is checked; `CheckpointDefer` around each call; the context restored after it, or the frame kick left at once when the
+  game is stopping). Values, language and which lines exist are therefore the original's; a port of 130 cases would have to be proven.
+- **The pause comes in and goes softly** (2026-12-24, the user's wish, after GTA VI's): in 0.34 s the blur fades in over the sharp picture
+  while the panel slides in and its rows follow one another; the sound fades in 0.2 s (it was cut in 10 ms). Closing takes
+  0.22 s, but the game and its controls are back at once: what fades is the last frame laid out, never a page laid out
+  again, whose lists would read a game that already runs or loads. The hub and a full page cross-fade in 0.2 s.
+- **Its background is the original pause menu's palms, made from the player's disc by the build** (the user's choice):
+  `tools/menu_art.py` takes the 256x256 texture out of `GAME.DTZ` and draws it again as smooth curves (`palms.svg`), because
+  enlarged as it is it shows its steps. The menu gets a distance field of that drawing (`palms.png`), sharp at 4K. Both stay in
+  `menu_art/` beside `vcs.exe`: they are the game's art, so they are never committed or put in a release. Without them the
+  menu has its plain gradient.
+- **The map is the player's texture pack's, or the disc's, as it is** (2026-12-24, the user's decision: a version redrawn from the radar's
+  tiles in the menu's own colours, with icons of our own, was refused outright). The build copies the pause map and the radar's icons
+  of the community's HD HUD pack out of the player's mods into `menu_art/` (`tools/menu_map.py`); what a pack does not have
+  comes from the disc: the radar's tiles, the 16x16 icons enlarged. Only the clear water shows the menu's ground.
+  The HD HUD is the project owner's own work: its map and icons are in the repository and the releases (`assets/map/`, their decision,
+  2026-12-24), so every player has them. A pack among the player's mods comes first; what is taken from the disc stays in `menu_art/`.
+- **The GPS route follows the traffic's direction** (2026-12-24), so it can go round a block where a road is one way. Off by
+  default like every addition to the original. Its hook before the radar's marks calls the 2D's own state and draw routines
+  (`0x175198`, `0x2FBE08`: they write a packet and never wait) with checkpoints deferred, and gives the context back.
+- **The destination is set with the game's own routines** (2026-12-24), called at the frame kick like the ones behind Brief and Stats
+  (`vcs_guest_call.h`): the mark, its handle and the options are what the original page would have written, so the radar, the saves and
+  the original page agree. The original map is reached from the new menu only when there is no picture (a build without a disc).
+
+## 2026-12-24 - FSR 3.1 and 4.1 come as AMD's signed libraries, off by default
+
+- The user wants FSR 3.1 and 4.1 in the game, shipped with it. The libraries are MIT; the headers are in the repository, the
+  four DLLs are downloaded by the build from AMD's tag v2.4.0 and checked against pinned SHA-256 sums, not committed.
+- FSR 4.1's shaders come only as those libraries, for Vulkan and D3D12 on Windows. D3D11 keeps FSR 1; a choice
+  that is not available stays listed, falls back to FSR 1 and says so. (Linux kept FSR 1 until 2026-12-26, below.)
+- A failed download is a warning: the game builds and runs without them.
+- The upscaler stays Off by default ("authentic by default").
+- **FSR 3.1 and 4.1 have AMD's quality modes, Quality by default** (the user, 2026-12-24): the upscaler decides the drawn size;
+  FSR 1 keeps Render resolution. No INT8 / FP8 choice for 4.1, which the user asked for: AMD's library picks by the card and
+  has no call for it, and a switch that changes nothing would mislead.
+
+## 2026-12-24 - The global menu speaks the game's language; WanntedReneggade's Brazilian Portuguese
+
+- **The whole menu is in the language of the text the game has loaded** (the user: it was half in Portuguese, half in English),
+  not Windows'. Six languages: English, Brazilian Portuguese, French, German, Italian, Spanish. The source keeps its English texts;
+  `src/menu/texts.inc` holds each with its five translations, looked up when it is drawn, so the settings registry, `vcs.ini` and
+  the old F2 / F5 panels are unchanged (those panels stay in English until they go). Names that mods bring stay as written.
+- **The bundled PT-BR mod is WanntedReneggade's "Tradução Definitiva GTA VCS PS2"**, included with permission (the user), credited in
+  the README and in the mod's folder. Taken: `ENGLISH.GXT` and the three translated `SPLASH` screens. Left out: `GAME.DTZ`, the whole
+  game data changed only so that the big font draws "ä" as "ã" - this port draws the tilde itself, and a replaced `GAME.DTZ` would undo every
+  other mod's; the four texts that relied on it have a real "Ã" instead. Like every bundled mod it is not in the repository.
+
+## 2026-12-24 - Loading screens and movies in widescreen: a mod's wide ones
+- The user wants no 4:3 picture at start-up. Filling the sides from the disc's own art (blurred, mirrored, smeared, with a video-tape
+  effect) was built, looked at and dropped by the user: it stretches people and things. Taken instead: pictures drawn for 16:9, from
+  the user's copy of a PC version of the game, as the mod folder "Widescreen Loading Screens" (`SPLASH/LOADSC0..11.png`; art of the
+  game, so not in the repository). Their plain background goes on to any width, 21:9 and 32:9 included, to the
+  left: the picture stands at the right, so the logo and the bar stay in one place when the picture changes.
+- Text on black (the legal screen, "Loading data") keeps its black sides with no effect (the user).
+- The logos and the intro come wide from the same version (1920x1080), repacked in the disc's format (`MOVIES/STINGS.PSS`, `INTRO.PSS`:
+  MPEG-2 and the SShd PCM sound the player reads already) - no decoder added.
+- The switch is the mod's own; at 4:3 the game's pictures are shown. `VCS_WIDE_SPLASH=0` leaves the hooks out.
+- **The mod ships with every release** (the user, authorised), credited to the 20th Anniversary Edition's team in the README and in the
+  mod's folder. The public pack (`mods-pack`) was replaced on 2026-12-24: the old PT-BR text is gone, WanntedReneggade's is the only one;
+  HD Hands and HD Hud are the same files. The pack grows from 15 MB to 75 MB, and a release with it.
+
+## 2026-12-24 - The player's round on the global menu: language, Brief, sounds, no health bar
+
+- **The health bar over a ped in free aim is gone** (the user: the original has none), with its setting `enhance.aim_healthbar`.
+- **Display > Language chooses the game's language**, at once, in the six languages (the user: how to turn the new translation on was
+  hard to find). It decides the Portuguese translation's mod, whose own switch is locked and says so. Automatic, the default,
+  is the disc's language; a disc with a Portuguese translation written over its English gets the new translation, and the old one is not
+  offered. The launcher's row is the same setting.
+- **Brief is laid out like LCS's** (the user): Everything, Dialogue, Help text, Mission objective; who speaks above the lines. The game
+  does not say who speaks, so the names come from a table by text key; a line without a known name shows none rather than a guess.
+- **The global menu plays the game's own menu sounds**, at the effects volume.
+
+## 2026-12-26 - Linux runs AMD's Windows DLL for FSR 3.1 and 4.1
+
+- The user pointed out that both work on Linux: PengVIn does it. AMD ships the upscaler only as a Windows DLL, but
+  `amd_fidelityfx_upscaler_vk.dll` computes and calls Vulkan and needs little else of Windows. So the game maps that one DLL itself
+  (`src/rhi/pe_loader.cpp`) and gives it the few Windows functions it imports, instead of asking for Wine or shipping shaders taken
+  out of the DLL. Same signed file, same SHA-256 pin, as on Windows.
+- The loader is not a general one: a DLL that imports anything not listed is refused, and the game falls back to FSR 1 and says so.
+- The approach and the list of what FSR needs (memory types, descriptor pools, the LUID, `gdi32.dll`'s card family) come from PengVIn
+  (GPL-3.0), written anew in C++ here and credited in the source.
+- The Vulkan device features that FSR's shaders declare are now asked for on Linux as on Windows, where the card has them.
+
+## 2026-12-26 - Two of the game's limits give way to the port's larger traffic
+
+- A 21st vehicle model in use, and a full main heap, hung the game or destroyed the ped pool (game-internals.md 9e). Fixed where the
+  game decides, not by making traffic smaller: the model stays loaded beside the 20, and the heap's rescue looks no further than on
+  the PS2. `VCS_STREAM_LIMITS=0` gives the original behaviour back; `tools/limits_check.py` forces both cases.
+
+## 2026-12-26 - Which of PengVIn's performance ideas are on by default
+
+- On: thread priorities, pipelines made ahead, frames in step with the display. Each measured a gain, none changes the
+  picture, and each has a switch (PROGRESS.md). Following the display costs 2.3 ms of delay (PERFORMANCE.md); it stays on, for no frame
+  shown twice as the clocks drift apart, and Display > Follow the display turns it off.
+- Off: AMD Anti-Lag 2 (it trades a little frame rate for less delay: the player's choice), threads on fixed cores (3-5 % slower)
+  and code in 2 MB pages (no gain). The last two stay as switches for other processors.
+
+## 2026-12-26 - The Linux windows show the Windows programs' icon
+
+- The user asked for it, which settles what the 0.2.5 entry left open. The game's window had no icon on Linux, and the launcher's
+  showed `make_icon.py`'s drawing (the sun behind the towers) while the .ico files have held the cover artwork since the launcher's
+  1.0.0. `make_icon.py --header` now reads the .ico the Windows program carries, so the two cannot drift apart again.
+- X11 takes the pixels as `_NET_WM_ICON`, Wayland through xdg-toplevel-icon where the compositor has it (KDE does). A Linux program
+  file cannot carry an icon of its own: the file manager shows one only for the shortcut the launcher makes.
+- `make_icon.py` without `--header` still draws the old icons and would replace the artwork; its help says so.

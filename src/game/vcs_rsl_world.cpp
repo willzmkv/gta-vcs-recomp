@@ -3,13 +3,17 @@
 
 #include "game/vcs_distant.h"
 #include "game/vcs_hle_world.h"
+#include "game/vcs_memory.h"
 #include "game/vcs_rsl_native.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_chain_observer.h"
 #include "runtime/gs/gs_hw.h"
+#include "runtime/gs/gs_upload_cache.h"
+#include "render/texture_replacements.h"
 #include "runtime/ps2_hle_survey.h"
 #include "runtime/ps2_write_watch.h"
 
+#include <stddef.h>
 #include <algorithm>
 #include <immintrin.h>
 #include <atomic>
@@ -20,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -32,7 +37,6 @@ namespace vcs::rslworld
     namespace
     {
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
-        constexpr uint32_t kPktLo = 0x520F90u, kPktHi = 0x6EDC70u; // the packet buffer (game-internals.md 6i)
         constexpr uint32_t kWorldDraw = 0x002F7EB0u;               // FUN_002F7EB0(geometry, qwc): REF geometry
         constexpr uint32_t kSectorDraw = 0x002409C8u;              // FUN_002409C8(level, sector, pass): a sector's draws
         constexpr uint32_t kSectorCaching = 0x00241060u;           // its return address when FUN_00240ED8 caches its packets
@@ -82,6 +86,69 @@ namespace vcs::rslworld
         // sector draws, game-internals.md 6i)
         constexpr uint32_t kItemNop = 0x00D40000u;
         constexpr uint32_t kMaxItems = 0x7FFFu;
+        // Bytes about to be written. resize() leaves the new ones as they are, where std::vector clears them first: the
+        // items' bytes are copied over the whole of what a resize adds, so the clearing was work for nothing
+        // (docs/PERFORMANCE.md, 2026-12-23). Its own class rather than a std::vector with an allocator that does not
+        // clear: libc++ only copies and moves a vector's bytes with memcpy when the allocator is the standard one.
+        class ByteBuf
+        {
+        public:
+            ByteBuf() = default;
+            ByteBuf(const ByteBuf &) = delete;
+            ByteBuf &operator=(const ByteBuf &) = delete;
+            ByteBuf(ByteBuf &&o) noexcept { swap(o); }
+            ByteBuf &operator=(ByteBuf &&o) noexcept
+            {
+                if (this != &o)
+                {
+                    ByteBuf old(std::move(*this)); // freed here
+                    swap(o);
+                }
+                return *this;
+            }
+            ~ByteBuf() { std::free(m_data); }
+
+            uint8_t *data() { return m_data; }
+            const uint8_t *data() const { return m_data; }
+            size_t size() const { return m_size; }
+            size_t capacity() const { return m_capacity; }
+            bool empty() const { return m_size == 0u; }
+            void clear() { m_size = 0u; }
+            void swap(ByteBuf &o) noexcept
+            {
+                std::swap(m_data, o.m_data);
+                std::swap(m_size, o.m_size);
+                std::swap(m_capacity, o.m_capacity);
+            }
+            void reserve(size_t bytes)
+            {
+                if (bytes <= m_capacity)
+                    return;
+                auto *p = static_cast<uint8_t *>(std::realloc(m_data, bytes));
+                if (!p)
+                    throw std::bad_alloc();
+                m_data = p;
+                m_capacity = bytes;
+            }
+            void resize(size_t bytes)
+            {
+                if (bytes > m_capacity)
+                    reserve(std::max(bytes, m_capacity * 2u));
+                m_size = bytes;
+            }
+            void append(const void *src, size_t bytes) // (src outside this buffer)
+            {
+                if (!bytes)
+                    return;
+                const size_t at = m_size;
+                resize(at + bytes);
+                std::memcpy(m_data + at, src, bytes);
+            }
+
+        private:
+            uint8_t *m_data = nullptr;
+            size_t m_size = 0, m_capacity = 0;
+        };
         struct RasterInBlock // a raster upload inside an item's copied block (step 3d names textures by them)
         {
             uint32_t offset, address, bytes; // offset: in the block's bytes
@@ -122,7 +189,7 @@ namespace vcs::rslworld
             std::vector<RasterRef> rasters; // by offset
             uint64_t seq = 0;               // step 4: which kick (g_chainSeq)
             std::vector<Item> items;        // step 4c: the frame's draw items, by MARK index - kItemMark
-            std::vector<uint8_t> arena;     // their VIF bytes and blocks
+            ByteBuf arena;                  // their VIF bytes and blocks
             std::vector<RasterInBlock> itemRasters;
             std::vector<RefOp> refs;        // step 5b: the items' reference ops, by Item::refAt
             uint32_t chainBytes = 0;        // the copied chain's size
@@ -204,10 +271,12 @@ namespace vcs::rslworld
             vcs::hleworld::WorldMesh mesh;   // MSCAL: its world packet's mesh
             bool topRelative = false;        // UNPACK
             uint8_t lanes = 0xF;             // UNPACK: the fields it writes (the others keep VU memory)
+            int32_t skipForMscal = -1;       // UNPACK: consuming Op::Mscal index when skipped on cached WorldMesh replay
             bool directHl = false;           // DIRECT
             uint32_t rasterAddress = 0, rasterBytes = 0; // DIRECT: the raster upload it sends (step 3d), if known
             uint32_t vuAddr = 0, qwords = 0; // UNPACK: VU address (relative to TOPS when topRelative); DIRECT: qwords
             std::vector<uint8_t> data;       // UNPACK: the qwords as written; DIRECT: the GS data
+            uint64_t directHash = 0;         // [gta-recomp] SPSC upload-cache hash (Direct >= 64B, once per block capture)
         };
 
         struct Recording
@@ -286,6 +355,8 @@ namespace vcs::rslworld
                 op.type = Op::Direct;
                 op.directHl = directHl;
                 op.qwords = qwords;
+                if (qwords >= 4u)
+                    op.directHash = render::textureHash(data, static_cast<size_t>(qwords) * 16u);
                 op.data.assign(data, data + size_t(qwords) * 16u);
                 if (const RasterRef *r = rasterAt(data, qwords * 16u))
                 {
@@ -499,6 +570,12 @@ namespace vcs::rslworld
 
         uint64_t hashBlock(const uint8_t *p, uint32_t bytes)
         {
+            static const bool lanes = [] {
+                const char *e = std::getenv("VCS_RSL_HASH");
+                return e && std::strcmp(e, "lanes") == 0;
+            }();
+            if (!lanes)
+                return render::textureHash(p, bytes);
             // four lanes: the model packets are most of the chain's bytes
             uint64_t h[4] = {0x9E3779B97F4A7C15ull ^ bytes, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
             uint32_t i = 0;
@@ -542,14 +619,113 @@ namespace vcs::rslworld
             rec.finalCycle = memory.vif1_regs.cycle;
         }
 
+        bool skipMeshUnpackEnabled()
+        {
+            static const bool on = !(std::getenv("VCS_RSL_SKIP_UNPACK") && *std::getenv("VCS_RSL_SKIP_UNPACK") == '0') &&
+                                   !(std::getenv("PS2X_HLE") && *std::getenv("PS2X_HLE") == '0');
+            return on;
+        }
+
+        void annotateSkippableUnpacks(Recording &rec)
+        {
+            if (!rec.replayable || rec.ops.empty())
+                return;
+            for (Op &op : rec.ops)
+            {
+                op.skipForMscal = -1;
+                if (op.type == Op::Raw)
+                    return;
+            }
+            for (size_t m = 0; m < rec.ops.size(); ++m)
+            {
+                const Op &mo = rec.ops[m];
+                if (mo.type != Op::Mscal || mo.startPc != 0x30u || !mo.mesh.valid || !mo.mesh.topMasked || mo.mesh.count == 0u)
+                    continue;
+                bool safeAfter = true;
+                for (size_t k = m + 1; k < rec.ops.size(); ++k)
+                {
+                    if (rec.ops[k].type == Op::Mscal &&
+                        !(rec.ops[k].startPc == 0x30u && rec.ops[k].mesh.valid && rec.ops[k].mesh.topMasked))
+                    {
+                        safeAfter = false;
+                        break;
+                    }
+                }
+                if (!safeAfter)
+                    continue;
+                size_t start = m;
+                while (start > 0 && rec.ops[start - 1].type != Op::Mscal)
+                    --start;
+                const auto insideRange = [](uint32_t u0, uint32_t uq, uint16_t base, uint32_t cnt) -> bool {
+                    return cnt != 0u && u0 >= base && u0 + uq <= static_cast<uint32_t>(base) + cnt;
+                };
+                const auto overlaps = [](uint32_t u0, uint32_t uq, uint32_t r0, uint32_t rq) -> bool {
+                    return u0 < r0 + rq && r0 < u0 + uq;
+                };
+                const uint32_t posGuardEnd = std::min<uint32_t>(0x400u, mo.mesh.relPosBase + std::max<uint32_t>(mo.mesh.count, 6u));
+                const uint32_t hdrSlot = mo.mesh.relPosBase > 0u ? mo.mesh.relPosBase - 1u : 0x400u;
+                const auto safeToSkip = [&](uint32_t u0, uint32_t uq, uint16_t base) -> bool {
+                    if (!insideRange(u0, uq, base, mo.mesh.count))
+                        return false;
+                    if (!mo.mesh.skipPosOnReplay && overlaps(u0, uq, mo.mesh.relPosBase, posGuardEnd - mo.mesh.relPosBase))
+                        return false;
+                    if (hdrSlot < 0x400u && overlaps(u0, uq, hdrSlot, 1u))
+                        return false;
+                    return true;
+                };
+                for (size_t i = start; i < m; ++i)
+                {
+                    Op &u = rec.ops[i];
+                    if (u.type != Op::Unpack || !u.topRelative || u.lanes != 0xFu || u.qwords == 0u ||
+                        u.vuAddr + u.qwords > 0x400u)
+                        continue;
+                    if (safeToSkip(u.vuAddr, u.qwords, mo.mesh.relUvBase) ||
+                        safeToSkip(u.vuAddr, u.qwords, mo.mesh.relColBase) ||
+                        (mo.mesh.skipPosOnReplay && insideRange(u.vuAddr, u.qwords, mo.mesh.relPosBase, mo.mesh.count)))
+                    {
+                        u.skipForMscal = static_cast<int32_t>(m);
+                    }
+                }
+            }
+        }
+
+        struct ReplayFallbackCtx
+        {
+            PS2Memory *memory;
+            const Recording *rec;
+            size_t mscalIdx;
+        };
+
+        void restoreSkippedUnpacks(void *ctxPtr)
+        {
+            const auto *c = static_cast<const ReplayFallbackCtx *>(ctxPtr);
+            uint8_t *vu = c->memory->getVU1Data();
+            const uint32_t top = c->memory->vif1_regs.top;
+            for (const Op &op : c->rec->ops)
+            {
+                if (op.skipForMscal != static_cast<int32_t>(c->mscalIdx))
+                    continue;
+                const uint32_t at = (op.vuAddr + top) & 0x3FFu;
+                if ((at & 0x3FFu) + op.qwords <= 0x400u)
+                    std::memcpy(vu + (at & 0x3FFu) * 16u, op.data.data(), op.qwords * 16u);
+                else
+                    for (uint32_t q = 0; q < op.qwords; ++q)
+                        std::memcpy(vu + ((at + q) & 0x3FFu) * 16u, op.data.data() + q * 16u, 16);
+            }
+        }
+
         void replay(PS2Memory &memory, const Recording &rec)
         {
+            const bool skipUnpacks = skipMeshUnpackEnabled() && !g_verify;
             uint8_t *vu = memory.getVU1Data();
-            for (const Op &op : rec.ops)
+            for (size_t idx = 0; idx < rec.ops.size(); ++idx)
             {
+                const Op &op = rec.ops[idx];
                 if (op.type == Op::Mscal)
                 {
-                    vcs::hleworld::setMeshHint(op.mesh.valid ? &op.mesh : nullptr);
+                    ReplayFallbackCtx fb{&memory, &rec, idx};
+                    vcs::hleworld::setMeshHint(op.mesh.valid ? &op.mesh : nullptr,
+                                               (skipUnpacks && op.mesh.valid) ? &restoreSkippedUnpacks : nullptr, &fb);
                     memory.vu1Mscal(op.startPc);
                     vcs::hleworld::setMeshHint(nullptr);
                     ++g_packets;
@@ -560,10 +736,14 @@ namespace vcs::rslworld
                 {
                     if (op.rasterBytes) // the texture keeps its name when its upload comes from a recording
                         gsHwSetUploadSource(op.rasterAddress, op.rasterBytes);
+                    ps2_upload_cache::setDirectHint(op.directHash, op.qwords * 16u);
                     memory.submitVif1DirectData(op.data.data(), op.qwords, op.directHl);
+                    ps2_upload_cache::setDirectHint(0ull, 0u);
                 }
                 else
                 {
+                    if (skipUnpacks && op.skipForMscal >= 0)
+                        continue;
                     const uint32_t at = op.topRelative ? (op.vuAddr + memory.vif1_regs.tops) & 0x3FFu : op.vuAddr;
                     // one copy when the run does not wrap around VU memory; masked lanes as one blend per qword
                     if (op.lanes == 0xFu && (at & 0x3FFu) + op.qwords <= 0x400u)
@@ -1004,6 +1184,7 @@ namespace vcs::rslworld
                 rec.probe = false;
                 rec.hash = hash;
                 record(memory, bytes, size, rec);
+                annotateSkippableUnpacks(rec);
                 account(rec);
                 ++stats.recorded;
                 if (rec.replayable)
@@ -1027,13 +1208,24 @@ namespace vcs::rslworld
         // Step 4 (docs/FULLY_NATIVE.md): the guest pages a marked block is made of - a world REF's payload, a CALLed
         // packet's tags and payloads - with their write-watch generations when it was last copied. Unchanged pages: the
         // block holds the bytes it held then (runtime/ps2_write_watch.h).
+        struct PageGen
+        {
+            uint32_t page = 0;
+            uint32_t gen = 0;
+        };
         struct PageSnapshot
         {
-            std::vector<std::pair<uint32_t, uint32_t>> pages; // page, generation
+            static constexpr uint32_t kInlinePages = 4u;
+            PageGen inlinePages[kInlinePages]{};
+            std::vector<PageGen> extraPages; // overflow when a block spans > 4 pages
+            uint16_t inlineCount = 0;
             bool usable = false;                                // only RAM pages, all seen
             uint32_t units = 0;                                 // its length as copied (8-byte units)
             uint64_t stableSince = 0;                           // the copy (g_chainSeq) since which its pages are unchanged
             uint64_t seen = 0;                                  // the chain that last asked for it (trimSnapshots)
+            uint64_t confirmedSeq = 0;                          // cached g_confirmed match when confirmedEpoch == g_confirmEpoch
+            uint32_t confirmedUnits = 0;
+            uint32_t confirmedEpoch = 0;
         };
         // [perf] Open addressing for the two maps the skip test reads per marked block (~2,000 a frame): a probe in one
         // array instead of std::unordered_map's bucket list (rslworld's `skippable` was 2.4% of the game thread,
@@ -1133,6 +1325,7 @@ namespace vcs::rslworld
         };
 
         FlatMap<uint64_t> g_confirmed; // recording key -> latest chain the worker confirmed it in
+        uint32_t g_confirmEpoch = 1u;  // bumped when any recording is withdrawn from g_confirmed
         bool g_skip = false;
         FlatMap<PageSnapshot> g_snapshots;
         struct OpenBlock
@@ -1147,9 +1340,16 @@ namespace vcs::rslworld
 
         bool unchanged(const PageSnapshot &snap);
 
+        bool fastSkip() // [gta-recomp] VCS_RSL_FAST_SKIP=0: re-probe g_snapshots and re-check unchanged() in closeBlock
+        {
+            static const bool on = !(std::getenv("VCS_RSL_FAST_SKIP") && *std::getenv("VCS_RSL_FAST_SKIP") == '0');
+            return on;
+        }
+
         // step 4: may this block go uncopied? Its pages unchanged since a copy the worker confirmed its recording for.
         // The fill-in for snapshotKey's Draw: its length as last copied.
-        bool skippable(uint64_t snapshotKey, Kind kind, uint32_t addr, uint32_t &units)
+        bool skippable(uint64_t snapshotKey, Kind kind, uint32_t addr, uint32_t &units, PageSnapshot **snapOut = nullptr,
+                       bool *dirtyOut = nullptr)
         {
             // VCS_RSL_SKIP_KINDS: a bit per Kind (default all)
             static const unsigned kinds = std::getenv("VCS_RSL_SKIP_KINDS") ? unsigned(std::strtoul(std::getenv("VCS_RSL_SKIP_KINDS"), nullptr, 0)) : 0xFu;
@@ -1159,11 +1359,28 @@ namespace vcs::rslworld
             if (!snap)
                 return false;
             snap->seen = g_chainSeq;
-            if (!unchanged(*snap))
+            const bool dirty = !unchanged(*snap);
+            if (fastSkip() && snapOut && dirtyOut)
+            {
+                *snapOut = snap;
+                *dirtyOut = dirty;
+            }
+            if (dirty)
                 return false;
-            const uint64_t *c = g_confirmed.find(recordingKey(kind, addr, snap->units));
-            if (!c || *c < snap->stableSince)
-                return false;
+            static const bool skipCache = [] {
+                const char *e = std::getenv("VCS_RSL_SKIP_CACHE");
+                return !(e && e[0] == '0');
+            }();
+            if (!skipCache || snap->confirmedEpoch != g_confirmEpoch || snap->confirmedUnits != snap->units ||
+                snap->confirmedSeq < snap->stableSince)
+            {
+                const uint64_t *c = g_confirmed.find(recordingKey(kind, addr, snap->units));
+                if (!c || *c < snap->stableSince)
+                    return false;
+                snap->confirmedEpoch = g_confirmEpoch;
+                snap->confirmedUnits = snap->units;
+                snap->confirmedSeq = *c;
+            }
             units = snap->units;
             return true;
         }
@@ -1180,9 +1397,30 @@ namespace vcs::rslworld
                 usable = false;
                 return;
             }
+            if (!bytes)
+                return;
             addr &= kRamMask;
-            for (uint32_t p = addr >> ps2writewatch::kPageShift; bytes && p <= (addr + bytes - 1u) >> ps2writewatch::kPageShift; ++p)
-                pages.push_back(p);
+            const uint32_t p0 = addr >> ps2writewatch::kPageShift;
+            const uint32_t p1 = (addr + bytes - 1u) >> ps2writewatch::kPageShift;
+            for (uint32_t p = p0; p <= p1; ++p)
+            {
+                if (pages.size() < 16u)
+                {
+                    bool have = false;
+                    for (uint32_t existing : pages)
+                    {
+                        if (existing == p)
+                        {
+                            have = true;
+                            break;
+                        }
+                    }
+                    if (!have)
+                        pages.push_back(p);
+                }
+                else if (pages.back() != p)
+                    pages.push_back(p);
+            }
         }
 
         // a marked block's page set complete: was it unchanged since its last copy? then remember this copy's
@@ -1190,17 +1428,21 @@ namespace vcs::rslworld
         {
             if (!snap.usable)
                 return false;
-            for (const auto &[page, gen] : snap.pages)
-                if (!ps2writewatch::unchangedSince(page, gen))
+            for (uint32_t i = 0; i < snap.inlineCount; ++i)
+                if (!ps2writewatch::unchangedSince(snap.inlinePages[i].page, snap.inlinePages[i].gen))
+                    return false;
+            for (const PageGen &pg : snap.extraPages)
+                if (!ps2writewatch::unchangedSince(pg.page, pg.gen))
                     return false;
             return true;
         }
 
-        void closeBlock(uint64_t key, std::vector<uint32_t> &pages, bool usable, uint32_t units)
+        void closeBlock(uint64_t key, std::vector<uint32_t> &pages, bool usable, uint32_t units, PageSnapshot *hint = nullptr,
+                        bool hintDirty = false)
         {
             ++g_cleanStats.blocks;
-            PageSnapshot &snap = g_snapshots[key];
-            const bool clean = unchanged(snap) && snap.units == units;
+            PageSnapshot &snap = hint ? *hint : g_snapshots[key];
+            const bool clean = hint ? (!hintDirty && snap.usable && snap.units == units) : (unchanged(snap) && snap.units == units);
             if (snap.usable)
                 g_cleanStats.clean += clean ? 1u : 0u;
             else
@@ -1209,11 +1451,19 @@ namespace vcs::rslworld
                 snap.stableSince = g_chainSeq; // this copy is the first of the bytes it holds now
             snap.seen = g_chainSeq;
             snap.units = units;
-            std::sort(pages.begin(), pages.end());
-            pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-            snap.pages.clear();
-            for (uint32_t page : pages)
-                snap.pages.push_back({page, ps2writewatch::generation(page)});
+            if (pages.size() >= 16u)
+            {
+                std::sort(pages.begin(), pages.end());
+                pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+            }
+            const uint32_t n = static_cast<uint32_t>(pages.size());
+            const uint32_t inl = std::min(n, PageSnapshot::kInlinePages);
+            snap.inlineCount = static_cast<uint16_t>(inl);
+            for (uint32_t i = 0; i < inl; ++i)
+                snap.inlinePages[i] = {pages[i], ps2writewatch::generation(pages[i])};
+            snap.extraPages.clear();
+            for (uint32_t i = inl; i < n; ++i)
+                snap.extraPages.push_back({pages[i], ps2writewatch::generation(pages[i])});
             snap.usable = usable && ps2writewatch::enabled();
         }
 
@@ -1245,14 +1495,14 @@ namespace vcs::rslworld
         bool g_items = false, g_itemVerify = false, g_ops = false;
         const uint8_t *g_rdram = nullptr;
         std::vector<Item> g_itemsCurrent, g_itemsKicked;       // this frame's items / the frame whose chain is being copied
-        std::vector<uint8_t> g_arenaCurrent, g_arenaKicked;    // their VIF bytes
+        ByteBuf g_arenaCurrent, g_arenaKicked;                 // their VIF bytes
         // the tables' arenas / item lists go back to the game thread after processing (a fresh one each frame cost page
         // faults on ~1 MB a frame)
         std::mutex g_poolMutex;
-        std::vector<std::vector<uint8_t>> g_arenaPool;
+        std::vector<ByteBuf> g_arenaPool;
         std::vector<std::vector<Item>> g_itemPool;
-        template <typename T>
-        void takePooled(std::vector<std::vector<T>> &pool, std::vector<T> &into)
+        template <typename Buffer>
+        void takePooled(std::vector<Buffer> &pool, Buffer &into)
         {
             if (into.capacity())
                 return;
@@ -1264,7 +1514,7 @@ namespace vcs::rslworld
                 into.clear();
             }
         }
-        std::unordered_map<uint64_t, bool> g_flatOk;           // model blocks (blockKey): flattenBlock copies them as the walker does
+        FlatMap<uint8_t> g_flatOk;                              // model blocks (blockKey): flattenBlock copies them as the walker does
         uint32_t g_itemFrame = 1, g_itemFrameKicked = 0;       // frames counted at the kick: whose items an item tag names
         bool g_caching = false; // FUN_00240ED8 is caching a sector's packets (they are copied and sent again): no items
         PS2Runtime::RecompiledFunction g_sectorOriginal = nullptr;
@@ -1287,7 +1537,7 @@ namespace vcs::rslworld
 
         // DMA tags with inline data (CNT only) as the VIF stream the walker makes of them: each tag's upper half, then its
         // payload
-        void tagsToVif(const uint8_t *tags, uint32_t size, std::vector<uint8_t> &out)
+        void tagsToVif(const uint8_t *tags, uint32_t size, ByteBuf &out)
         {
             size_t at = out.size();
             out.resize(at + size); // at most the tags' size (each loses its lower half)
@@ -1321,24 +1571,35 @@ namespace vcs::rslworld
         }
 
         // the GS register packet as the VIF stream the walker makes of it (FLUSHE, DIRECTHL, then the payload), in one append
-        void gsVif(const uint8_t *rdram, const vcs::rslnative::Flush &f, std::vector<uint8_t> &out)
+        void gsVif(const uint8_t *rdram, const vcs::rslnative::Flush &f, ByteBuf &out)
         {
             const uint32_t inRam = rd32(rdram, kGsQueueCount), n = inRam + f.queued;
             if (n == 0u)
                 return;
-            const size_t at = out.size();
-            out.resize(at + 8u + 16u + n * 16u);
-            uint8_t *p = out.data() + at;
+            const size_t need = out.size() + 8u + 16u + size_t(n) * 16u;
+            if (out.capacity() < need)
+                out.reserve(std::max(need, out.capacity() * 2u));
             const uint64_t head[3] = {0x10000000ull | (uint64_t((n + 1u) | 0x51000000u) << 32), uint64_t(n) | 0x1000000000008000ull, 0xEull};
-            std::memcpy(p, head, sizeof(head));
-            std::memcpy(p + 24, rdram + kGsQueue, inRam * 16u);
-            std::memcpy(p + 24 + inRam * 16u, f.queue, f.queued * 16u);
+            const auto *h = reinterpret_cast<const uint8_t *>(head);
+            out.append(h, sizeof(head));
+            if (inRam)
+                out.append(rdram + kGsQueue, inRam * 16u);
+            if (f.queued)
+            {
+                const auto *q = reinterpret_cast<const uint8_t *>(f.queue);
+                out.append(q, f.queued * 16u);
+            }
         }
 
         // a CALLed packet flattened from guest RAM as the chain walker copies it (each tag's upper half, then its payload)
+        inline void appendArenaBytes(ByteBuf &dst, const uint8_t *src, size_t n)
+        {
+            dst.append(src, n);
+        }
+
         // up to the RET that returns from it, with the pages it is made of (as trackOpenBlock notes them) and the raster
         // uploads in it (as observe finds them); false: not as the walker would copy it (scratchpad, nesting, no RET)
-        bool flattenBlock(const uint8_t *rdram, uint32_t target, std::vector<uint8_t> &out, std::vector<uint32_t> &pages, bool &usable,
+        bool flattenBlock(const uint8_t *rdram, uint32_t target, ByteBuf &out, std::vector<uint32_t> &pages, bool &usable,
                           std::vector<RasterInBlock> *rasters)
         {
             const size_t start = out.size();
@@ -1357,17 +1618,27 @@ namespace vcs::rslworld
                 const uint32_t addr = static_cast<uint32_t>(lo >> 32) & 0x7FFFFFFFu;
                 const uint32_t after = tag + 16u;
                 const uint32_t data = (id == 0u || id == 3u || id == 4u) ? addr : after;
-                addPages(pages, usable, tag, 16u);
-                out.insert(out.end(), rdram + tag + 8, rdram + tag + 16);
-                if (qwc)
+                if (qwc && (id == 1u || id == 5u) && after <= kRamMask)
                 {
-                    if ((data & 0xF0000000u) == 0x70000000u || (data & kRamMask) + qwc * 16u > kRamMask + 1u)
+                    if (after + qwc * 16u > kRamMask + 1u)
                         return false;
-                    addPages(pages, usable, data, qwc * 16u);
-                    const uint32_t code = static_cast<uint32_t>(hi >> 32);
-                    if (rasters && g_rasters && id == 3u && ((code >> 24) & 0x7Eu) == 0x50u && (code & 0xFFFFu) == qwc)
-                        rasters->push_back({static_cast<uint32_t>(out.size() - start), data & kRamMask, qwc * 16u});
-                    out.insert(out.end(), rdram + (data & kRamMask), rdram + (data & kRamMask) + qwc * 16u);
+                    addPages(pages, usable, tag, 16u + qwc * 16u);
+                    appendArenaBytes(out, rdram + tag + 8, (after + qwc * 16u) - (tag + 8));
+                }
+                else
+                {
+                    addPages(pages, usable, tag, 16u);
+                    appendArenaBytes(out, rdram + tag + 8, 8u);
+                    if (qwc)
+                    {
+                        if ((data & 0xF0000000u) == 0x70000000u || (data & kRamMask) + qwc * 16u > kRamMask + 1u)
+                            return false;
+                        addPages(pages, usable, data, qwc * 16u);
+                        const uint32_t code = static_cast<uint32_t>(hi >> 32);
+                        if (rasters && g_rasters && id == 3u && ((code >> 24) & 0x7Eu) == 0x50u && (code & 0xFFFFu) == qwc)
+                            rasters->push_back({static_cast<uint32_t>(out.size() - start), data & kRamMask, qwc * 16u});
+                        appendArenaBytes(out, rdram + (data & kRamMask), qwc * 16u);
+                    }
                 }
                 switch (id)
                 {
@@ -1414,8 +1685,8 @@ namespace vcs::rslworld
         {
             if (!vcs::rslnative::packetRoom(rdram, bytes, cursor))
                 return false;
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
-            return cursor >= half && cursor + bytes <= half + 0xE6670u;
+            uint32_t half = 0, halfEnd = 0;
+            return vcs::memory::activeHalfBounds(rdram, half, halfEnd) && cursor >= half && cursor + bytes <= halfEnd;
         }
 
         uint32_t g_lastCursor = 0; // step 5h: the cursor after the last hook point / our last write (gaps start here)
@@ -1438,9 +1709,10 @@ namespace vcs::rslworld
         bool appendRefs(uint8_t *rdram, uint32_t at, const RefOp *ops, uint32_t n)
         {
             const uint32_t cursor = rd32(rdram, kPacketCursor);
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
+            uint32_t half = 0, halfEnd = 0;
             const uint32_t bytes = n * 16u;
-            if ((at & 0xFu) != 0u || at < half || at + bytes > cursor || cursor > half + 0xE6670u)
+            if (!vcs::memory::activeHalfBounds(rdram, half, halfEnd) ||
+                (at & 0xFu) != 0u || at < half || at + bytes > cursor || cursor > halfEnd)
                 return false;
             const bool merge = g_openItem >= 0 && at == g_openEnd && size_t(g_openItem) + 1u == g_itemsCurrent.size();
             if (!merge && g_itemsCurrent.size() >= kMaxItems)
@@ -1479,7 +1751,7 @@ namespace vcs::rslworld
                 return false;
             if (g_openItem >= 0 && cursor == g_openEnd && size_t(g_openItem) + 1u == g_itemsCurrent.size())
             {
-                g_arenaCurrent.insert(g_arenaCurrent.end(), vif, vif + bytes);
+                g_arenaCurrent.append(vif, bytes);
                 g_itemsCurrent[g_openItem].prefixBytes += bytes;
                 ++g_opStats.merged;
                 return true;
@@ -1489,7 +1761,7 @@ namespace vcs::rslworld
             const uint32_t index = static_cast<uint32_t>(g_itemsCurrent.size());
             Item &it = g_itemsCurrent.emplace_back();
             it.prefixAt = static_cast<uint32_t>(g_arenaCurrent.size());
-            g_arenaCurrent.insert(g_arenaCurrent.end(), vif, vif + bytes);
+            g_arenaCurrent.append(vif, bytes);
             it.prefixBytes = bytes;
             writeItemTag(rdram, cursor, index);
             g_openItem = static_cast<int>(index);
@@ -1548,11 +1820,18 @@ namespace vcs::rslworld
         // region's tag (or joining the open item), the others continuing it
         struct Piece
         {
-            std::vector<uint8_t> inl;
-            std::vector<std::pair<uint32_t, RefOp>> refs;
+            uint32_t inlOff = 0;
+            uint32_t inlLen = 0;
+            uint32_t refsOff = 0;
+            uint32_t refsLen = 0;
             bool hasBlock = false;
             Draw d{};
         };
+        // Persistent single-thread scratch for settleRegion -> appendRegion (zero per-call heap churn).
+        std::vector<Piece> g_settlePieces;
+        ByteBuf g_settleInl;
+        std::vector<std::pair<uint32_t, RefOp>> g_settleRefs;
+        std::vector<size_t> g_settleRunDraws, g_settleErase;
 
         // the pieces into items. resume 0: the whole region (the cursor is at `start`); else only [start, resume) - the
         // packets from `resume` on stay, the cursor stays, and the region's start gets the tag and a NEXT to `resume`
@@ -1583,18 +1862,23 @@ namespace vcs::rslworld
                 if (!joinThis)
                     it.prefixAt = static_cast<uint32_t>(g_arenaCurrent.size());
                 const uint32_t base = it.prefixBytes;
-                if (!pc.refs.empty() && !it.refCount)
+                if (pc.refsLen && !it.refCount)
                     it.refAt = static_cast<uint32_t>(g_refsCurrent.size());
-                for (const auto &[pos, r] : pc.refs)
+                for (uint32_t r = 0; r < pc.refsLen; ++r)
                 {
-                    RefOp op = r;
+                    const auto &[pos, rop] = g_settleRefs[pc.refsOff + r];
+                    RefOp op = rop;
                     op.pos = base + pos;
                     op.owner = index;
                     g_refsCurrent.push_back(op);
                 }
-                it.refCount += static_cast<uint32_t>(pc.refs.size());
-                g_arenaCurrent.insert(g_arenaCurrent.end(), pc.inl.begin(), pc.inl.end());
-                it.prefixBytes += static_cast<uint32_t>(pc.inl.size());
+                it.refCount += pc.refsLen;
+                if (pc.inlLen)
+                {
+                    const uint8_t *inl = g_settleInl.data() + pc.inlOff;
+                    g_arenaCurrent.append(inl, pc.inlLen);
+                    it.prefixBytes += pc.inlLen;
+                }
                 if (pc.hasBlock)
                 {
                     it.d = pc.d;
@@ -1685,6 +1969,9 @@ namespace vcs::rslworld
         uint32_t g_gapFn = 0, g_gapRa = 0; // (VCS_RSL_GAP_LOG)
         size_t g_currentAtSettle = 0; // g_current's size after the last settle (draws made since: their tags in the gap)
 
+        // VCS_RSL_GAPS=0: no gap captures
+        bool g_gaps = false;
+
         void settleIm2D(uint8_t *rdram, uint32_t sp, uint32_t ra, uint32_t fn)
         {
             if (censusOrigins() && sp != ~0u)
@@ -1692,6 +1979,21 @@ namespace vcs::rslworld
             g_inCapture = g_im2dPending && sp < g_captureSp && (!g_captureDraw || insideDraw(ra)) && (!g_captureBind || insideBind(ra));
             if (g_inCapture)
                 return;
+            if (!g_im2dPending)
+            {
+                const uint32_t cur = rd32(rdram, kPacketCursor);
+                if (!g_gaps || (!g_log && (g_caching || g_materialCaching || cur == g_lastCursor)))
+                {
+                    if (g_materialCacheEnds)
+                    {
+                        g_materialCaching = false;
+                        g_materialCacheEnds = false;
+                    }
+                    g_lastCursor = cur;
+                    g_currentAtSettle = g_current.size();
+                    return;
+                }
+            }
             g_gapFn = fn;
             g_gapRa = ra;
             if (g_im2dPending)
@@ -1706,9 +2008,6 @@ namespace vcs::rslworld
             g_lastCursor = rd32(rdram, kPacketCursor);
             g_currentAtSettle = g_current.size();
         }
-
-        // VCS_RSL_GAPS=0: no gap captures
-        bool g_gaps = false;
 
         // step 5h: what any code wrote since the last hook point - a region like an emitter's (not while a cache is being
         // filled: those bytes are copied and sent again; not from a cursor outside this frame's half)
@@ -1736,7 +2035,12 @@ namespace vcs::rslworld
                 ++g_gapWhy[3];
                 return;
             }
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
+            uint32_t half = 0, halfEnd = 0;
+            if (!vcs::memory::activeHalfBounds(rdram, half, halfEnd))
+            {
+                ++g_gapWhy[3];
+                return;
+            }
             const uint32_t from = g_lastCursor >= half && g_lastCursor <= cursor ? g_lastCursor : half; // (a new frame: its start)
             if (from >= cursor || (from & 0xFu) != 0u)
             {
@@ -1780,19 +2084,19 @@ namespace vcs::rslworld
                 ++g_im2dStats.empty; // nothing written
                 return;
             }
-            thread_local std::vector<Piece> pieces; // (kept with their buffers: hundreds of settles a frame)
             size_t count = 0;
             const auto newPiece = [&]() -> Piece & {
-                if (count == pieces.size())
-                    pieces.emplace_back();
-                Piece &pc = pieces[count++];
-                pc.inl.clear();
-                pc.refs.clear();
+                if (count == g_settlePieces.size())
+                    g_settlePieces.emplace_back();
+                Piece &pc = g_settlePieces[count++];
+                pc.inlOff = static_cast<uint32_t>(g_settleInl.size());
+                pc.inlLen = 0;
+                pc.refsOff = static_cast<uint32_t>(g_settleRefs.size());
+                pc.refsLen = 0;
                 pc.hasBlock = false;
                 return pc;
             };
-            thread_local std::vector<size_t> runDraws, erase; // draw-list entries whose tags this run / the region took
-            erase.clear();
+            g_settleErase.clear();
             size_t draw = g_captureCurrentAt; // the next draw-list entry whose tag the region should hold
             static const bool calls = !(std::getenv("VCS_RSL_CAPTURE_CALLS") && *std::getenv("VCS_RSL_CAPTURE_CALLS") == '0');
             static const bool runs = !(std::getenv("VCS_RSL_RUNS") && *std::getenv("VCS_RSL_RUNS") == '0');
@@ -1801,8 +2105,10 @@ namespace vcs::rslworld
             for (;;)
             {
                 count = 0;
+                g_settleInl.clear();
+                g_settleRefs.clear();
                 newPiece();
-                runDraws.clear();
+                g_settleRunDraws.clear();
                 uint32_t at = run;
                 const char *why = nullptr;
                 uint32_t stopId = 0, stopQwc = 0;
@@ -1814,7 +2120,7 @@ namespace vcs::rslworld
                         why = "shape";
                         break;
                     }
-                    Piece &cur = pieces[count - 1u];
+                    Piece &cur = g_settlePieces[count - 1u];
                     uint64_t lo;
                     std::memcpy(&lo, rdram + (at & kRamMask), 8);
                     const uint32_t qwc = static_cast<uint32_t>(lo & 0xFFFFu), id = static_cast<uint32_t>((lo >> 28) & 7u);
@@ -1834,7 +2140,10 @@ namespace vcs::rslworld
                             why = "shape";
                         else
                         {
-                            cur.inl.insert(cur.inl.end(), rdram + (at & kRamMask) + 8, rdram + (at & kRamMask) + 16u + qwc * 16u);
+                            const uint32_t addBytes = 8u + qwc * 16u;
+                            const uint8_t *src = rdram + (at & kRamMask) + 8u;
+                            appendArenaBytes(g_settleInl, src, addBytes);
+                            cur.inlLen += addBytes;
                             at += 16u + qwc * 16u;
                         }
                     }
@@ -1842,11 +2151,13 @@ namespace vcs::rslworld
                              qwc == want->qwc && qwc)
                     {
                         // a world draw's REF: its VIFcodes, then the geometry as a world block (recordings, step 4c)
-                        cur.inl.insert(cur.inl.end(), rdram + (at & kRamMask) + 8, rdram + (at & kRamMask) + 16);
+                        const uint8_t *src = rdram + (at & kRamMask) + 8u;
+                        appendArenaBytes(g_settleInl, src, 8u);
+                        cur.inlLen += 8u;
                         cur.hasBlock = true;
                         cur.d = *want;
                         newPiece();
-                        runDraws.push_back(draw++);
+                        g_settleRunDraws.push_back(draw++);
                         at += 16u;
                     }
                     else if (id == 3u || id == 4u) // REF / REFS: a reference, its payload read at the kick
@@ -1859,7 +2170,8 @@ namespace vcs::rslworld
                             std::memcpy(r.code, rdram + (at & kRamMask) + 8, 8);
                             r.addr = addr & kRamMask;
                             r.qwc = qwc;
-                            cur.refs.push_back({static_cast<uint32_t>(cur.inl.size()), r}); // (the payload goes in at resolve)
+                            g_settleRefs.push_back({cur.inlLen, r}); // (the payload goes in at resolve)
+                            ++cur.refsLen;
                             at += 16u;
                         }
                     }
@@ -1870,30 +2182,33 @@ namespace vcs::rslworld
                         stopOwn = own;
                         if (!calls && !own)
                             why = "call"; // VCS_RSL_CAPTURE_CALLS=0: other CALLs end the region (as before step 5f's end)
-                        else if ((addr & 0xF0000000u) != 0u || !g_flatOk.count(blockKey(d.kind, d.addr, 0u)))
+                        else if ((addr & 0xF0000000u) != 0u || !g_flatOk.find(blockKey(d.kind, d.addr, 0u)))
                             why = "call"; // not known to be copied as flattenBlock copies it
                         else if (at + 16u + qwc * 16u > cursor)
                             why = "shape";
                         else
                         {
-                            cur.inl.insert(cur.inl.end(), rdram + (at & kRamMask) + 8, rdram + (at & kRamMask) + 16u + qwc * 16u);
+                            const uint32_t addBytes = 8u + qwc * 16u;
+                            const uint8_t *src = rdram + (at & kRamMask) + 8u;
+                            g_settleInl.append(src, addBytes);
+                            cur.inlLen += addBytes;
                             cur.hasBlock = true;
                             cur.d = d;
                             newPiece();
                             if (own)
-                                runDraws.push_back(draw++);
+                                g_settleRunDraws.push_back(draw++);
                             at += 16u + qwc * 16u;
                         }
                     }
                     else
                         why = "tag";
                 }
-                if (count > 1u && pieces[count - 1u].inl.empty() && pieces[count - 1u].refs.empty())
+                if (count > 1u && g_settlePieces[count - 1u].inlLen == 0u && g_settlePieces[count - 1u].refsLen == 0u)
                     --count; // (nothing after the last block)
                 if (run == start && !why && at == cursor)
                 {
                     whole = true; // one run, the whole region: below
-                    erase.insert(erase.end(), runDraws.begin(), runDraws.end());
+                    g_settleErase.insert(g_settleErase.end(), g_settleRunDraws.begin(), g_settleRunDraws.end());
                     break;
                 }
                 if (why)
@@ -1918,9 +2233,9 @@ namespace vcs::rslworld
                         g_im2dChecks.push_back({run, std::vector<uint8_t>(rdram + (run & kRamMask), rdram + (at & kRamMask))});
                         tookAny = true;
                     }
-                    else if (appendRegion(rdram, run, pieces.data(), count, at))
+                    else if (appendRegion(rdram, run, g_settlePieces.data(), count, at))
                     {
-                        erase.insert(erase.end(), runDraws.begin(), runDraws.end());
+                        g_settleErase.insert(g_settleErase.end(), g_settleRunDraws.begin(), g_settleRunDraws.end());
                         tookAny = true;
                     }
                 }
@@ -1943,10 +2258,25 @@ namespace vcs::rslworld
                 run = next;
             }
             const auto taken = [&] { // the draws whose tags went into items: the walker will not see them
-                std::sort(erase.begin(), erase.end());
-                for (size_t k = erase.size(); k-- > 0;)
-                    if (erase[k] < g_current.size())
-                        g_current.erase(g_current.begin() + static_cast<ptrdiff_t>(erase[k]));
+                if (g_settleErase.empty())
+                    return;
+                if (g_settleErase.size() == 1u)
+                {
+                    if (g_settleErase[0] + 1u == g_current.size())
+                        g_current.pop_back();
+                    else if (g_settleErase[0] < g_current.size())
+                        g_current.erase(g_current.begin() + static_cast<ptrdiff_t>(g_settleErase[0]));
+                    return;
+                }
+                if (g_settleErase.back() + 1u == g_current.size() && g_settleErase.back() - g_settleErase.front() + 1u == g_settleErase.size())
+                {
+                    g_current.resize(g_settleErase.front());
+                    return;
+                }
+                std::sort(g_settleErase.begin(), g_settleErase.end());
+                for (size_t k = g_settleErase.size(); k-- > 0;)
+                    if (g_settleErase[k] < g_current.size())
+                        g_current.erase(g_current.begin() + static_cast<ptrdiff_t>(g_settleErase[k]));
             };
             if (!whole)
             {
@@ -1964,7 +2294,7 @@ namespace vcs::rslworld
                 // step 5h: a gap is taken in place - the cursor never moves back. A gap is settled at any hook point, and a
                 // caller up the stack may hold the cursor across that call (FUN_00240ED8 keeps the start of the range it
                 // copies into the sector cache across FUN_002409C8: a rewind there shifted the copied range)
-                if (!appendRegion(rdram, start, pieces.data(), count, cursor))
+                if (!appendRegion(rdram, start, g_settlePieces.data(), count, cursor))
                 {
                     ++g_im2dStats.kept[e];
                     return;
@@ -1974,7 +2304,7 @@ namespace vcs::rslworld
                 return;
             }
             wr32(rdram, kPacketCursor, start);
-            if (!appendRegion(rdram, start, pieces.data(), count))
+            if (!appendRegion(rdram, start, g_settlePieces.data(), count))
             {
                 wr32(rdram, kPacketCursor, cursor);
                 ++g_im2dStats.kept[e];
@@ -1995,6 +2325,16 @@ namespace vcs::rslworld
                                                                                                 : g_im2dStats.verifyDiffer);
             g_im2dChecks.clear();
         }
+
+        vcs::rslnative::Flush g_itemFlush;
+        std::vector<uint8_t> g_itemTags;
+        std::vector<uint32_t> g_resolvePages;
+        ByteBuf g_noteFlat;
+        std::vector<uint32_t> g_notePages;
+        vcs::rslnative::Flush g_sendAdds;
+        std::vector<uint8_t> g_sendVerifyBuf;
+        ByteBuf g_sendVif;
+        ByteBuf g_flushVif;
 
         // the draw call as an item (game thread, the draw function's whole work); false: the original runs
         bool itemDraw(uint8_t *rdram, R5900Context *ctx, Kind kind, uint32_t raw0, uint32_t raw1)
@@ -2020,7 +2360,7 @@ namespace vcs::rslworld
                 ++st.caching; // the packets are copied into the sector's cache: the packet path
                 return false;
             }
-            if (kind != World && !g_flatOk.count(blockKey(kind, addr, 0u)))
+            if (kind != World && !g_flatOk.find(blockKey(kind, addr, 0u)))
             {
                 ++st.unknown; // not yet seen copied by the walker as flattenBlock copies it
                 return false;
@@ -2030,7 +2370,7 @@ namespace vcs::rslworld
                 ++st.full;
                 return false;
             }
-            thread_local vcs::rslnative::Flush f;
+            vcs::rslnative::Flush &f = g_itemFlush;
             if (!vcs::rslnative::buildFlush(rdram, f))
             {
                 ++st.flush; // callbacks / FUN_001CFAE0: the original
@@ -2038,7 +2378,7 @@ namespace vcs::rslworld
             }
             // what the original would write: the flush's tags (kept in the packet buffer when they CALL / REF), the GS packet,
             // the draw's tag - here an item's CNT instead of the draw's tag
-            thread_local std::vector<uint8_t> tags; // what stays in the packet buffer
+            std::vector<uint8_t> &tags = g_itemTags; // what stays in the packet buffer
             tags.clear();
             if (!f.cntOnly || stateCall)
                 tags.assign(f.bytes, f.bytes + f.size);
@@ -2138,12 +2478,12 @@ namespace vcs::rslworld
             const size_t gsAt = e.size();
             gsPacket(rdram, f, e);
             { // the item's VIF bytes for the GS packet (gsVif) are the walker's for these tags
-                thread_local std::vector<uint8_t> walker, item;
+                thread_local ByteBuf walker, item;
                 walker.clear();
                 item.clear();
                 tagsToVif(e.data() + gsAt, static_cast<uint32_t>(e.size() - gsAt), walker);
                 gsVif(rdram, f, item);
-                if (walker != item)
+                if (walker.size() != item.size() || (walker.size() && std::memcmp(walker.data(), item.data(), walker.size()) != 0))
                     ++g_itemStats.verifyDiffer;
             }
             if (stateCall)
@@ -2165,7 +2505,7 @@ namespace vcs::rslworld
         // from guest RAM, as the walker would for the draw's tag
         void resolveItems(ChainTable &table)
         {
-            thread_local std::vector<uint32_t> pages;
+            std::vector<uint32_t> &pages = g_resolvePages;
             for (Item &it : table.items) // step 5b: prefixes with references - their payloads as guest RAM holds them now
             {
                 if (!it.refCount)
@@ -2186,26 +2526,39 @@ namespace vcs::rslworld
                 for (uint32_t r = it.refAt; r < it.refAt + it.refCount; ++r)
                     bytes += 8u + size_t(table.refs[r].qwc) * 16u;
                 const size_t start = table.arena.size();
+                if (table.arena.capacity() < start + bytes)
+                    table.arena.reserve(std::max(start + bytes, table.arena.capacity() * 2u));
                 table.arena.resize(start + bytes);
-                uint8_t *out = table.arena.data() + start;
                 const uint8_t *inl = table.arena.data() + it.prefixAt;
+                uint8_t *dst = table.arena.data() + start;
                 uint32_t done = 0;
-                size_t at = 0;
                 for (uint32_t r = it.refAt; r < it.refAt + it.refCount; ++r)
                 {
                     const RefOp &op = table.refs[r];
-                    std::memcpy(out + at, inl + done, op.pos - done);
-                    at += op.pos - done;
-                    done = op.pos;
-                    std::memcpy(out + at, op.code, 8);
-                    at += 8u;
+                    if (op.pos > done)
+                    {
+                        const uint32_t seg = op.pos - done;
+                        std::memcpy(dst, inl + done, seg);
+                        dst += seg;
+                        done = op.pos;
+                    }
+                    std::memcpy(dst, op.code, 8u);
+                    dst += 8u;
                     // a raster upload (as observe names them): DIRECT / DIRECTHL of the REF's own size
                     if (g_rasters && op.qwc && ((op.code[1] >> 24) & 0x7Eu) == 0x50u && (op.code[1] & 0xFFFFu) == op.qwc)
-                        table.itemRasters.push_back({static_cast<uint32_t>(at), op.addr & kRamMask, op.qwc * 16u});
-                    std::memcpy(out + at, g_rdram + (op.addr & kRamMask), op.qwc * 16u);
-                    at += op.qwc * 16u;
+                        table.itemRasters.push_back({static_cast<uint32_t>((dst - table.arena.data()) - start), op.addr & kRamMask, op.qwc * 16u});
+                    if (op.qwc)
+                    {
+                        const uint32_t refBytes = op.qwc * 16u;
+                        std::memcpy(dst, g_rdram + (op.addr & kRamMask), refBytes);
+                        dst += refBytes;
+                    }
                 }
-                std::memcpy(out + at, inl + done, it.prefixBytes - done);
+                if (it.prefixBytes > done)
+                {
+                    const uint32_t tail = it.prefixBytes - done;
+                    std::memcpy(dst, inl + done, tail);
+                }
                 it.prefixRasterCount = static_cast<uint32_t>(table.itemRasters.size()) - it.prefixRastersAt;
                 it.prefixAt = static_cast<uint32_t>(start);
                 it.prefixBytes = static_cast<uint32_t>(bytes);
@@ -2217,7 +2570,9 @@ namespace vcs::rslworld
                 Draw &d = it.d;
                 const uint64_t snapshotKey = d.kind == World ? blockKey(World, d.addr, d.qwc) : blockKey(d.kind, d.addr, 0u);
                 uint32_t units = 0;
-                if (skippable(snapshotKey, d.kind, d.addr, units))
+                PageSnapshot *snap = nullptr;
+                bool snapDirty = false;
+                if (skippable(snapshotKey, d.kind, d.addr, units, &snap, &snapDirty))
                 {
                     d.units = units;
                     if (!g_skipVerify)
@@ -2236,7 +2591,7 @@ namespace vcs::rslworld
                 if (d.kind == World)
                 {
                     addPages(pages, usable, d.addr, d.qwc * 16u);
-                    table.arena.insert(table.arena.end(), g_rdram + d.addr, g_rdram + d.addr + d.qwc * 16u);
+                    appendArenaBytes(table.arena, g_rdram + d.addr, d.qwc * 16u);
                 }
                 else if (!flattenBlock(g_rdram, d.addr, table.arena, pages, usable, &table.itemRasters))
                 {
@@ -2249,7 +2604,7 @@ namespace vcs::rslworld
                 }
                 it.blockBytes = static_cast<uint32_t>(table.arena.size()) - it.blockAt;
                 it.rasterCount = static_cast<uint32_t>(table.itemRasters.size()) - it.rastersAt;
-                closeBlock(snapshotKey, pages, usable, it.blockBytes / 8u);
+                closeBlock(snapshotKey, pages, usable, it.blockBytes / 8u, snap, snapDirty);
                 ++g_itemStats.copied;
             }
         }
@@ -2288,16 +2643,16 @@ namespace vcs::rslworld
         void noteFlattenable(uint64_t key, uint32_t units)
         {
             const Kind kind = static_cast<Kind>(key >> 56);
-            if (!g_items || (kind != Model && kind != ModelB && kind != OtherCall) || g_flatOk.count(key))
+            if (!g_items || (kind != Model && kind != ModelB && kind != OtherCall) || g_flatOk.find(key))
                 return; // (step 5f: other calls too - captured regions take them as blocks)
-            thread_local std::vector<uint8_t> flat;
-            thread_local std::vector<uint32_t> pages;
+            ByteBuf &flat = g_noteFlat;
+            std::vector<uint32_t> &pages = g_notePages;
             flat.clear();
             pages.clear();
             bool usable = true;
             const uint32_t addr = static_cast<uint32_t>(key >> 24) & kRamMask;
             if (flattenBlock(g_rdram, addr, flat, pages, usable, nullptr) && flat.size() == size_t(units) * 8u && usable)
-                g_flatOk[key] = true;
+                g_flatOk[key] = 1u;
         }
 
         // VCS_RSL_WORLD_LOG: the game thread's time per chain from its first tag to its hand-over (walk, copy, the items'
@@ -2390,7 +2745,7 @@ namespace vcs::rslworld
                 return;
             }
             const uint32_t dirty = rd32(rdram, kDirty);
-            thread_local vcs::rslnative::Flush adds;
+            vcs::rslnative::Flush &adds = g_sendAdds;
             adds.queued = 0;
             const struct
             {
@@ -2407,14 +2762,14 @@ namespace vcs::rslworld
                 }
             if (g_itemVerify)
             {
-                thread_local std::vector<uint8_t> e;
+                std::vector<uint8_t> &e = g_sendVerifyBuf;
                 e.clear();
                 gsPacket(rdram, adds, e);
                 verifyOp(rdram, e.data(), static_cast<uint32_t>(e.size()));
                 g_gsSendOriginal[Which](rdram, ctx, runtime);
                 return;
             }
-            thread_local std::vector<uint8_t> vif;
+            ByteBuf &vif = g_sendVif;
             vif.clear();
             gsVif(rdram, adds, vif);
             if (!vif.empty() && (!opsAllowed() || !appendOp(rdram, vif.data(), static_cast<uint32_t>(vif.size()))))
@@ -2670,7 +3025,7 @@ namespace vcs::rslworld
         const char *censusWhere(uint32_t a)
         {
             a &= kRamMask;
-            if (a >= kPktLo && a < kPktHi)
+            if (vcs::memory::inPacketBuffer(a))
                 return "packet buffer";
             if (a >= 0x6EDC70u && a < 0xCB7A80u)
                 return "cells / heap";
@@ -2751,7 +3106,7 @@ namespace vcs::rslworld
             key += std::string(" | tag in ") + censusWhere(tagAddr);
             if (qwc)
                 key += std::string(", data in ") + censusWhere(dataAddr);
-            if (censusOrigins() && key.compare(0, 4, "item") != 0 && (tagAddr & kRamMask) >= kPktLo && (tagAddr & kRamMask) < kPktHi)
+            if (censusOrigins() && key.compare(0, 4, "item") != 0 && vcs::memory::inPacketBuffer(tagAddr))
             {
                 // the hook point with the greatest cursor at or before the tag (the origins sorted by cursor at chain start)
                 const uint32_t a = tagAddr & kRamMask;
@@ -2767,6 +3122,12 @@ namespace vcs::rslworld
             CensusRow &r = g_census[key];
             ++r.tags;
             r.qwords += qwc;
+        }
+
+        bool slowLogEnabled()
+        {
+            static const bool on = std::getenv("VCS_RSL_SLOW_LOG") != nullptr;
+            return on;
         }
 
         uint32_t observe(uint32_t tagAddr, uint32_t id, uint32_t tagTarget, uint32_t dataAddr, uint32_t qwc, uint64_t vifCodes,
@@ -2799,7 +3160,8 @@ namespace vcs::rslworld
             }
             if (chainStart)
             {
-                g_chainStartAt = ps2x::hostNow();
+                const bool timeChain = g_log || slowLogEnabled();
+                g_chainStartAt = timeChain ? ps2x::hostNow() : std::chrono::steady_clock::time_point{};
                 g_chainResolveMs = 0.0;
                 g_building = ChainTable{};
                 g_building.seq = ++g_chainSeq;
@@ -2811,6 +3173,7 @@ namespace vcs::rslworld
                         if (seq == kWithdrawn) // its recording is being dropped: copied again from this chain on
                         {
                             g_confirmed.erase(key);
+                            g_confirmEpoch = (g_confirmEpoch + 1u) ? (g_confirmEpoch + 1u) : 1u;
                             continue;
                         }
                         uint64_t &c = g_confirmed[key];
@@ -2829,12 +3192,11 @@ namespace vcs::rslworld
                     g_building.itemFrame = g_itemFrameKicked;
                     g_itemsKicked.clear();
                     g_arenaKicked.clear();
-                    const auto t0 = ps2x::hostNow();
+                    const auto t0 = timeChain ? ps2x::hostNow() : std::chrono::steady_clock::time_point{};
                     resolveItems(g_building);
-                    const double ms = std::chrono::duration<double, std::milli>(ps2x::hostNow() - t0).count();
+                    const double ms = timeChain ? std::chrono::duration<double, std::milli>(ps2x::hostNow() - t0).count() : 0.0;
                     g_chainResolveMs = ms;
-                    static const bool slowLog = std::getenv("VCS_RSL_SLOW_LOG") != nullptr;
-                    if (slowLog && ms > 3.0)
+                    if (slowLogEnabled() && ms > 3.0)
                     {
                         uint64_t refBytes = 0;
                         uint32_t maxQwc = 0, maxRefs = 0;
@@ -2866,7 +3228,7 @@ namespace vcs::rslworld
                     return 0u;
                 }
             }
-            if ((id != 3u && id != 5u) || tagAddr < kPktLo || tagAddr >= kPktHi)
+            if ((id != 3u && id != 5u) || !vcs::memory::inPacketBuffer(tagAddr))
                 return 0u;
             const Draw *want = g_next < g_kicked.size() ? &g_kicked[g_next] : nullptr;
             if (id == 3u)
@@ -2877,7 +3239,9 @@ namespace vcs::rslworld
                     ++g_next;
                     const uint64_t snapshotKey = blockKey(World, want->addr, qwc);
                     uint32_t units = 0;
-                    if (!g_openBlock.open && skippable(snapshotKey, World, want->addr, units))
+                    PageSnapshot *snap = nullptr;
+                    bool snapDirty = false;
+                    if (!g_openBlock.open && skippable(snapshotKey, World, want->addr, units, &snap, &snapDirty))
                     {
                         Draw d = *want;
                         d.units = units;
@@ -2893,10 +3257,11 @@ namespace vcs::rslworld
                             const uint32_t m = mark(d);
                             if (m)
                             {
-                                std::vector<uint32_t> pages;
+                                thread_local std::vector<uint32_t> pages;
+                                pages.clear();
                                 bool usable = true;
                                 addPages(pages, usable, dataAddr, qwc * 16u);
-                                closeBlock(snapshotKey, pages, usable, qwc * 2u);
+                                closeBlock(snapshotKey, pages, usable, qwc * 2u, snap, snapDirty);
                             }
                             return m;
                         }
@@ -2904,10 +3269,11 @@ namespace vcs::rslworld
                     const uint32_t m = mark(*want);
                     if (m && !g_openBlock.open)
                     {
-                        std::vector<uint32_t> pages;
+                        thread_local std::vector<uint32_t> pages;
+                        pages.clear();
                         bool usable = true;
                         addPages(pages, usable, dataAddr, qwc * 16u);
-                        closeBlock(snapshotKey, pages, usable, qwc * 2u);
+                        closeBlock(snapshotKey, pages, usable, qwc * 2u, snap, snapDirty);
                     }
                     return m;
                 }
@@ -2925,7 +3291,7 @@ namespace vcs::rslworld
             {
                 if (g_itemVerify && !g_openBlock.open) // what an item of this draw / other call would have copied
                 {
-                    thread_local std::vector<uint8_t> flat;
+                    thread_local ByteBuf flat;
                     thread_local std::vector<uint32_t> pages;
                     flat.clear();
                     pages.clear();
@@ -2983,7 +3349,7 @@ namespace vcs::rslworld
         thread_local std::chrono::steady_clock::time_point t_chainStart;
         void processing(const void *key, bool begin)
         {
-            static const bool slowLog = std::getenv("VCS_RSL_SLOW_LOG") != nullptr;
+            const bool slowLog = slowLogEnabled();
             if (slowLog && !begin)
             {
                 const double ms = std::chrono::duration<double, std::milli>(ps2x::hostNow() - t_chainStart).count();
@@ -3019,7 +3385,8 @@ namespace vcs::rslworld
             }
             t_chain = static_cast<const uint8_t *>(key);
             t_seen.clear();
-            t_chainStart = ps2x::hostNow();
+            if (slowLog)
+                t_chainStart = ps2x::hostNow();
             ++g_measure.chains;
             g_measure.chainBytes += g_lastChainBytes.load(std::memory_order_relaxed);
             std::lock_guard<std::mutex> lock(g_tablesMutex);
@@ -3098,7 +3465,7 @@ namespace vcs::rslworld
             }
         }
         g_itemVerify = g_items && std::getenv("VCS_RSL_ITEMS_VERIFY") != nullptr;
-        g_log = g_verify || g_itemVerify || std::getenv("VCS_RSL_WORLD_LOG") != nullptr;
+        g_log = g_verify || g_itemVerify || g_skipVerify || std::getenv("VCS_RSL_WORLD_LOG") != nullptr;
         ps2chain::addTagObserver(&observe);
         ps2chain::addChainObservers(&queued, &processing);
         ps2chain::setMarkHandler(&onMark);
@@ -3116,7 +3483,7 @@ namespace vcs::rslworld
                 ++g_opStats.caching;
             return false;
         }
-thread_local std::vector<uint8_t> vif;
+        ByteBuf &vif = g_flushVif;
         vif.clear();
         tagsToVif(tags, bytes, vif);
         return vif.empty() || appendOp(rdram, vif.data(), static_cast<uint32_t>(vif.size()));

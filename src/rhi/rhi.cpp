@@ -108,6 +108,28 @@ namespace rhi
 #endif
     }
 
+    std::shared_ptr<Readback> Device::readTextureAsync(Texture &texture, uint32_t x, uint32_t y, uint32_t width,
+                                                       uint32_t height)
+    {
+        struct SyncReadback final : Readback
+        {
+            std::vector<uint8_t> pixels;
+            bool ok = false;
+            bool done() const override { return true; }
+            bool failed() const override { return !ok; }
+            const uint8_t *data() const override { return pixels.data(); }
+            uint32_t rowPitch() const override { return width * 4u; }
+        };
+        if (width == 0u || height == 0u)
+            return nullptr;
+        auto rb = std::make_shared<SyncReadback>();
+        rb->width = width;
+        rb->height = height;
+        rb->pixels.resize(static_cast<size_t>(width) * height * 4u);
+        rb->ok = readTexture(texture, x, y, width, height, rb->pixels.data(), width * 4u);
+        return rb->ok ? std::shared_ptr<Readback>(std::move(rb)) : nullptr;
+    }
+
     std::unique_ptr<Device> createDevice(const DeviceDesc &desc, std::string &error)
     {
         switch (desc.backend)

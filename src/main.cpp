@@ -16,23 +16,37 @@
 #include "debug/game_info.h"
 #include "debug/profiler.h"
 #include "debug/rig.h"
+#include "game/vcs_saves.h"
 #include "game/vcs_trainer.h"
 #include "debug/selftest.h"
 #include "debug/watchdog.h"
 #include "disc/iso_image.h"
 #include "disc/vcs_disc_id.h"
 #include "game/vcs_aim.h"
+#include "game/vcs_bugshot.h"
+#include "game/vcs_diag.h"
 #include "game/vcs_display.h"
+#include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_movie.h"
 #include "game/vcs_hud.h"
 #include "game/vcs_input.h"
+#include "game/vcs_keymap_view.h"
+#include "game/vcs_lua.h"
+#include "game/vcs_photo.h"
+#include "game/vcs_record.h"
+#include "game/vcs_records.h"
+#include "game/vcs_sfxmod.h"
+#include "game/vcs_text_language.h"
+#include "game/vcs_toolkeys.h"
 #include "game/vcs_dualsense.h"
 #include "game/vcs_prompts.h"
 #include "game/vcs_volume.h"
 #include "game/vcs_fog.h"
 #include "game/vcs_distance.h"
+#include "game/vcs_sim_lod.h"
 #include "game/vcs_distant.h"
 #include "game/vcs_memory.h"
 #include "game/vcs_world.h"
@@ -41,12 +55,22 @@
 #include "game/vcs_streaming_trace.h"
 #include "mods/modloader.h"
 #include "mods/rwconv.h"
+#include "mods/vcs_imgmove.h"
+#include "mods/vcs_moddraw.h"
+#include "mods/vcs_texmod.h"
+#include "mods/vcs_textmod.h"
 #include "game/vcs_world_detail.h"
+#include "platform/env_file.h"
+#include "platform/large_code.h"
+#include "platform/malloc_limits.h"
 #include "platform/platform.h"
 #include "render/presenter.h"
+#include "render/upscaler.h"
 #include "rhi/rhi.h"
+#include "settings/profiles.h"
 #include "settings/settings.h"
 #include "ui/settings_menu.h"
+#include "ui/global_menu.h"
 #include "ui/trainer_menu.h"
 #include "ui/ui_theme.h"
 #include "runtime/ps2_audio_out.h"
@@ -193,6 +217,7 @@ namespace
     // checked (the horizontal view reaches 124 degrees at 32:9 with the game's 70-degree FOV).
     constexpr float kNarrowestAspect = 4.0f / 3.0f, kWidestAspect = 32.0f / 9.0f;
     float g_appliedAspect = 0.0f;
+    fs::path g_dataDir;
 
     // The window's shape for "Match window", false while there is no window (or it is minimised).
     bool windowAspect(float &aspect)
@@ -274,8 +299,7 @@ namespace
     // menu waits for a key to bind.
     void screenshotKey()
     {
-        const int key = settings::value("controls.screenshot_key");
-        if (ui::settingsMenuWaitingForKey() || !(platform::keyPressed(key) || ps2control::keyPressed(key)))
+        if (!vcs::toolkeys::pressed(vcs::toolkeys::Tool::Screenshot))
             return;
         ui::hideScreenshotNotices();
         const char *env = std::getenv("VCS_SCREENSHOT_DIR");
@@ -326,11 +350,16 @@ namespace
     };
     const Preset kEnhanced[] = {{"display.aspect", 0},   {"display.hud", 2},    {"display.scale", 0},
                                 {"display.msaa", 4},     {"display.aniso", 16}, {"display.timing", 1},
-                                {"display.fps", vcs::kCapRefresh}, {"display.vsync", 0}};
+                                {"display.fps", vcs::kCapRefresh}, {"display.vsync", 0},
+                                {"graphics.rain_droplets", 1}, {"graphics.stochastic", 1}};
     const Preset kLight[] = {{"display.aspect", 0}, {"display.hud", 2},    {"display.scale", 1},  {"display.msaa", 1},
-                             {"display.aniso", 4},  {"display.timing", 1}, {"display.fps", 60}, {"display.vsync", 0}};
-    const char *const kPresetKeys[] = {"display.aspect", "display.hud", "display.cutscene_bars", "display.scale", "display.msaa",
-                                       "display.aniso",  "display.timing", "display.fps", "display.vsync"};
+                             {"display.aniso", 4},  {"display.timing", 1}, {"display.fps", 60}, {"display.vsync", 0},
+                             {"graphics.rain_droplets", 1}, {"graphics.stochastic", 1}};
+    const char *const kPresetKeys[] = {"display.aspect", "display.hud", "display.cutscene_bars", "display.scale",
+                                       "display.upscaler", "display.upscale_quality", "display.upscale_sharpness",
+                                       "display.render_pct",
+                                       "display.msaa", "display.aniso",  "display.timing", "display.fps", "display.vsync",
+                                       "graphics.rain_droplets", "graphics.stochastic"};
 
     template <size_t N> void applyPreset(const char *name, const Preset (&values)[N])
     {
@@ -350,6 +379,32 @@ namespace
         for (const Preset &p : kAuthenticTiming)
             settings::set(p.key, p.value);
         std::fprintf(stderr, "[settings] preset Authentic\n");
+    }
+
+    // Graphics > Upscaler: FSR 1 is the presenter's (render/upscaler.h), FSR 3.1 / 4.1 the renderer's (gsHwSetTemporalUpscaler)
+    void applyUpscaler(int v)
+    {
+        gsHwSetTemporalUpscaler(v);
+        // one the card does not have: FSR 1 in its place (checkUpscaler)
+        const bool fsr1 = v == 1 || (v >= 3 && gsHwTemporalAvailable(v) == 0);
+        render::upscale::setMode(fsr1 ? render::upscale::Mode::Fsr1 : render::upscale::Mode::Off);
+        gsHwSetDisplayAtFrameSize(fsr1);
+    }
+
+    // Each host frame: whether the card has the chosen upscaler is known once the renderer ran a frame with it
+    void checkUpscaler()
+    {
+        static int told = 0;
+        const int v = gsHwTemporalUpscaler();
+        if (v == told || (v && gsHwTemporalAvailable(v) < 0))
+            return;
+        told = v;
+        if (!v || gsHwTemporalAvailable(v))
+            return;
+        applyUpscaler(v);
+        std::fprintf(stderr, "[settings] FSR %s is not available here (Vulkan or Direct3D 12, AMD's DLL beside the game%s): "
+                             "FSR 1 instead\n", v == 4 ? "4.1" : "3.1", v == 4 ? ", a card it supports" : "");
+        vcs::trainer::notify(v == 4 ? "FSR 4.1 is not available on this PC: using FSR 1" : "FSR 3.1 is not available on this PC: using FSR 1");
     }
 
     // Each host frame: the frame-rate counter (Display > Show frame rate) - game frames per second, measured over half
@@ -393,6 +448,8 @@ namespace
         using settings::Apply;
         using settings::Type;
         settings::Spec s;
+
+        vcs::textlanguage::registerSettings(&vcs::mods::changed); // Display > Language, first of all (game/vcs_text_language.h)
 
         s = {};
         s.key = "presets.authentic";
@@ -507,6 +564,133 @@ namespace
         s.onChange = [](int v) { vcs::setCutsceneFraming(v != 0); };
         settings::add(s);
 
+        // Graphics quality presets matching Launcher (launcher/model/game_config.cpp).
+        struct GfxPreset
+        {
+            const char *key, *label, *help;
+            int scale, msaa, aniso, hdRadius, view, detail, fogDist, fogStart, streaming, popDist, veh, ped, bands, distTraffic,
+                distCrowds, droplets, stochastic;
+        };
+        const GfxPreset gfxPresets[] = {
+            {"presets.gfx_original", "Original (PS2)",
+             "Original PlayStation 2 / PSP fidelity: 1x resolution, no MSAA/anisotropy, 5.4 MB streaming pool, and stock "
+             "~260 m draw/population limits.",
+             1, 1, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {"presets.gfx_low", "Low",
+             "1x resolution with 2x MSAA, 4x anisotropy, ~450 m detailed city, 12 MB streaming pool, and a modest boost to "
+             "draw distance and population.",
+             1, 2, 4, 1, 25, 20, 35, 30, 12, 20, 15, 15, 0, 20, 15, 1, 1},
+            {"presets.gfx_medium", "Medium",
+             "Match window resolution, 4x MSAA, 8x anisotropy, ~450 m detailed city, 20 MB streaming pool, and Crowd bands.",
+             0, 4, 8, 1, 45, 40, 50, 60, 20, 40, 30, 30, 1, 40, 35, 1, 1},
+            {"presets.gfx_high", "High",
+             "2x supersampling, 4x MSAA, 16x anisotropy, ~580 m detailed city, 30 MB streaming pool, and high draw/population "
+             "distance.",
+             2, 4, 16, 2, 75, 70, 75, 120, 30, 65, 55, 55, 1, 65, 60, 1, 1},
+            {"presets.gfx_ultra", "Vice Ultra",
+             "4x supersampling, 8x MSAA, 16x anisotropy, full ~720 m HD world, 30 MB streaming pool, and maximum view/detail "
+             "reach.",
+             4, 8, 16, 3, 100, 100, 100, 180, 30, 85, 75, 75, 1, 80, 80, 1, 1},
+        };
+        for (const GfxPreset &gp : gfxPresets)
+        {
+            s = {};
+            s.key = gp.key;
+            s.page = "Graphics";
+            s.section = "Presets";
+            s.label = gp.label;
+            s.help = gp.help;
+            s.type = Type::Action;
+            s.button = "Apply";
+            s.onChange = [gp](int) {
+                settings::set("display.scale", gp.scale);
+                settings::set("display.msaa", gp.msaa);
+                settings::set("display.aniso", gp.aniso);
+                settings::set("graphics.post_process", 1);
+                settings::set("graphics.rain_droplets", gp.droplets);
+                settings::set("graphics.stochastic", gp.stochastic);
+                settings::set("world.hd_radius", gp.hdRadius);
+                settings::set("world.view_distance", gp.view);
+                settings::set("world.detail_distance", gp.detail);
+                settings::set("fog.distance", gp.fogDist);
+                settings::set("fog.start", gp.fogStart);
+                settings::set("memory.streaming", gp.streaming);
+                settings::set("world.population_distance", gp.popDist);
+                settings::set("world.vehicle_density", gp.veh);
+                settings::set("world.pedestrian_density", gp.ped);
+                settings::set("world.crowd_bands", gp.bands);
+                settings::set("world.distant_traffic", gp.distTraffic);
+                settings::set("world.distant_crowds", gp.distCrowds);
+                if (std::string_view(gp.key) == "presets.gfx_original")
+                {
+                    settings::set("display.upscaler", 0);
+                    settings::set("display.render_pct", 100);
+                }
+                std::fprintf(stderr, "[settings] graphics preset %s\n", gp.label);
+            };
+            settings::add(s);
+        }
+
+        // The graphics API, when the build has more than one (Windows: D3D11, D3D12, Vulkan; Linux: Vulkan);
+        // VCS_RHI=d3d11|d3d12|vulkan|null chooses for one run (render/presenter.h).
+        s = {};
+        s.key = "display.renderer";
+        s.page = "Graphics";
+        s.section = "Renderer";
+        s.label = "Graphics API";
+        s.help = "The graphics API the game draws with. D3D12 (the default on Windows) costs the CPU least per draw - dense "
+                 "streets, many cars; D3D11 is the reference it is checked against; Vulkan is supported on Windows and Linux.";
+        s.type = Type::Choice;
+        for (rhi::Backend b : {rhi::Backend::D3D11, rhi::Backend::D3D12, rhi::Backend::Vulkan})
+            if (rhi::backendBuilt(b))
+                s.choices.push_back({rhi::backendName(b), static_cast<int>(b)});
+        s.defaultValue = static_cast<int>(rhi::defaultBackend());
+        s.apply = Apply::Restart;
+        s.onChange = [](int v) { present::setBackend(v); };
+        if (s.choices.size() > 1)
+            settings::add(s);
+
+        // The graphics card, on a PC with more than one (GitHub issue 112: a laptop started the game on its integrated
+        // chip): the cards this PC has, by name, the fastest first and the default. vcs.ini keeps the card's id (rhi::Gpu);
+        // a card no longer there falls back to the fastest. The log's "[rhi] graphics cards" line names them with their
+        // ids (VCS_GPU=<id> for one run), "[present] ... on ..." the one in use.
+        if (const std::vector<rhi::Gpu> gpus = rhi::listGpus(); !gpus.empty())
+        {
+            s = {};
+            s.key = "display.gpu";
+            s.page = "Graphics";
+            s.section = "Renderer";
+            s.label = "Graphics card";
+            s.help = "The graphics card the game draws with, on a PC with more than one (most gaming laptops). The first "
+                     "is the fastest, and the default.";
+            s.type = Type::Choice;
+            // Mesa adds its driver and the chip ("... (RADV NAVI32)"), too long for the menu's row: left out there, unless
+            // two cards would then read the same
+            auto shortName = [](const std::string &name) {
+                for (const char *driver : {" (RADV ", " (NVK "})
+                    if (const size_t at = name.find(driver); at != std::string::npos)
+                        if (const size_t end = name.find(')', at); end != std::string::npos)
+                            return name.substr(0, at) + name.substr(end + 1);
+                return name;
+            };
+            for (const rhi::Gpu &g : gpus)
+            {
+                const std::string label = shortName(g.name);
+                const bool twice = std::count_if(gpus.begin(), gpus.end(), [&](const rhi::Gpu &o) { return shortName(o.name) == label; }) > 1;
+                s.choices.push_back({(twice ? g.name : label) + (g.integrated ? " (integrated)" : ""), g.id});
+            }
+            s.defaultValue = gpus[0].id;
+            s.apply = Apply::Restart;
+            s.env = "VCS_GPU";
+            s.onChange = [](int v) { present::setGpu(v); };
+            settings::add(s);
+        }
+
+        auto syncRenderPercent = [] {
+            const int pct = settings::value("display.scale") == 0 ? settings::value("display.render_pct") : 100;
+            gsHwSetRenderPercent(pct);
+        };
+
         s = {};
         s.key = "display.scale";
         s.alias = "scale";
@@ -516,12 +700,108 @@ namespace
         s.help = "Renders the game at a multiple of 640x448 (in widescreen as many times wider as the view: 1x at 16:9 "
                  "is 853x448), or at the window's own resolution (sharpest; the effects keep the original's look). "
                  "Costs GPU time.";
+        s.locked = [] { return gsHwTemporalUpscaler() != 0; };
+        s.lockedValue = 0;
+        s.lockedNote = "Greyed because Upscaler quality decides it with FSR 3.1 and FSR 4.1.";
         s.type = Type::Choice;
         s.choices = {{"1x (original)", 1}, {"2x", 2}, {"3x", 3}, {"4x", 4}, {"6x", 6}, {"8x", 8}, {"Match window", 0}};
         s.defaultValue = 1;
         s.apply = Apply::Restart;
         s.env = "PS2X_HW_SCALE";
-        s.onChange = [](int v) { setEnv("PS2X_HW_SCALE", std::to_string(v)); }; // read when the renderer starts
+        s.onChange = [syncRenderPercent](int v) {
+            setEnv("PS2X_HW_SCALE", std::to_string(v)); // read when the renderer starts
+            syncRenderPercent();
+        };
+        settings::add(s);
+
+        // [gta-recomp][sa] Spatial upscaler (FSR 1 EASU + RCAS) and Match-window render resolution percentage
+        s = {};
+        s.key = "display.upscaler";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler";
+        s.help = "Draws the game smaller and enlarges it to the window with AMD FSR: more frames per second when the "
+                 "graphics card is the limit. FSR 3.1 and FSR 4.1 rebuild the detail from the frames before (Upscaler "
+                 "quality says how much smaller they draw) and replace MSAA; FSR 4.1 looks best and costs the most: on RX 6000 "
+                 "and RX 7000 cards it can be slower than Off. FSR 1 "
+                 "only sharpens, and uses Render resolution. 3.1 and 4.1 need Vulkan or Direct3D 12 on Windows; 4.1 a "
+                 "Radeon RX 6000 or newer (AMD's library picks the model for the card: INT8 up to RX 7000, FP8 on RX 9000).";
+        s.type = Type::Choice;
+        s.choices = {{"Off (original bilinear)", 0}, {"FSR 1", 1}, {"FSR 3.1", 3}, {"FSR 4.1", 4}};
+        s.defaultValue = 0;
+        s.env = "VCS_UPSCALE";
+        s.onChange = [](int v) {
+            applyUpscaler(v);
+        };
+        settings::add(s);
+
+        // AMD's quality modes, their names and ratios (FfxApiUpscaleQualityMode; "Ultra Quality" is not one of them)
+        s = {};
+        s.key = "display.upscale_quality";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler quality";
+        s.help = "How much smaller than the window FSR 3.1 and FSR 4.1 draw the game (Render resolution shows the size). "
+                 "Quality is the closest to the full picture; Performance and Ultra Performance give the most frames, "
+                 "with less fine detail. Native AA draws at full size and only smooths it: slower than no upscaler.";
+        s.type = Type::Choice;
+        s.choices = {{"Native AA (1.0x)", 0}, {"Quality (1.5x)", 1}, {"Balanced (1.7x)", 2}, {"Performance (2.0x)", 3},
+                     {"Ultra Performance (3.0x)", 4}};
+        s.defaultValue = 1;
+        s.env = "VCS_UPSCALE_QUALITY";
+        s.locked = [] { return gsHwTemporalUpscaler() == 0; };
+        s.lockedValue = 1;
+        s.lockedText = [] { return std::string("-"); };
+        s.lockedNote = "Greyed: only for FSR 3.1 and FSR 4.1.";
+        s.onChange = [](int v) {
+            static constexpr float kRatio[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+            gsHwSetTemporalRatio(kRatio[std::clamp(v, 0, 4)]);
+        };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.upscale_sharpness";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Upscaler sharpness";
+        s.help = "Sharpening after the upscaling (0% = none, 80% default). Only active with an Upscaler.";
+        s.type = Type::Integer;
+        s.min = 0;
+        s.max = 100;
+        s.defaultValue = 80;
+        s.format = "%d%%";
+        s.env = "VCS_UPSCALE_SHARP";
+        s.locked = [] { return settings::value("display.upscaler") == 0; };
+        s.lockedValue = 80;
+        s.lockedNote = "Greyed while Upscaler is Off.";
+        s.onChange = [](int v) {
+            render::upscale::setSharpness(v / 100.0f);
+            gsHwSetTemporalSharpness(v / 100.0f);
+        };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.render_pct";
+        s.page = "Graphics";
+        s.section = "Image quality";
+        s.label = "Render resolution";
+        s.help = "Renders below the window size when Internal resolution is \"Match window\". Lower is faster and pairs with an Upscaler.";
+        s.type = Type::Choice;
+        s.choices = {{"100 %", 100}, {"85 %", 85}, {"77 % (ultra quality)", 77}, {"67 % (quality)", 67},
+                     {"59 % (balanced)", 59}, {"50 % (performance)", 50}};
+        s.defaultValue = 100;
+        s.env = "VCS_RENDER_PCT";
+        s.locked = [] { return gsHwTemporalUpscaler() != 0 || settings::value("display.scale") != 0; };
+        s.lockedValue = 100;
+        s.lockedText = [] {
+            uint32_t w = 0, h = 0;
+            if (gsHwTemporalUpscaler())
+                gsHwFrameSize(w, h);
+            return w && h ? std::to_string(w) + " x " + std::to_string(h) : std::string();
+        };
+        s.lockedNote = "Greyed because something else decides it: Upscaler quality with FSR 3.1 and FSR 4.1, or an Internal "
+                       "resolution that is not \"Match window\" (a multiple of 640x448).";
+        s.onChange = [syncRenderPercent](int) { syncRenderPercent(); };
         settings::add(s);
 
         auto applyVolume = [](int) {
@@ -627,6 +907,35 @@ namespace
         settings::add(s);
 
         s = {};
+        s.key = "display.follow";
+        s.page = "Display";
+        s.section = "Frame rate";
+        s.label = "Follow the display";
+        s.help = "Times frames by when the monitor really shows them, so that with a cap of Display refresh none is shown "
+                 "twice or skipped as the two clocks drift apart; adds about 2 ms of input delay. Needs Vulkan and a driver "
+                 "and desktop that tell when frames are shown (Mesa's drivers on Linux); no effect elsewhere, nor with "
+                 "G-Sync / FreeSync active.";
+        s.type = Type::Toggle;
+        s.defaultValue = 1;
+        s.env = "VCS_FOLLOW_DISPLAY";
+        s.onChange = [](int v) { platform::setFollowDisplay(v != 0); };
+        settings::add(s);
+
+        s = {};
+        s.key = "display.anti_lag";
+        s.page = "Display";
+        s.section = "Frame rate";
+        s.label = "AMD Anti-Lag 2";
+        s.help = "Reads the controls as late as the graphics card allows, for less input delay when the card is the limit "
+                 "(a high resolution, no frame rate cap); the frame rate can drop a little. Needs an AMD Radeon card, "
+                 "Vulkan and a driver that offers it; no effect elsewhere.";
+        s.type = Type::Toggle;
+        s.defaultValue = 0;
+        s.env = "VCS_ANTI_LAG";
+        s.onChange = [](int v) { present::setAntiLag(v != 0); };
+        settings::add(s);
+
+        s = {};
         s.key = "display.fps_counter";
         s.page = "Display";
         s.section = "Frame rate";
@@ -671,6 +980,9 @@ namespace
         s.type = Type::Choice;
         s.choices = {{"Off (original)", 1}, {"2x", 2}, {"4x", 4}, {"8x", 8}};
         s.defaultValue = 1;
+        s.locked = [] { return gsHwTemporalUpscaler() != 0; };
+        s.lockedValue = 1;
+        s.lockedNote = "Greyed because FSR 3.1 and FSR 4.1 smooth the edges themselves.";
         s.apply = Apply::Restart;
         s.env = "PS2X_HW_MSAA";
         s.onChange = [](int v) { setEnv("PS2X_HW_MSAA", std::to_string(v)); };
@@ -724,15 +1036,28 @@ namespace
         s.onChange = [](int v) { present::setExposurePercent(v); };
         settings::add(s);
 
-        vcs::fog::registerSettings(); // the game's own distance fog: distance / start (game/vcs_fog.h)
-        vcs::distance::registerSettings(); // the objects' draw distance (game/vcs_distance.h)
-        vcs::distant::registerSettings();  // decorative distant traffic (game/vcs_distant.h)
-        vcs::memory::registerSettings(); // the streaming heap's size (game/vcs_memory.h)
-        vcs::world_hd::registerSettings(); // HD world distance (experimental, game/vcs_world_hd.h)
-        vcs::streaming_trace::registerSettings(); // streaming pipeline trace (experimental, game/vcs_streaming_trace.h)
+        vcs::droplets::registerSettings();        // Graphics > Effects: pre-HUD rain droplets (game/vcs_droplets.h)
 
-        // The graphics API, when the build has more than one (Windows: D3D11, D3D12, Vulkan with VCS_RHI_VULKAN);
-        // VCS_RHI=d3d11|d3d12|vulkan|null chooses for one run (render/presenter.h).
+        s = {};
+        s.key = "graphics.stochastic";
+        s.page = "Graphics";
+        s.section = "Effects";
+        s.label = "Stochastic texturing";
+        s.help = "Removes visible tiling seams on repeating ground surfaces such as grass, sand, dirt, concrete and asphalt "
+                 "(as SkyGfx Extended). Off matches the PS2.";
+        s.type = Type::Choice;
+        s.choices = {{"Off", 0}, {"On", 1}};
+        s.defaultValue = 0;
+        s.env = "VCS_STOCHASTIC";
+        s.onChange = [](int v) { gsHwSetStochastic(v != 0); };
+        settings::add(s);
+        vcs::fog::registerSettings();             // the game's own distance fog: distance / start (game/vcs_fog.h)
+        vcs::distance::registerSettings();        // the objects' draw distance (game/vcs_distance.h)
+        vcs::sim_lod::registerSettings();         // ambient simulation LOD above 50 fps (game/vcs_sim_lod.h)
+        vcs::distant::registerSettings();         // decorative distant traffic (game/vcs_distant.h)
+        vcs::memory::registerSettings();          // the streaming heap's size (game/vcs_memory.h)
+        vcs::world_hd::registerSettings();        // HD world distance (experimental, game/vcs_world_hd.h)
+
         // The reflection on car paint (docs/game-internals.md 6g): the PS2 samples the frame once per spot, so a panel
         // flickers as the camera moves - the same at every resolution, but plainer to see when the rest of the picture is
         // sharp. Always Auto: the original at 1x, Smooth above it - no setting (the user's choice, DECISIONS.md
@@ -744,53 +1069,14 @@ namespace
             vcs::setReflectionFilter(mode);
         }
 
-        // The graphics API, when the build has more than one (Windows with VCS_RHI_VULKAN); VCS_RHI=d3d11|vulkan|null
-        // chooses for one run (render/presenter.h).
-        s = {};
-        s.key = "display.renderer";
-        s.page = "Graphics";
-        s.section = "Renderer";
-        s.label = "Graphics API";
-        s.help = "The graphics API the game draws with. D3D12 (the default on Windows) costs the CPU least per draw - dense "
-                 "streets, many cars; D3D11 is the reference it is checked against; Vulkan is the one on Linux.";
-        s.type = Type::Choice;
-        for (rhi::Backend b : {rhi::Backend::D3D11, rhi::Backend::D3D12, rhi::Backend::Vulkan})
-            if (rhi::backendBuilt(b))
-                s.choices.push_back({rhi::backendName(b), static_cast<int>(b)});
-        s.defaultValue = static_cast<int>(rhi::defaultBackend());
-        s.apply = Apply::Restart;
-        s.onChange = [](int v) { present::setBackend(v); };
-        if (s.choices.size() > 1)
-            settings::add(s);
-
-        // The graphics card, on a PC with more than one (GitHub issue 112: a laptop started the game on its integrated
-        // chip): the cards this PC has, by name, the fastest first and the default. vcs.ini keeps the card's id (rhi::Gpu);
-        // a card no longer there falls back to the fastest. The log's "[rhi] graphics cards" line names them with their
-        // ids (VCS_GPU=<id> for one run), "[present] ... on ..." the one in use.
-        if (const std::vector<rhi::Gpu> gpus = rhi::listGpus(); !gpus.empty())
-        {
-            s = {};
-            s.key = "display.gpu";
-            s.page = "Graphics";
-            s.section = "Renderer";
-            s.label = "Graphics card";
-            s.help = "The graphics card the game draws with, on a PC with more than one (most gaming laptops). The first "
-                     "is the fastest, and the default.";
-            s.type = Type::Choice;
-            for (const rhi::Gpu &g : gpus)
-                s.choices.push_back({g.name + (g.integrated ? " (integrated)" : ""), g.id});
-            s.defaultValue = gpus[0].id;
-            s.apply = Apply::Restart;
-            s.env = "VCS_GPU";
-            s.onChange = [](int v) { present::setGpu(v); };
-            settings::add(s);
-        }
-
         vcs::input::registerSettings(); // the Keyboard & mouse and Gamepad pages (game/vcs_input.h)
+        vcs::toolkeys::registerSettings(); // Tool keys mode / chord / F3 / F4 bindings (game/vcs_toolkeys.h)
+        vcs::record::registerSettings(); // Game > Recording & F12 record key (game/vcs_record.h)
         vcs::dualsense::registerSettings(); // the Gamepad page's DualSense section (game/vcs_dualsense.h)
         vcs::mods::registerSettings(exeDirectory()); // the Mods page: modloader/ and texture packs (mods/modloader.h)
         vcs::prompts::registerSettings(); // the Enhancements page: button prompts by device (game/vcs_prompts.h)
         vcs::world::registerSettings();   // Enhancements > World: density, draw distance (game/vcs_world_detail.h)
+        vcs::gps::registerSettings();     // Enhancements > Radar: GPS route (game/vcs_gps.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
         vcs::aim::registerSettings();     // Enhancements > Combat: the free-aim reticle (game/vcs_aim.h)
 
@@ -824,6 +1110,8 @@ namespace
             std::fprintf(stderr, "[settings] all reset to defaults\n");
         };
         settings::add(s);
+
+        vcs::streaming_trace::registerSettings(); // Debug tab last, after Advanced (game/vcs_streaming_trace.h)
     }
 
     // The window opens where it was last closed (monitor, position, size, maximized): window.* in vcs.ini, written
@@ -920,6 +1208,16 @@ int main(int argc, char *argv[])
     vcs::installCrashHandlers();
     try
     {
+        // Load player env.txt overrides before the first getenv() (real environment variables always win).
+        {
+            const fs::path envPath = exeDirectory() / "env.txt";
+            const auto rep = platform::applyEnvFile(envPath);
+            for (const std::string &l : rep.logLines(envPath))
+                std::fprintf(stderr, "%s\n", l.c_str());
+        }
+        platform::limitMallocRetention(); // before the big allocations start
+        vcs::diag::applySafeMode(exeDirectory());
+        platform::useLargeCodePages(); // (before the threads)
         // the hardware (D3D11) renderer unless PS2X_GS says otherwise: the runtime's own default is the software GS
         // (~5 fps), which only tools/run.py and the test tools used to override - vcs.exe started on its own got it
         if (const char *gs = std::getenv("PS2X_GS"); !gs || !*gs)
@@ -949,6 +1247,8 @@ int main(int argc, char *argv[])
         }
 
         const fs::path data = dataDirectory();
+        g_dataDir = data;
+        vcs::diag::startRunLog(data);
         const fs::path elfPath = data / "cache" / kElfName;
         std::string error;
         if (const int code = stageElf(iso, elfPath, error))
@@ -989,12 +1289,21 @@ int main(int argc, char *argv[])
                                         followWindowAspect();
                                         ui::drawSettingsMenu();
                                         ui::drawTrainerMenu();
-                                        ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput());
-                                        vcs::input::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
-                                        vcs::dualsense::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
+                                        ui::drawGlobalMenu();
+                                        const bool menuUp = ui::settingsMenuOpen() || ui::trainerMenuBlocksInput() || ui::globalMenuOpen();
+                                        ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput() ||
+                                                                        ui::globalMenuBlocksInput());
+                                        vcs::input::onHostFrame(menuUp);
+                                        vcs::dualsense::onHostFrame(menuUp);
                                         vcs::volume::onHostFrame();
                                         vcs::mods::onHostFrame(); // mod / texture switches, live (mods/modloader.h)
                                         vcs::prompts::onHostFrame();
+                                        vcs::lua::drawScriptHud();
+                                        vcs::photo::frame(g_dataDir);
+                                        vcs::record::frame();
+                                        vcs::bugshot::frame();
+                                        vcs::diag::frame();
+                                        checkUpscaler();
                                         drawFrameRateCounter();
                                     },
                                     nullptr, nullptr);
@@ -1015,10 +1324,55 @@ int main(int argc, char *argv[])
         paths.cdImage = isoPath;
         paths.mcRoot = data / "mc0";
         PS2Runtime::setIoPaths(paths);
+        vcs::saves::setCard(paths.mcRoot);
 
         vcs::rig::install(runtime); // control-channel automation commands (debug/rig.h)
         vcs::trainer::install(runtime); // the trainer's control-channel command (game/vcs_trainer.h)
         vcs::input::install(runtime);   // the player's bindings feed the pad (game/vcs_input.h)
+        vcs::records::install(runtime); // the kinds of the messages Brief lists (game/vcs_records.h)
+        vcs::textlanguage::install(runtime); // Display > Language, changed while the game runs (game/vcs_text_language.h)
+        vcs::toolkeys::install();       // unified tool-key dispatcher (F8 / F3 / F4 / F12, game/vcs_toolkeys.h)
+        vcs::photo::install(runtime);   // camera photo PNG saver (game/vcs_photo.h)
+        vcs::record::install(data);     // native MP4 recorder (game/vcs_record.h)
+        vcs::bugshot::install(data);    // F9 Bugshot capture (game/vcs_bugshot.h)
+        vcs::diag::ready(runtime);      // 8s freeze watchdog + health table + `report` command (game/vcs_diag.h)
+        vcs::lua::install(runtime);     // sandboxed Lua 5.4 mod script runtime (game/vcs_lua.h)
+        vcs::moddraw::installControlCommand(); // host hybrid PC model renderer (mods/vcs_moddraw.h)
+        vcs::texmod::installControlCommand();  // name-based texture replacements (mods/vcs_texmod.h)
+        vcs::textmod::install(runtime);        // .fxt / PC .gxt text mods over CText::Get (mods/vcs_textmod.h)
+        vcs::sfxmod::installControlCommand();  // .wav / .ogg / .mp3 SFX mods over native sound (game/vcs_sfxmod.h)
+        vcs::imgmove::installControlCommand(); // dynamic post-boot streaming relocation (mods/vcs_imgmove.h)
+        ps2control::addCommand("profiles", [](const std::string &args, ps2control::Reply reply) {
+            const settings::profiles::Roots roots{exeDirectory(), g_dataDir};
+            if (args.empty() || args == "summary")
+                return reply("ok " + settings::profiles::summary(roots));
+            if (args == "list")
+            {
+                const auto list = settings::profiles::list(roots);
+                std::string out = "ok count=" + std::to_string(list.size());
+                for (const auto &p : list)
+                    out += " " + p.name;
+                return reply(out);
+            }
+            std::string err;
+            if (args.rfind("save ", 0) == 0)
+            {
+                const bool ok = settings::profiles::save(roots, args.substr(5), "0.2.3", err);
+                return reply(ok ? "ok" : "error " + err);
+            }
+            if (args.rfind("load ", 0) == 0)
+            {
+                const bool ok = settings::profiles::load(roots, args.substr(5), err);
+                return reply(ok ? "ok" : "error " + err);
+            }
+            reply("error usage: profiles [summary|list|save <name>|load <name>]");
+        });
+        ps2control::addCommand("keymap", [](const std::string &, ps2control::Reply reply) {
+            const auto snap = vcs::keymap::MapSnapshot::fromSettings();
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "ok keys=%zu conflicts=%zu", snap.byKeyCode.size(), snap.conflicts.size());
+            reply(buf);
+        });
         vcs::dualsense::install(runtime); // the DualSense light bar / adaptive triggers (game/vcs_dualsense.h)
         vcs::volume::install(runtime);  // the game's music / effects levels follow the settings (game/vcs_volume.h)
         vcs::fog::install(runtime);     // the fog settings scale the game's fog range (game/vcs_fog.h)
@@ -1026,6 +1380,76 @@ int main(int argc, char *argv[])
         vcs::world_areas::install(runtime); // the world's area streaming (game/vcs_world.h; VCS_TRACE_AREAS=1)
         vcs::world_hd::install(runtime); // HD world further (experimental, game/vcs_world_hd.h)
         vcs::world_hd_coronas::install(runtime); // the lamps' coronas as far (game/vcs_world_hd_coronas.h)
+        vcs::droplets::install(runtime); // Xbox Rain Droplets control commands (game/vcs_droplets.h)
+        // stochastic [on|off|stats] -> toggle live or read Shader Stochastic draw/surface counts for automated verification
+        ps2control::addCommand("stochastic", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "on")
+                settings::set("graphics.stochastic", 1);
+            else if (args == "off")
+                settings::set("graphics.stochastic", 0);
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "ok enabled=%d draws=%llu textures=%llu",
+                          settings::value("graphics.stochastic") ? 1 : 0,
+                          static_cast<unsigned long long>(gsHwStochasticDraws()),
+                          static_cast<unsigned long long>(gsHwStochasticTextures()));
+            reply(buf);
+        });
+        ps2control::addCommand("upscale", [](const std::string &args, ps2control::Reply reply) {
+            auto syncSetting = [](const char *key, int val) {
+                if (!settings::overridden(key))
+                    settings::set(key, val);
+            };
+            if (args.empty() || args == "status")
+            {
+            }
+            else if (args == "off" || args == "0")
+            {
+                syncSetting("display.upscaler", 0);
+                applyUpscaler(0);
+            }
+            else if (args == "fsr1" || args == "1")
+            {
+                syncSetting("display.upscaler", 1);
+                applyUpscaler(1);
+            }
+            else if (args == "fsr3" || args == "fsr4")
+            {
+                const int v = args[3] - '0';
+                syncSetting("display.upscaler", v);
+                applyUpscaler(v);
+            }
+            else if (args.rfind("sharp ", 0) == 0)
+            {
+                const int sharp = std::clamp(std::atoi(args.c_str() + 6), 0, 100);
+                syncSetting("display.upscale_sharpness", sharp);
+                render::upscale::setSharpness(sharp / 100.0f);
+                gsHwSetTemporalSharpness(sharp / 100.0f);
+            }
+            else if (args.rfind("quality ", 0) == 0) // 0 Native AA .. 4 Ultra Performance
+            {
+                const int q = std::clamp(std::atoi(args.c_str() + 8), 0, 4);
+                if (settings::overridden("display.upscale_quality"))
+                    return reply("error VCS_UPSCALE_QUALITY decides it");
+                settings::set("display.upscale_quality", q);
+            }
+            else if (args.rfind("pct ", 0) == 0)
+            {
+                if (settings::value("display.scale") != 0)
+                    return reply("error display.render_pct requires display.scale=0");
+                const int pct = std::atoi(args.c_str() + 4);
+                syncSetting("display.render_pct", pct);
+                gsHwSetRenderPercent(pct);
+            }
+            else
+            {
+                return reply("error usage: upscale [status|off|fsr1|fsr3|fsr4|quality <0..4>|sharp <0..100>|pct <100|85|77|67|59|50>]");
+            }
+            std::string extra = gsHwTemporalUpscaler() ? " quality=" + std::to_string(settings::value("display.upscale_quality"))
+                                                       : " render_pct=" + std::to_string(gsHwRenderPercent());
+            if (gsHwTemporalUpscaler())
+                extra += " | " + gsHwTemporalReport();
+            reply(render::upscale::report(extra));
+        });
         vcs::streaming_trace::install(runtime); // streaming pipeline trace (experimental, game/vcs_streaming_trace.h)
         vcs::gameinfo::install(runtime); // the F3 overlay's game-state panel, the `gameinfo` command (debug/game_info.h)
         // setting <key> [value] -> ok <value>: a setting read or changed (a hidden run never writes vcs.ini)
@@ -1044,6 +1468,7 @@ int main(int argc, char *argv[])
                 return reply("error refused");
             reply("ok " + std::to_string(settings::value(key)));
         });
+        ui::installGlobalMenu(exeDirectory()); // gmenu [page[:tab]]|close|state (ui/global_menu.h)
         // menu <page>|close|scroll <0..1> -> ok: the settings menu opened on a page (screenshots of it in hidden runs)
         ps2control::addCommand("menu", [](const std::string &args, ps2control::Reply reply) {
             if (args == "close")
@@ -1054,12 +1479,32 @@ int main(int argc, char *argv[])
                 ui::openSettingsMenu(args);
             reply("ok");
         });
+        // hiz [freeze|unfreeze|toggle] -> ok freeze=<0|1>: inspect GPU-driven Hi-Z culling while moving camera
+        ps2control::addCommand("hiz", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "freeze")
+                gsHwSetHiZFreeze(true);
+            else if (args == "unfreeze")
+                gsHwSetHiZFreeze(false);
+            else if (args == "toggle")
+                gsHwSetHiZFreeze(!gsHwHiZFreeze());
+            reply(std::string("ok freeze=") + (gsHwHiZFreeze() ? "1" : "0"));
+        });
         vcs::configureWatch(runtime.memory().getRDRAM());
-        vcs::runSelfTest(runtime);
+        const bool selfTestOk = vcs::runSelfTest(runtime);
+        if (const char *st = std::getenv("VCS_SELFTEST"); st && std::strcmp(st, "exit") == 0)
+        {
+            std::cout.flush();
+            std::cerr.flush();
+            std::_Exit(selfTestOk ? 0 : 1);
+        }
         vcs::startWatchdog(runtime);
         vcs::startProfiler(runtime);
         runtime.run();
+        vcs::lua::shutdown();    // unload Lua mod VMs cleanly before exit (game/vcs_lua.h)
+        vcs::record::shutdown(); // finish muxing any active MP4 before exit (game/vcs_record.h)
+        vcs::diag::shutdown();   // drain run log, stop freeze watchdog, remove .running sentinel (game/vcs_diag.h)
         vcs::dualsense::reset(); // dark light bar, triggers released (game/vcs_dualsense.h)
+        platform::startQuitWatchdog(3000u); // force clean exit in 3 s if OS/audio/driver teardown stalls after shutdowns
 #if defined(PS2X_PGO_GEN)
         __llvm_profile_write_file(); // instrumented build: _Exit skips the atexit handler that writes the profile
 #endif

@@ -52,7 +52,7 @@ APPIMAGE_RUNTIME = ("https://github.com/AppImage/type2-runtime/releases/download
                     "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d")
 GLIBC_FLOOR = (2, 35)  # Ubuntu 22.04; Debian 12 has 2.36
 CACHE = os.path.join(DIST, "cache")
-FORBIDDEN_DIRS = ("generated/", "build/", "ghidra/project/", "ghidra/export/", "mc0/", "mc1/", "SLUS-21590/", "textures/")
+FORBIDDEN_DIRS = ("generated/", "build/", "ghidra/project/", "ghidra/export/", "mc0/", "mc1/", "SLUS-21590/", "textures/", "menu_art/")
 FORBIDDEN_NAME = re.compile(r"(?i)(\.iso|\.gzf|\.chd|\.cso|\.cue)$|(^|/)(SLUS|SLES|SCUS|SLPM|SLPS)_\d{3}\.\d{2}")
 
 
@@ -72,7 +72,7 @@ def repository():
 
 # the mods every release carries (the player's decision, DECISIONS.md 2026-11-17): not in the repository - a
 # release takes them from --mods (CI: the fork's `mods-pack` release asset)
-BUNDLED_MODS = ("HD Hands", "HD Hud", "PT-BR (VCS.rec)")
+BUNDLED_MODS = ("HD Hands", "HD Hud", "PT-BR (VCS.rec)", "Widescreen Loading Screens")
 
 
 def copy_mods(stage, folder):

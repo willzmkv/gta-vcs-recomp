@@ -33,9 +33,51 @@ namespace vcs::frontend
     // Circle's.
     bool ownsKey(int key);
 
+    // Any thread: the game stands still while `on` (the global menu is open), through its own pause flag, as under its
+    // pause menu. Taken and given back at the frame kick; never taken over a pause of the game's own.
+    void holdPause(bool on);
+
+    // The global menu in this menu's place (setting controls.new_pause_menu). Game thread, at each pad read, with the
+    // player's own buttons: a press of Start that would open this menu is taken out and asks for the global one instead.
+    // Everywhere the game ignores Start or has another use for it (starting, cutscenes, the save menu) it is left alone.
+    uint16_t takeStart(uint16_t buttons, bool blocked);
+    void setNewMenu(bool on);
+    bool newMenuWanted(); // main thread: such a press since the last call
+
+    // Any thread: opens this menu on a tab ("Map_t", "Brief_t", "Game_t", "Stats_t") once the game runs and has its input
+    // back - the pages the global menu does not have yet.
+    void openTab(const char *tab);
+
+    // Saving, loading, deleting and a new game for the global menu: this menu does them, out of sight behind that one, by its
+    // own pages and actions, so that the card is only ever written as the game writes it. Any thread. An errand starts with
+    // the global menu up, gives the pause up to this menu while it runs, and presses the pages' buttons by their items'
+    // names; what it does not know (a card to format, a page that never comes) it leaves without a Yes.
+    enum class Errand
+    {
+        Save,    // over whatever the slot holds; outside missions only (the caller sees to it)
+        Load,
+        Delete,
+        NewGame,
+    };
+    enum class ErrandState
+    {
+        None,
+        Running,
+        Done,   // Load, NewGame: the game is loading. Save, Delete: this menu is closed again
+        Failed, // open(): this menu is still up, for the player
+    };
+    void startErrand(Errand what, int slot = 0); // slot 0..7
+    ErrandState errandState();
+    void endErrand(); // its end was seen
+
     void onFrameKick(); // the frame's display list goes out: the menu's drawing is over (game thread)
 
     // Game thread, inside a 2D draw: the menu item being drawn (its draw entered at a higher stack pointer than `sp`, the
     // caller's), 0 outside one or with the menu's mouse off (VCS_MENU_MOUSE=0). The button prompts' help-bar buttons.
     uint32_t drawingItem(uint32_t sp);
+
+    // Pure map click-to-waypoint helper (tested in selftest.cpp): converts a click at (clickX, clickY) inside a map box
+    // centered at (centerX, centerY) into clamped (map+0xE4, map+0xE8) offset around (240, 114) within +-reach.
+    void computeMapClickOffset(float curX, float curY, float clickX, float clickY, float centerX, float centerY,
+                               float ux, float uy, float reach, float &outX, float &outY) noexcept;
 }

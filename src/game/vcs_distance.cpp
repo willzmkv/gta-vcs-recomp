@@ -43,6 +43,8 @@
 #include "game/vcs_distant.h"
 
 #include "game/vcs_memory.h"
+#include "game/vcs_spawnguard.h"
+#include "game/vcs_world_hd.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
@@ -186,7 +188,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // (world.crowd_bands, VCS_CROWD_BANDS; off).
         std::atomic<bool> g_bands{false};
         const int g_bandNearBase = static_cast<int>(envFloat("VCS_CROWD_NEAR", 25.0f));
-        const int g_bandMidBase = static_cast<int>(envFloat("VCS_CROWD_MID", 25.0f));
+        const int g_bandMidBase = static_cast<int>(envFloat("VCS_CROWD_MID", 15.0f));
         constexpr float kBandNear = 100.0f, kBandEdge = 200.0f, kBandOut = 210.0f, kBandMidSpawn = 155.0f, kBandMidFade = 120.0f;
         constexpr float kBandAdoptMax = 450.0f; // past it a ped in view is a few pixels: faded, not made a walker
         std::atomic<uint32_t> g_births{0}; // popview's births= (the ped count's rises, once a game frame)
@@ -221,10 +223,17 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         {
             return g_rdram[addr & PS2_RAM_MASK];
         }
+        uint64_t rd64(uint32_t addr)
+        {
+            uint64_t v;
+            std::memcpy(&v, g_rdram + (addr & PS2_RAM_MASK), 8);
+            return v;
+        }
         void wrf(uint32_t addr, float f) { std::memcpy(g_rdram + (addr & PS2_RAM_MASK), &f, 4); }
         void wr32(uint32_t addr, int32_t v) { std::memcpy(g_rdram + (addr & PS2_RAM_MASK), &v, 4); }
         void wr16(uint32_t addr, uint16_t v) { std::memcpy(g_rdram + (addr & PS2_RAM_MASK), &v, 2); }
         void wr8(uint32_t addr, uint8_t v) { g_rdram[addr & PS2_RAM_MASK] = v; }
+        void wr64(uint32_t addr, uint64_t v) { std::memcpy(g_rdram + (addr & PS2_RAM_MASK), &v, 8); }
 
         uint32_t poolSize(uint32_t global)
         {
@@ -332,16 +341,108 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             }
         }
 
-        // The population's frame-rate target (Graphics > Distance and population): each car and ped above the game's own
-        // numbers costs the game thread (its AI, collision, animation, the render setup) and the main thread (its draws
-        // into D3D11) - on the player's machine the densest streets fell to 30-50 fps. g_budget (0..1) takes the
-        // densities from the sliders' (1) towards the game's own numbers (0) - never the distances: the player saw the
-        // spawns come close and the far traffic go when they shrank too. The game frame's period, averaged over ~0.5 s,
-        // above the target takes it down, met brings it back. The caps follow; cars change all the time, peds linger,
-        // so the peds above the cap fade out, the farthest out of view first (trimCrowd). Off: 1.
+        // The population & dynamic draw-distance frame-rate target (Graphics > Distance and population): when the
+        // measured frame/build time exceeds the target, `g_budget` scales crowds toward the game's numbers and, when
+        // dynamic draw distance (`world.dynamic_distance`) is enabled, `g_distBudget` (0..1) progressively trims small
+        // prop range, ped render distance, model detail, HD city radius, and far view distance to hold the target FPS.
         std::atomic<int> g_fpsTarget{60};
-        uint64_t g_lastFrameNs = 0, g_windowNs = 0;
+        std::atomic<int> g_dynDist{1};
+        float g_distBudget = 1.0f;
+        int g_hdCap = 3;
+        uint64_t g_lastFrameNs = 0, g_windowNs = 0, g_lastDistDownNs = 0, g_lastHdChangeNs = 0;
         uint32_t g_windowFrames = 0;
+        bool dynamicDistActive()
+        {
+            return g_dynDist.load(std::memory_order_relaxed) != 0 && g_fpsTarget.load(std::memory_order_relaxed) > 0 &&
+                   g_distBudget < 0.999f;
+        }
+        float effectiveView()
+        {
+            const float raw = percent(g_view);
+            if (raw <= 1.0f || !dynamicDistActive())
+                return raw;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            if (b >= 0.65f)
+                return raw;
+            const float midFloor = std::max(std::min(raw, 3.5f), 0.55f * raw);
+            if (b >= 0.30f)
+            {
+                const float t = (0.65f - b) / 0.35f;
+                return raw + (midFloor - raw) * t;
+            }
+            const float lowFloor = std::max(std::min(raw, 2.2f), 0.25f * raw);
+            const float t = (0.30f - b) / 0.30f;
+            return midFloor + (lowFloor - midFloor) * t;
+        }
+        float effectiveDetail()
+        {
+            const float rawD = percent(g_detail), v = effectiveView();
+            if (rawD <= 1.0f || !dynamicDistActive())
+                return rawD;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            const float t = std::clamp((1.0f - b) / 0.70f, 0.0f, 1.0f);
+            const float scaled = 1.0f + (rawD - 1.0f) * (1.0f - 0.85f * t);
+            return std::clamp(scaled, 1.0f, std::max(1.0f, v));
+        }
+        float effectivePropFloor(float viewFactor)
+        {
+            if (viewFactor <= 1.0f)
+                return 0.0f;
+            const float base = std::clamp(180.0f * viewFactor, 180.0f, 400.0f);
+            if (!dynamicDistActive())
+                return base;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            float cap;
+            if (b >= 0.65f)
+                cap = 130.0f + (400.0f - 130.0f) * ((b - 0.65f) / 0.35f);
+            else if (b >= 0.30f)
+                cap = 70.0f + (130.0f - 70.0f) * ((b - 0.30f) / 0.35f);
+            else
+                cap = 40.0f + (70.0f - 40.0f) * (b / 0.30f);
+            return std::min(base, cap);
+        }
+        float effectivePedDrawCap()
+        {
+            if (!dynamicDistActive())
+                return 1e9f;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            if (b >= 0.90f)
+                return 1e9f;
+            if (b >= 0.65f)
+                return 130.0f + (200.0f - 130.0f) * ((b - 0.65f) / 0.25f);
+            return 70.0f + (130.0f - 70.0f) * (b / 0.65f);
+        }
+        void syncHdDynamicCap(uint64_t nowNs)
+        {
+            const bool on = g_dynDist.load(std::memory_order_relaxed) != 0 && g_fpsTarget.load(std::memory_order_relaxed) > 0;
+            if (!on)
+            {
+                if (g_hdCap != 3)
+                {
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+                return;
+            }
+            const float b = g_distBudget;
+            int nextCap = g_hdCap;
+            const int downCap = (b < 0.35f) ? 1 : (b < 0.62f) ? 2 : 3;
+            if (downCap < g_hdCap)
+                nextCap = downCap;
+            else if (g_hdCap < 3 && nowNs - g_lastHdChangeNs >= 2000000000ull)
+            {
+                if (g_hdCap == 1 && b >= 0.72f)
+                    nextCap = 2;
+                else if (g_hdCap == 2 && b >= 0.86f)
+                    nextCap = 3;
+            }
+            if (nextCap != g_hdCap)
+            {
+                g_hdCap = nextCap;
+                g_lastHdChangeNs = nowNs;
+                vcs::world_hd::setDynamicCap(g_hdCap);
+            }
+        }
         void updateBudget()
         {
             const uint64_t now = static_cast<uint64_t>(
@@ -349,25 +450,44 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             const uint64_t period = g_lastFrameNs ? now - g_lastFrameNs : 0;
             g_lastFrameNs = now;
             const int target = g_fpsTarget.load(std::memory_order_relaxed);
+            const bool dynDist = g_dynDist.load(std::memory_order_relaxed) != 0;
             if (target <= 0)
             {
                 g_budget = 1.0f;
+                g_distBudget = 1.0f;
+                syncHdDynamicCap(now);
                 return;
+            }
+            if (!dynDist)
+            {
+                g_distBudget = 1.0f;
+                syncHdDynamicCap(now);
             }
             if (!period || period > 250000000u) // a pause, a load: not the crowd's
                 return;
             g_windowNs += period;
-            if (++g_windowFrames < 8 || g_windowNs < 500000000u)
+            if (++g_windowFrames < 8 || g_windowNs < 450000000u)
                 return;
-            const double ms = g_windowNs / 1e6 / g_windowFrames, goal = 1000.0 / target;
+            const double wallMs = g_windowNs / 1e6 / g_windowFrames, goal = 1000.0 / target;
+            const bool hasHeadroom = wallMs <= goal * 1.015;
             g_windowNs = 0;
             g_windowFrames = 0;
-            // down below ~96 % of the target, up while it is met (an external cap - a driver's - may hold the frame rate
-            // right at the target: that counts as met)
-            if (ms > goal * 1.04)
-                g_budget = std::max(0.0f, g_budget - (ms > goal * 1.25 ? 0.15f : 0.05f));
-            else if (ms < goal * 0.99)
+            if (wallMs > goal * 1.04)
+            {
+                g_budget = std::max(0.0f, g_budget - (wallMs > goal * 1.25 ? 0.15f : 0.05f));
+                if (dynDist)
+                {
+                    g_distBudget = std::max(0.0f, g_distBudget - (wallMs > goal * 1.25 ? 0.10f : 0.04f));
+                    g_lastDistDownNs = now;
+                }
+            }
+            else if (hasHeadroom)
+            {
                 g_budget = std::min(1.0f, g_budget + 0.02f);
+                if (dynDist && now - g_lastDistDownNs >= 1200000000ull)
+                    g_distBudget = std::min(1.0f, g_distBudget + 0.03f);
+            }
+            syncHdDynamicCap(now);
         }
 
         // Peds above the cap (0x488008) fade out and go - the flag CPopulation's removal sets (+0x1C8 bit 63, bFadeOut; it
@@ -402,6 +522,13 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             }
             return n;
         }
+        // Only the crowd's own class goes out as a walker (a walker is drawn on a live ped of this class: a policeman had
+        // none, and came back through AddPed with his model for his cop type - game-internals.md 9h). VCS_HANDOVER_TYPES=0:
+        // any ped, and AddPed given every model as it is (A / B)
+        constexpr uint32_t kCivilianVtable = 0x00490840u;
+        const bool g_handTypes = !(std::getenv("VCS_HANDOVER_TYPES") && std::getenv("VCS_HANDOVER_TYPES")[0] == '0');
+        // "handin <model>": the walkers come in as this model (tests; 0: their own); "handin": the last ped made of one
+        std::atomic<uint32_t> g_handForced{0}, g_handLast{0};
         std::atomic<uint32_t> g_handIns{0}, g_handOuts{0}; // popview's handovers: walkers made real, real peds made walkers
         // VCS_CROWD_BANDS_LOG: each handover logged, and a ped handed in looked at again a second later (still there, its
         // height and heading)
@@ -470,7 +597,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     // walking away (forward (-sin, cos) of +0x8E0 from the camera): one coming back stays real
                     const uint32_t model = rd16(ped + 0x56u);
                     const float heading = rdf(ped + 0x8E0u), away = -std::sin(heading) * dx + std::cos(heading) * dy;
-                    if (adopted < 4 && away > 0.0f && ++adoptTries <= 8 && pedsOfModel(model) >= 2 &&
+                    if (adopted < 4 && away > 0.0f && (!g_handTypes || static_cast<uint32_t>(rd32(ped + 0x5Cu)) == kCivilianVtable) &&
+                        ++adoptTries <= 8 && pedsOfModel(model) >= 2 &&
                         vcs::distant::adoptPed(rdf(ped + 0x30u), rdf(ped + 0x34u), rdf(ped + 0x8E0u), model))
                     {
                         if (g_bandsLog)
@@ -651,7 +779,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             g_lastCamX = cx;
             g_lastCamY = cy;
 
-            wrf(kLodDistScale, percent(g_view));
+            wrf(kLodDistScale, effectiveView());
             applyDensity();
             g_genFresh = true;
             if (percent(g_population) != 1.0f || g_genTouched)
@@ -673,8 +801,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         constexpr uint32_t kVisibilityInit = 0x0036EBF8u;
         bool visibilityInit(uint8_t *rdram, R5900Context *ctx)
         {
-            const float view = percent(g_view), peds = pedDistance();
-            if (view == 1.0f && peds == 1.0f)
+            const float view = effectiveView(), peds = pedDistance(), dynPedCap = effectivePedDrawCap();
+            if (view == 1.0f && peds == 1.0f && dynPedCap >= 1e8f)
                 return false;
             const uint32_t camera = GPR_U32(ctx, 4);
             wr32(0x00488E08u, static_cast<int32_t>(camera));
@@ -686,7 +814,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             wrf(0x004CD5C0u, camMode == 1 || camMode == 0x25 ? 1e6f : own * (own * 400.0f));
             // [probe] VCS_PED_DRAW_MAX=<m>: peds drawn no farther than that (what drawing the far crowd costs)
             static const float pedDrawMax = envFloat("VCS_PED_DRAW_MAX", 1e9f);
-            const float pedDraw = std::min(70.0f * ped, pedDrawMax) / 70.0f;
+            const float pedDraw = std::min(70.0f * ped, std::min(pedDrawMax, dynPedCap)) / 70.0f;
             wrf(0x004CD5D8u, pedDraw * (pedDraw * 4900.0f));
             wrf(0x004CD5CCu, pedDraw * (pedDraw * 4900.0f));
             wrf(0x004CD5BCu, gen * (gen * 4900.0f));
@@ -914,7 +1042,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // them to the primary opaque/transparent render lists (0x744AC0/0x742B80), eliminating the 30m pop-in wall.
         PS2_GUEST_CC void atomicFromDistance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const float view = percent(g_view), detail = percent(g_detail);
+            const float view = effectiveView(), detail = effectiveDetail();
             g_rdram = rdram;
             const uint32_t mi = GPR_U32(ctx, 4);
             const float distance = ctx->f[12];
@@ -929,7 +1057,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const float viewFactor = view;
                 const float baseLod = count > 0 ? rdf(mi + 0x2Cu) : 0.0f;
                 const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                const float propFloor = isSmallProp ? effectivePropFloor(viewFactor) : 0.0f;
                 const float last = count > 0 ? std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(count - 1)) * mult, isSmallProp ? propFloor : 0.0f) : 0.0f;
                 for (int i = (flags & 8u) ? (flags & 3u) : 0; i < count; ++i)
                 {
@@ -994,7 +1122,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // rooftop clutter, satellite dishes, antennas, and storefront signs pop abruptly at 25m-40m.
         PS2_GUEST_CC void func3A53E0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const float view = percent(g_view);
+            const float view = effectiveView();
             g_rdram = rdram;
             const uint32_t mi = GPR_U32(ctx, 4);
             const float distance = ctx->f[12];
@@ -1015,7 +1143,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     const float viewFactor = view;
                     const float baseLod = rdf(mi + 0x2Cu);
                     const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                    const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                    const float propFloor = isSmallProp ? effectivePropFloor(viewFactor) : 0.0f;
                     const float limit = std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(idx)) * mult, propFloor);
                     if (distance < limit)
                     {
@@ -1070,7 +1198,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         PS2_GUEST_CC void largestLodDistance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t ra = GPR_U32(ctx, 31);
-            const float viewFactor = percent(g_view);
+            const float viewFactor = effectiveView();
 
             g_largestLodDistance(rdram, ctx, runtime);
 
@@ -1116,7 +1244,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         {
             const uint32_t ent = GPR_U32(ctx, 4);
             g_setupEntityVisibility(rdram, ctx, runtime);
-            const float viewFactor = percent(g_view);
+            const float viewFactor = effectiveView();
             if (viewFactor > 1.0f && GPR_U32(ctx, 2) == 2u)
             {
                 SET_GPR_U32(ctx, 2, 1u);
@@ -1453,6 +1581,115 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                                (rd32(ped + 0xE4u) != 0 || static_cast<int32_t>(ped) == rd32(kPlayers + rd8(kPlayerInFocus) * 0x190u));
             SET_GPR_U32(ctx, 2, valid ? 1u : 0u);
             ctx->pc = GPR_U32(ctx, 31);
+        }
+
+        // CVehicle::IsVehiclePointerValid_NotInWorld (FUN_003EA008) and the SCM command FUN_003D64C8 (opcode 0x034B,
+        // DOES_VEHICLE_EXIST) hardcode the PS2's 40-slot vehicle pool (`sltiu 0x29` in FUN_003EA008; `((slot - 1) < 0x27)`
+        // in FUN_003D64C8). With `kLargeCars` (140), any vehicle spawned from slot 40 up - such as DomestoBot in DIA_C3
+        // when sub_1e8d runs OP 0x034B($G1517) after Armando's cutscene (issue 207) - fails 0x034B, skips 0x0325(car, 0)
+        // to clear its frozen flags, and stays stuck in place. Both check the pool's dynamic size instead. VCS_CAR_VALID=0:
+        // keep the original PS2 bounds (A / B).
+        constexpr uint32_t kCarValidNotInWorld = 0x003EA008u;
+        constexpr uint32_t kCarScriptValid = 0x003D64C8u, kCarScriptValidResume = 0x003D64F0u;
+        constexpr uint32_t kCollectScriptParams = 0x00254B90u, kScriptParam0 = 0x0050DEF8u;
+        std::atomic<uint64_t> g_carValidCalls{0}, g_carValidHigh{0};
+        std::atomic<uint64_t> g_carScriptCalls{0}, g_carScriptHigh{0};
+        bool carSlotValid(uint32_t veh)
+        {
+            const uint32_t pool = static_cast<uint32_t>(rd32(kCarPool));
+            if (!pool)
+                return false;
+            const uint32_t diff = veh - static_cast<uint32_t>(rd32(pool));
+            const uint32_t size = static_cast<uint32_t>(rd32(pool + 8u));
+            const bool valid = diff < size * 0x8C0u && (diff % 0x8C0u) == 0u;
+            g_carValidCalls.fetch_add(1, std::memory_order_relaxed);
+            if (valid && diff >= 40u * 0x8C0u)
+                g_carValidHigh.fetch_add(1, std::memory_order_relaxed);
+            return valid;
+        }
+        PS2_GUEST_CC void carValidNotInWorld(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+        {
+            g_rdram = rdram;
+            const uint32_t veh = GPR_U32(ctx, 4);
+            SET_GPR_U32(ctx, 2, veh != 0u && carSlotValid(veh) ? 1u : 0u);
+            ctx->pc = GPR_U32(ctx, 31);
+        }
+        bool carHandleScriptValid(int32_t handle)
+        {
+            const int32_t slot = handle >> 8;
+            const uint32_t pool = static_cast<uint32_t>(rd32(kCarPool));
+            if (!pool || slot <= 0)
+                return false;
+            const uint32_t size = static_cast<uint32_t>(rd32(pool + 8u));
+            if (size <= 1u || static_cast<uint32_t>(slot) >= size)
+                return false;
+            const uint32_t entries = static_cast<uint32_t>(rd32(pool));
+            const uint32_t flags = static_cast<uint32_t>(rd32(pool + 4u));
+            return entries != 0u && rd8(flags + static_cast<uint32_t>(slot)) == (static_cast<uint32_t>(handle) & 0xFFu);
+        }
+        PS2_GUEST_CC void carScriptValid(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            g_rdram = rdram;
+            if (ctx->pc != kCarScriptValidResume)
+            {
+                const uint32_t sp = ADD32(GPR_U32(ctx, 29), static_cast<uint32_t>(-0x20));
+                SET_GPR_S32(ctx, 29, static_cast<int32_t>(sp));
+                wr64(sp, GPR_U64(ctx, 16));
+                wr64(ADD32(sp, 8u), GPR_U64(ctx, 17));
+                wr64(ADD32(sp, 16u), GPR_U64(ctx, 31));
+                const uint32_t script = GPR_U32(ctx, 4);
+                SET_GPR_U64(ctx, 16, GPR_U64(ctx, 4));
+                SET_GPR_S32(ctx, 17, 0x00510000);
+                SET_GPR_S32(ctx, 5, static_cast<int32_t>(ADD32(script, 0x10u)));
+                SET_GPR_S32(ctx, 6, 1);
+                SET_GPR_S32(ctx, 7, static_cast<int32_t>(kScriptParam0));
+                SET_GPR_U32(ctx, 31, kCarScriptValidResume);
+                if (!runtime->dispatchGuestBranch(rdram, ctx, kCollectScriptParams, 0x003D64E8u, kCarScriptValidResume,
+                                                  PS2Runtime::GuestBranchKind::DirectCall, "JAL"))
+                {
+                    return;
+                }
+                g_rdram = rdram;
+            }
+            const uint32_t script = GPR_U32(ctx, 16);
+            const int32_t handle = rd32(kScriptParam0);
+            bool cond = carHandleScriptValid(handle);
+            g_carScriptCalls.fetch_add(1, std::memory_order_relaxed);
+            if (cond && (handle >> 8) >= 40)
+                g_carScriptHigh.fetch_add(1, std::memory_order_relaxed);
+            if (rd8(script + 0x20Cu) != 0u)
+                cond = !cond;
+            const uint16_t andor = rd16(script + 0x206u);
+            if (andor == 0u)
+            {
+                wr8(script + 0x209u, cond ? 1u : 0u);
+            }
+            else
+            {
+                const uint16_t nextAndOr = static_cast<uint16_t>(andor - 1u);
+                wr16(script + 0x206u, nextAndOr);
+                if (andor < 9u)
+                {
+                    if (rd8(script + 0x209u) != 0u)
+                        wr8(script + 0x209u, cond ? 1u : 0u);
+                }
+                else
+                {
+                    if (rd8(script + 0x209u) != 0u)
+                        cond = true;
+                    wr8(script + 0x209u, cond ? 1u : 0u);
+                    if (nextAndOr < 21u)
+                        wr16(script + 0x206u, 0u);
+                }
+            }
+            const uint32_t sp = GPR_U32(ctx, 29);
+            SET_GPR_U64(ctx, 16, rd64(sp));
+            SET_GPR_U64(ctx, 2, 0u);
+            SET_GPR_U64(ctx, 17, rd64(ADD32(sp, 8u)));
+            const uint64_t ra = rd64(ADD32(sp, 16u));
+            SET_GPR_U64(ctx, 31, ra);
+            SET_GPR_S32(ctx, 29, static_cast<int32_t>(ADD32(sp, 0x20u)));
+            ctx->pc = static_cast<uint32_t>(ra);
         }
 
         // the pools' constructors, from CPools::Initialise only: larger pools when the main heap has the room.
@@ -1920,9 +2157,14 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     g_bandFill = ra >= kFill && ra < kFillEnd;
                     bandRings(ctx);
                     if (!g_bandFill && bandCounts().midCount < bandMid() &&
-                        bandCounts().nearCount + bandCounts().midCount < bandNear() + bandMid() && vcs::distant::pendingHandover(g_handIn.h) &&
-                        modelInfo(g_handIn.h.model) && pedsOfModel(g_handIn.h.model) > 0)
-                        g_handIn.active = true;
+                        bandCounts().nearCount + bandCounts().midCount < bandNear() + bandMid() && vcs::distant::pendingHandover(g_handIn.h))
+                    {
+                        const uint32_t forced = g_handForced.load(std::memory_order_relaxed);
+                        if (forced)
+                            g_handIn.h.model = forced;
+                        if (modelInfo(g_handIn.h.model) && (forced || pedsOfModel(g_handIn.h.model) > 0))
+                            g_handIn.active = true;
+                    }
                     return g_addToPopulation(rdram, ctx, runtime);
                 }
                 if (ra >= kFill && ra < kFillEnd)
@@ -1938,6 +2180,22 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             g_addToPopulation(rdram, ctx, runtime);
         }
 
+        // AddPed's second argument is the model only for the types whose class takes one (its switch at 0x2B2968): for a
+        // policeman (type 6) it is the cop type 0..6, from which CCopPed's constructor (FUN_00324D08) picks the model, and
+        // the medic and the fireman (16, 17) ignore it. A cop type past 6 makes a ped without a model (-1), whose empty
+        // collision box hangs the buoyancy's loop when he touches water. False: AddPed cannot make this one.
+        bool addPedArgument(uint32_t type, uint32_t model, uint32_t &argument)
+        {
+            argument = model;
+            if (type == 6u)
+            {
+                const int cop = vcs::copTypeOfModel(model);
+                argument = static_cast<uint32_t>(cop);
+                return cop >= 0;
+            }
+            return type == 4u || type == 5u || (type >= 7u && type <= 15u) || type == 18u || type == 20u;
+        }
+
         // the handover's AddPed (AddToPopulation's call): the walker's model, its ped type (model info +0x34, as
         // AddToPopulation reads it) and its place (x, y: the game has spread the spot across the pavement since)
         PS2Runtime::RecompiledFunction g_addPed = nullptr, g_setWanderPath = nullptr;
@@ -1950,8 +2208,17 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const vcs::distant::Handover &h = g_handIn.h;
                 if (const uint32_t info = modelInfo(h.model))
                 {
-                    SET_GPR_U32(ctx, 4, static_cast<uint32_t>(rd32(info + 0x34u)));
-                    SET_GPR_U32(ctx, 5, h.model);
+                    const uint32_t type = static_cast<uint32_t>(rd32(info + 0x34u));
+                    uint32_t argument = h.model;
+                    if (g_handTypes && !addPedArgument(type, h.model, argument))
+                    {
+                        vcs::distant::handoverTaken(h.slot); // the walker goes; the ped made here is the game's own choice
+                        return g_addPed(rdram, ctx, runtime);
+                    }
+                    SET_GPR_U32(ctx, 4, type);
+                    SET_GPR_U32(ctx, 5, argument);
+                    if (type == 6u && g_handTypes)
+                        SET_GPR_U32(ctx, 7, h.model == 0x76u ? 4u : 0u); // cop type 5: model 0x75 for 0..3, else 0x76
                     const uint32_t pos = GPR_U32(ctx, 6);
                     wrf(pos, h.x);
                     wrf(pos + 4u, h.y);
@@ -1973,6 +2240,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const uint32_t ped = GPR_U32(ctx, 4);
                 if (ped < 0x00100000u) // (no ped)
                     return g_setWanderPath(rdram, ctx, runtime);
+                g_handLast.store(ped, std::memory_order_relaxed);
                 const float h = g_handIn.h.heading, sn = std::sin(h), cs = std::cos(h);
                 wrf(ped + 0x8E0u, h);
                 wrf(ped + 0x8E4u, h);
@@ -2133,14 +2401,46 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             s.key = "world.fps_target";
             s.page = "Graphics";
             s.section = "Distance and population (experimental)";
-            s.label = "Population frame-rate target";
-            s.help = "Below this frame rate the cars and people beyond the original's are fewer until it is met again "
-                     "(the densities are then the most the machine keeps up with). Off: always the sliders' numbers.";
+            s.label = "Frame-rate target";
+            s.help = "Below this frame rate, crowds trim toward the game's numbers and (with Dynamic draw distance on) "
+                     "prop range, model detail, HD city radius and view distance scale down smoothly until the target is met. "
+                     "Off: always keep the sliders fixed.";
             s.type = settings::Type::Choice;
             s.choices = {{"Off", 0}, {"45", 45}, {"60", 60}, {"70", 70}, {"90", 90}, {"120", 120}, {"144", 144}};
             s.defaultValue = 60;
             s.env = "VCS_POPULATION_FPS";
-            s.onChange = [](int v) { g_fpsTarget.store(v, std::memory_order_relaxed); };
+            s.onChange = [](int v) {
+                g_fpsTarget.store(v, std::memory_order_relaxed);
+                if (v <= 0)
+                {
+                    g_budget = 1.0f;
+                    g_distBudget = 1.0f;
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+            };
+            settings::add(s);
+        }
+        {
+            settings::Spec s;
+            s.key = "world.dynamic_distance";
+            s.page = "Graphics";
+            s.section = "Distance and population (experimental)";
+            s.label = "Dynamic draw distance";
+            s.help = "Automatically trims small props, detail distance, HD city radius and view distance when frame times exceed "
+                     "the Frame-rate target, restoring them once headroom returns. Off: keep slider distances fixed.";
+            s.type = settings::Type::Toggle;
+            s.defaultValue = 1;
+            s.env = "VCS_DYN_DIST";
+            s.onChange = [](int v) {
+                g_dynDist.store(v != 0 ? 1 : 0, std::memory_order_relaxed);
+                if (!v)
+                {
+                    g_distBudget = 1.0f;
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+            };
             settings::add(s);
         }
         addSlider("world.vehicle_density", "Vehicle density",
@@ -2157,8 +2457,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             s.page = "Graphics";
             s.section = "Distance and population (experimental)";
             s.label = "Crowd bands";
-            s.help = "With the population distance raised: about 25 real people within 100 m and 25 more out to 200 m (at "
-                     "Pedestrian density 50; 10 at 0, 40 at 100), "
+            s.help = "With the population distance raised: about 25 real people within 100 m and 15 more out to 200 m (at "
+                     "Pedestrian density 50; 10/6 at 0, 40/24 at 100), "
                      "and past that the distant crowd (Distant crowds) - a person walking in from it becomes a real one in "
                      "its place, and back. Fewer real people to simulate for the same busy streets.";
             s.type = settings::Type::Toggle;
@@ -2214,10 +2514,17 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             runtime.replaceFunction(kSetupEntityVisibility, &setupEntityVisibility);
         if ((g_origScanFrustumTriangle = runtime.lookupFunction(kScanFrustumTriangle)))
             runtime.replaceFunction(kScanFrustumTriangle, &scanFrustumTriangleHook);
-        if ((g_storeCarLightShadow = runtime.lookupFunction(kStoreCarLightShadow)))
-            runtime.replaceFunction(kStoreCarLightShadow, &storeCarLightShadow);
-        if ((g_renderHeadLightBeams = runtime.lookupFunction(kRenderHeadLightBeams)))
-            runtime.replaceFunction(kRenderHeadLightBeams, &renderHeadLightBeams);
+        // Diagnostic legacy opt-in only: 0x002E1140/0x002E23A0 were misidentified as shadow/headlight beam hooks
+        // but are actually CExplosion::AddExplosion/Update; CEntity::Process2dEffects (0x003C35A8) handles parked coronas.
+        static const bool legacyExplosionHooks =
+            std::getenv("VCS_LEGACY_EXPLOSION_SUPPRESSION") && *std::getenv("VCS_LEGACY_EXPLOSION_SUPPRESSION") == '1';
+        if (legacyExplosionHooks)
+        {
+            if ((g_storeCarLightShadow = runtime.lookupFunction(kStoreCarLightShadow)))
+                runtime.replaceFunction(kStoreCarLightShadow, &storeCarLightShadow);
+            if ((g_renderHeadLightBeams = runtime.lookupFunction(kRenderHeadLightBeams)))
+                runtime.replaceFunction(kRenderHeadLightBeams, &renderHeadLightBeams);
+        }
         if ((g_process2dEffects = runtime.lookupFunction(kProcess2dEffects)))
             runtime.replaceFunction(kProcess2dEffects, &process2dEffects);
         if ((g_pedPoolCtor = runtime.lookupFunction(kPedPoolCtor)))
@@ -2237,6 +2544,31 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             std::snprintf(text, sizeof(text), "ok calls=%llu high=%llu",
                           static_cast<unsigned long long>(g_pedValidCalls.load(std::memory_order_relaxed)),
                           static_cast<unsigned long long>(g_pedValidHigh.load(std::memory_order_relaxed)));
+            reply(text);
+        });
+        if (!(std::getenv("VCS_CAR_VALID") && std::getenv("VCS_CAR_VALID")[0] == '0'))
+        {
+            runtime.replaceFunction(kCarValidNotInWorld, &carValidNotInWorld);
+            runtime.replaceFunction(kCarScriptValid, &carScriptValid);
+            runtime.replaceFunction(kCarScriptValidResume, &carScriptValid);
+        }
+        ps2control::addCommand("carvalid", [](const std::string &, ps2control::Reply reply) {
+            char text[128];
+            std::snprintf(text, sizeof(text), "ok calls=%llu high=%llu script=%llu script_high=%llu",
+                          static_cast<unsigned long long>(g_carValidCalls.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_carValidHigh.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_carScriptCalls.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(g_carScriptHigh.load(std::memory_order_relaxed)));
+            reply(text);
+        });
+        ps2control::addCommand("handin", [](const std::string &args, ps2control::Reply reply) {
+            if (!args.empty())
+            {
+                g_handForced.store(static_cast<uint32_t>(std::strtoul(args.c_str(), nullptr, 0)), std::memory_order_relaxed);
+                g_handLast.store(0, std::memory_order_relaxed);
+            }
+            char text[32];
+            std::snprintf(text, sizeof(text), "ok 0x%x", g_handLast.load(std::memory_order_relaxed));
             reply(text);
         });
         if ((g_spotFinder = runtime.lookupFunction(kSpotFinder)))
@@ -2378,11 +2710,11 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             char text[400];
             std::snprintf(text, sizeof(text),
                           "ok view=%d detail=%d scale=%.3f lod=%.3f gen=%.3f population=%d traffic=%d pedestrians=%d "
-                          "cars=%d/%d peds=%d/%d pools=%u,%u numbers=%.3f,%.3f budget=%.2f peddist=%.2f maxcard=%.0f maxpedd=%.0f",
+                          "cars=%d/%d peds=%d/%d pools=%u,%u numbers=%.3f,%.3f budget=%.2f peddist=%.2f maxcard=%.0f maxpedd=%.0f dyn=%.2f hdcap=%d",
                           g_view.load(), g_detail.load(), rdf(kLodDistScale), rdf(kLodMultiplier), rdf(kGenMultiplier),
                           g_population.load(), g_traffic.load(), g_pedestrians.load(), rd32(kRandomCars), rd32(kMaxCars),
                           rd32(kPeds), rd32(kMaxPeds), poolSize(kPedPool), poolSize(kCarPool), rdf(kCarNumber), rdf(kPedNumber),
-                          g_budget, pedDistance(), maxCarD, maxPedD);
+                          g_budget, pedDistance(), maxCarD, maxPedD, g_distBudget, g_hdCap);
             reply(text);
         });
     }

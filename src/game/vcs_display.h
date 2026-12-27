@@ -33,4 +33,11 @@ namespace vcs
     // Display > Cutscene framing: PS2 (true) keeps the 4:3 width while the camera's cinematic widescreen is on (Vert-,
     // no bars over it), Wide the Hor+ view. Any thread.
     void setCutsceneFraming(bool ps2);
+
+    // The Moon's corners in the GS's sixteenths of a 640x448 pixel: the same width and height wherever its middle is.
+    struct MoonCorners
+    {
+        int32_t x0, y0, x1, y1;
+    };
+    MoonCorners moonCorners(float x, float y, float halfW, float halfH);
 }

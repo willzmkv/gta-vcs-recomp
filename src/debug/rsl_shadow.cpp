@@ -1,6 +1,7 @@
 // The RSL shadow draw list - see debug/rsl_shadow.h.
 #include "debug/rsl_shadow.h"
 
+#include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_chain_observer.h"
 
@@ -21,7 +22,6 @@ namespace vcs::rslshadow
     {
         constexpr uint32_t kCursor = 0x520FA8u; // the packet buffer's DMA cursor (game-internals.md 6i)
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
-        constexpr uint32_t kPktLo = 0x520F90u, kPktHi = 0x6EDC70u; // both halves of the packet buffer
         constexpr uint32_t kCellsLo = 0xCB7A80u, kCellsHi = 0x112A660u, kModelsLo = 0x1200000u, kModelsHi = 0x1800000u;
 
         enum Kind : uint8_t
@@ -79,6 +79,7 @@ namespace vcs::rslshadow
         uint8_t g_residentViewport[4 * 16] = {}; // the viewport the state flush last uploaded (VU 12-15)
         const uint8_t *g_rdram = nullptr;         // VCS_RSL_SHADOW_FIND
         uint32_t g_kickedEnd = 0;                // the main stream's end (the cursor at the kick)
+        uint32_t g_kickedLimit = 0;              // end of the kicked half (top blocks live in [g_kickedEnd, g_kickedLimit))
         std::vector<size_t> g_draws;             // indices of g_kicked's draws, by start
 
         // A copied chain's map from stream offsets to draws, for the thread that processes it (1b): an entry per
@@ -220,10 +221,12 @@ namespace vcs::rslshadow
         {
             if (chainStart)
                 g_building = ChainTable{};
-            if (g_kicked.empty() || !in(tagAddr, kPktLo, kPktHi))
+            if (g_kicked.empty() || !vcs::memory::inPacketBuffer(tagAddr))
                 return;
             if (g_building.records.empty())
                 g_building.records = g_kicked;
+            tagAddr &= kRamMask;
+            const bool inTop = tagAddr >= g_kickedEnd && tagAddr < g_kickedLimit;
             int ownOf = -1; // the draw this tag is the own tag of (1b: its stream region)
             struct Push // every main-stream packet-buffer tag starts a region
             {
@@ -235,9 +238,8 @@ namespace vcs::rslshadow
                     if (main)
                         g_building.entries.push_back({flat, own});
                 }
-            } push{ownOf, flatOffset, (tagAddr & kRamMask) < g_kickedEnd || (tagAddr & kRamMask) >= g_kickedEnd + 0xE6670u};
-            tagAddr &= kRamMask;
-            if (tagAddr >= g_kickedEnd && tagAddr < g_kickedEnd + 0xE6670u)
+            } push{ownOf, flatOffset, !inTop};
+            if (inTop)
             {
                 // a block allocated from the top of the half (the +0x1C pointer), CALLed from the main stream
                 ++g_stats.topTags[id & 7u];
@@ -558,6 +560,11 @@ namespace vcs::rslshadow
             return; // not installed
         evaluate();
         g_kickedEnd = cursor(rdram);
+        uint32_t halfStart = 0, halfEnd = 0;
+        if (vcs::memory::halfBoundsForAddr(g_kickedEnd, halfStart, halfEnd))
+            g_kickedLimit = halfEnd;
+        else
+            g_kickedLimit = g_kickedEnd + vcs::memory::packetHalfBytes();
         // the frame's records in buffer order (entries are in call order; the cursor only grows within a frame)
         g_kicked.swap(g_current);
         g_current.clear();

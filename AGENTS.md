@@ -22,6 +22,7 @@ detailed knowledge lives in `docs/`:
 | [docs/FORK.md](docs/FORK.md) | This fork: what it changes from upstream, the work list (tasks T1-T8 with their steps and "done when"), how the work is done |
 | [docs/MODS.md](docs/MODS.md) | The PC mods in `Mods/` (Proper Shaders VC, SkyGFX, Project2DFX, Proper Ragdoll): each effect mapped to the game, done or which task |
 | [docs/CROWD_BANDS_PLAN.md](docs/CROWD_BANDS_PLAN.md) | The population as bands: few real peds near, walkers far, handed over at 200 m - the steps and their state |
+| [docs/NATIVE_CXX_REWRITE.md](docs/NATIVE_CXX_REWRITE.md) | **Experimental branch `exp/native-cxx` roadmap & log**: progressive reverse engineering / native C++ port of hot game systems + recompiler optimizations (every step MUST be logged here) |
 | [docs/plans/](docs/plans/README.md) | **The task list for 1.0.0 and after**: one plan per front (release path, HD world, cutscenes, subtitles, translation, global menu), each task an issue of this repository - start with the release plan |
 
 **When you learn something about the game, write it into docs/game-internals.md in the same change.**
@@ -47,16 +48,17 @@ choices).
 | Path | What |
 |---|---|
 | `src/main.cpp` | Launcher: ISO, settings registration, runtime start |
-| `src/game/` | Game-specific code: overrides / hooks (`vcs_overrides.cpp`), native draw HLE (`vcs_hle_world.cpp`), display (`vcs_display.cpp`), the trainer (`vcs_trainer.cpp`), frame timing (`vcs_framerate.cpp`, per-frame mission meters `vcs_script_timing.cpp`, particles `vcs_particle_timing.cpp`, lightning / clouds / shake / other effects `vcs_effects_timing.cpp`), the animation's node loop on worker threads (`vcs_anim.cpp`), the player's controls (`vcs_input.cpp`; free aim `vcs_aim.cpp`; the pause menu's keys and mouse `vcs_frontend.cpp`), the game's music / effects levels as settings (`vcs_volume.cpp`), button prompts by device (`vcs_prompts.cpp`, its glyphs `vcs_glyph_art.cpp`), traffic / pedestrian density and draw distance (`vcs_world_detail.cpp`), the NPC drive-by's fire rate (`vcs_driveby.cpp`), mission scripts stuck above 30 fps (`vcs_script_fixes.cpp`) |
-| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`), the RHI (backends `d3d11/`, `vulkan/`, `null/`; only they see a graphics API), SDL3 platform layer |
+| `src/game/` | Game-specific code: overrides / hooks (`vcs_overrides.cpp`), shared hook / guest-RAM / env helpers (`vcs_hook.h`, `vcs_guest.h`, `vcs_memory.cpp`, `src/util/env.h`), native draw HLE (`vcs_hle_world.cpp`), display and the night Moon's gate / Hor+ size (`vcs_display.cpp`, `VCS_MOON_FIX`), the trainer (`vcs_trainer.cpp`), frame timing (`vcs_framerate.cpp`, per-frame mission meters `vcs_script_timing.cpp`, particles `vcs_particle_timing.cpp`, lightning / clouds / shake / other effects `vcs_effects_timing.cpp`, vehicle physics `vcs_physics_timing.cpp`), the animation's node loop on worker threads (`vcs_anim.cpp`), native C++ ports of hot game systems on `exp/native-cxx` (CRenderer / culling `vcs_renderer_native.cpp`, sector reach `VCS_SECTOR_EXTEND`, RSL/RW submission `vcs_rsl_render_native.cpp`, collision `vcs_collision_native.cpp`, VU0 maths `vcs_vu0_native.cpp`; docs/NATIVE_CXX_REWRITE.md), the player's controls (`vcs_input.cpp`; free aim `vcs_aim.cpp`; the pause menu's keys and mouse `vcs_frontend.cpp`), the game's music / effects levels as settings (`vcs_volume.cpp`), button prompts by device (`vcs_prompts.cpp`, its glyphs `vcs_glyph_art.cpp`), traffic / pedestrian density and draw distance (`vcs_world_detail.cpp`), the NPC drive-by's fire rate (`vcs_driveby.cpp`), mission scripts stuck above 30 fps and peds hidden by cutscenes still drawn (`vcs_script_fixes.cpp`, `VCS_CUTSCENE_VISIBILITY_FIX`), a mod's wide loading pictures (`vcs_splash.cpp`), Lua scripting (`vcs_lua.cpp`, `third_party/lua/`), the saves' slots and what Brief / Stats list, for the global menu (`vcs_saves.cpp`, `vcs_records.cpp`, who says each line `vcs_speakers.cpp`), the game's language (`vcs_text_language.cpp`, its files `vcs_gxt.cpp`), its map (`vcs_map.cpp`), the GPS route on it and on the radar (`vcs_gps.cpp`), photo mode (`vcs_photo.cpp`), video recording (`vcs_record.cpp`) |
+| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`), the FSR 1 spatial upscaler (`upscaler.cpp`, `upscale.hlsl`), FSR 3.1 / 4.1 (`src/rhi/fsr.cpp`, `third_party/fidelityfx`, the vectors in `gs_temporal.h` / `motion.hlsl`; docs/NATIVE_RENDERER.md), GPU-driven world culling (`gpu_cull.hlsl`, `hiz_downsample.hlsl` in `src/render/shaders/`; docs/NATIVE_CXX_REWRITE.md), the RHI (backends `d3d12/`, `d3d11/`, `vulkan/`, `null/`; only they see a graphics API), SDL3 platform layer |
 | `src/sound/` | Sony's libsd on the host (the native sound driver in `src/game/vcs_sound.cpp` drives the SPU2 through it) |
-| `src/settings/`, `src/ui/` | Settings registry + vcs.ini, the in-game settings menu (F2), the trainer menu (F5) |
-| `src/mods/` | The mod loader: `modloader/` folders as mods (Mod Loader's `modloader.ini`), F2 > Mods, live switches (docs/MODS.md) |
-| `src/debug/` | Crash handler, watchdog, sampling profiler, self-test, memory watch, the F3 game-state panel (`game_info.cpp`, also `gamectl.py gameinfo`) |
+| `src/settings/`, `src/ui/` | Settings registry + vcs.ini (profiles in `profiles.cpp`), the in-game settings menu (F2), the trainer menu (F5) |
+| `src/menu/` | The global menu (issues #48-#53): the launcher's UI code built for the game with renamed namespaces, and the menu's screens (lists that are not settings - the trainer, the mods' settings - come from `src/ui/menu_lists.cpp`); drawn by `src/render/kit_renderer.cpp`, opened by `src/ui/global_menu.cpp`; every text it shows has a row in `texts.inc` (six languages, `language.h`): a new setting or label needs one (`tools/gmenu_check.py --only texts`) |
+| `src/mods/` | The mod loader: `modloader/` folders as mods (Mod Loader's `modloader.ini`), F2 > Mods, live switches, installer (`vcs_mod_install.cpp`), profiles (`vcs_modprofiles.cpp`) (docs/MODS.md) |
+| `src/debug/` | Crash handler, watchdog, sampling profiler, self-test, memory watch, the F3 game-state panel (`game_info.cpp`, also `gamectl.py gameinfo`), the bug-report bundle (`bundle.cpp`, `scrub.cpp`, `device_info.cpp`) |
 | `third_party/PS2Recomp/ps2xRuntime` | The runtime (EE, VIF, VU1, GS HW backend, IOP host, stubs); our changes marked `[gta-recomp]` |
 | `game/vcs/` | Recompiler config, function map, VU1 upload list |
 | `tools/` | Python 3 tools (standard library only) - see below |
-| `launcher/` | `VCSLauncher.exe` / Linux `VCSLauncher` (a CMake project of its own, no third-party code: its own window - Win32, or X11 / Wayland -, renderer - D3D11 or Vulkan, one `ui.hlsl` -, DirectWrite / FreeType text, its own icons, animated UI, after uppies): disc, build tools, build, play - a front end over `tools/` (docs/LAUNCHER.md) |
+| `launcher/` | `VCSLauncher.exe` / Linux `VCSLauncher` (a CMake project of its own, no third-party code: its own window - Win32, or X11 / Wayland -, renderer - D3D11 or Vulkan, one `ui.hlsl` -, DirectWrite / FreeType text, its own icons, animated UI, after uppies): disc, build tools, build, play - a front end over `tools/`; its texts in `launcher/lang/` (`en.lang`, `pt-BR.lang`, loaded by `launcher/core/i18n.cpp`) (docs/LAUNCHER.md) |
 
 ## Build and run
 
@@ -141,6 +143,16 @@ python tools/melee_check.py [OUT] [--spot police] [--variant NAME=ENV=VAL]   # V
                                                               # each ped in his near-ped list (slots from 70 up; game-internals 12h)
 python tools/menu_check.py [OUT]                              # the pause menu: Escape / Enter, the mouse (hover, click, sliders,
                                                               # map drag), the gamepad as before
+python tools/menu_art.py [ISO] [--dump DIR]                   # the global menu's palms from the disc: texture -> palms.svg -> palms.png
+                                                              # (tools/vectorise.py; the build runs it, never committed)
+python tools/menu_map.py [ISO] [--force]                      # its map and icons: a pack's among the mods, else assets/map (the
+                                                              # owner's HD HUD), else the disc's, into menu_art/ (the build runs it)
+python tools/radar_check.py [OUT]                             # the radar's map and blips move as the game asks, not by whole PS2 pixels
+python tools/gps_check.py [OUT] [--rhi vulkan]                # the GPS route: to a destination, to a mission's mark, off the way
+python tools/gmenu_check.py [OUT] [--boot]                    # the global menu (src/menu): every page, keys, a setting changed,
+                                                              # on D3D12, Vulkan and D3D11 side by side
+python tools/limits_check.py [OUT]                            # what leaked, corrupted or hung the game: 20 vehicle models, a full heap, model-less peds
+python tools/fsr_check.py [OUT] [--rhi d3d12] [--fsr 4]        # FSR 3.1 / 4.1's motion vectors, checked on a drive (needs numpy)
 python tools/prompts_check.py [OUT]                           # button prompts: each glyph set in help text and the menu, the
                                                               # device switch, Original unchanged
 python tools/irxdis.py --decompile X.IRX OUT.c                # an IOP module as C (headless Ghidra; analysis only)
@@ -297,6 +309,9 @@ itself ("GTA Vice City Stories Launcher vX"), so the file has no heading. Follow
 - Peds that fists, bats and knives pass through while bullets and cars hurt them: melee only tries the attacker's
   near peds (+0x6F8), and a ped the game's pointer check calls invalid is dropped from them every frame - the PS2's 70
   slots compiled into it were the cause once (game-internals.md 12h, `VCS_PED_VALID`); `tools/melee_check.py` shows it.
+- Textures of the world swapped or pieces of it deformed for single frames while driving (a pavement as a wall, grass as
+  asphalt): chunk records on the GPU left over from another chunk. `PS2X_ARENA_VERIFY=1` must log 0 stale; the switches that
+  separate the paths are `PS2X_ARENA_PERSISTENT=0`, `PS2X_HW_INDIRECT=0` and `PS2X_HW_ARENA_FALLBACK=1` (NATIVE_CXX_REWRITE.md, E1).
 - First things to grep in a log: `[ee] thread N -> dormant`, `[guest-branch:unlisted-resume]`.
 
 ## Working style for long autonomous runs
@@ -306,3 +321,46 @@ itself ("GTA Vice City Stories Launcher vX"), so the file has no heading. Follow
 - Measure before and after anything on the hot path (perf lines from `gamectl.py perf`, scenes'
   `perf_*.txt`); keep the numbers in the docs.
 - Keep the regression rig (milestone 1) green; add a check when you fix a bug so it stays fixed.
+
+<!-- caliber:managed:pre-commit -->
+## Before Committing
+
+**IMPORTANT:** Before every git commit, you MUST ensure Caliber syncs agent configs with the latest code changes.
+
+First, check if the pre-commit hook is already installed:
+```bash
+grep -q "caliber" .git/hooks/pre-commit 2>/dev/null && echo "hook-active" || echo "no-hook"
+```
+
+- If **hook-active**: the hook handles sync automatically — just commit normally. Tell the user: "Caliber will sync your agent configs automatically via the pre-commit hook."
+- If **no-hook**: run Caliber manually before committing:
+  1. Tell the user: "Caliber: Syncing agent configs with your latest changes..."
+  2. Run: `caliber refresh && git add CLAUDE.md .claude/ .cursor/ .cursorrules .github/copilot-instructions.md .github/instructions/ AGENTS.md CALIBER_LEARNINGS.md .agents/ .opencode/ 2>/dev/null`
+  3. After it completes, briefly tell the user what Caliber updated. Then proceed with the commit.
+
+If `caliber` is not found, read `.agents/skills/setup-caliber/SKILL.md` and follow its instructions to install Caliber.
+<!-- /caliber:managed:pre-commit -->
+
+<!-- caliber:managed:learnings -->
+## Session Learnings
+
+Read `CALIBER_LEARNINGS.md` for patterns and anti-patterns learned from previous sessions.
+These are auto-extracted from real tool usage — treat them as project-specific rules.
+<!-- /caliber:managed:learnings -->
+
+<!-- caliber:managed:sync -->
+## Context Sync
+
+This project uses [Caliber](https://github.com/caliber-ai-org/ai-setup) to keep AI agent configs in sync across Claude Code, Cursor, Copilot, and Codex.
+Configs update automatically before each commit via `caliber refresh`.
+If the pre-commit hook is not set up, read `.agents/skills/setup-caliber/SKILL.md` and follow the setup instructions.
+<!-- /caliber:managed:sync -->
+
+<!-- caliber:managed:model-config -->
+## Model Configuration
+
+Recommended default: `claude-sonnet-4-6` with high effort (stronger reasoning; higher cost and latency than smaller models).
+Smaller/faster models trade quality for speed and cost — pick what fits the task.
+Pin your choice (`/model` in Claude Code, or `CALIBER_MODEL` when using Caliber with an API provider) so upstream default changes do not silently change behavior.
+
+<!-- /caliber:managed:model-config -->

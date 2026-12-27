@@ -47,6 +47,9 @@ namespace ps2x::iop::detail
         // police radio on a DualSense's speaker, game/vcs_dualsense.cpp). No sink or no mask: the mix as it was.
         void setAuxSink(SampleSink sink) { m_auxSink = std::move(sink); }
         void setAuxVoices(uint32_t core, uint32_t mask) { m_auxMask[core & 1u] = mask & 0xFFFFFFu; }
+        // [gta-recomp][sa] Override soft limiter at runtime (default from PS2X_AUDIO_LIMITER!=0; used by unit tests).
+        void setLimiterEnabled(bool on) noexcept { m_limiter = on; m_limGain = 1.0f; }
+        [[nodiscard]] bool limiterEnabled() const noexcept { return m_limiter; }
 
     private:
         struct Sweep // a volume register's current level and its sweep envelope counter
@@ -133,11 +136,23 @@ namespace ps2x::iop::detail
             int32_t reverbPeak = 0;
             int32_t peak = 0;
             uint32_t maxActive = 0;
+            uint64_t limited = 0; // [gta-recomp][sa] samples attenuated by soft limiter
+            // [gta-recomp][sa] stereo diagnostics: L/R energy & cross products (printed when PS2X_TRACE_SPU2=1)
+            double voiceLL = 0, voiceRR = 0, voiceLR = 0;
+            double admaLL = 0, admaRR = 0, admaLR = 0;
+            double outLL = 0, outRR = 0, outLR = 0;
         } m_stats;
         void reportStats();
         // PS2X_SPU2_TRACE=<file>: every register write and DMA of this instance to <file>.<n> (n = instances made
         // before it) - the emulated IOP's and a native driver's SPU2 compared write for write (tools/soundcheck.py)
         std::FILE *m_trace = nullptr;
+        // [gta-recomp][sa] 24-bit Core0->Core1 headroom + zero-latency -1 dBFS soft limiter (PS2X_AUDIO_LIMITER=0 off)
+        bool m_limiter = [] {
+            const char *v = std::getenv("PS2X_AUDIO_LIMITER");
+            return !(v && v[0] == '0');
+        }();
+        float m_limGain = 1.0f;
+        bool m_traceSpu2 = std::getenv("PS2X_TRACE_SPU2") != nullptr;    // [gta-recomp][sa] gate stereo stats in hot loop
         bool m_voiceLog = std::getenv("PS2X_SPU2_VOICE_LOG") != nullptr; // key-ons and sounding voices every 0.1 s
         void reportVoices();
         uint32_t m_instance = 0;

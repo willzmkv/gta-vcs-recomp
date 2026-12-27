@@ -75,7 +75,9 @@ namespace ui
         state.layer = 0;
         state.disabled = 0;
         state.animating = false;
+        state.relayout = false;
         state.wakeAt = 0;
+        state.hits.clear();
         state.cursor = platform::Cursor::Arrow;
         state.idStack.clear();
         g_layerStack.clear();
@@ -211,6 +213,8 @@ namespace ui
         out.w = &w;
         const platform::Input &in = platform::input;
         const bool allowed = enabled && inputAllowed();
+        if (state.recordHits)
+            state.hits.push_back({wid, r.offset(render::draw.dx, render::draw.dy), state.layer, allowed, focusable});
         const bool inside = allowed && mouseOver(r);
         if (inside)
             state.hotNext = wid;

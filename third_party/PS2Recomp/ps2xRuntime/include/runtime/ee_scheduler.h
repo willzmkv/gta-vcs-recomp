@@ -280,6 +280,12 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    // [gta-recomp][sa] Unified checkpoint deferral on the EE executor thread: while depth > 0 (up to a
+    // 65536-skip safety cap), checkpointDue accounts cycles and latches due deadlines into m_checkpointPending
+    // without unwinding; a stop request still unwinds immediately. Replaces the old thread-local defer in ps2_runtime.cpp.
+    void deferCheckpoints() noexcept;
+    void resumeCheckpoints() noexcept;
+    [[nodiscard]] uint32_t checkpointDeferDepth() const noexcept { return m_deferCheckpoints; }
     void accountCycles(uint32_t cycles) noexcept;
     EeFastClock &fastClock() noexcept { return m_clock; } // [gta-recomp] PS2Runtime's inline fast paths
     // [gta-recomp] Guest work charged at 1/2^shift of the estimated cycles (EeFastClock::chargeShift). Frame-rate
@@ -291,6 +297,11 @@ public:
     // independent timing), whose idle time would otherwise not advance emulated time. Never moves the clock past
     // the chain: an EE ahead of it is held at every due VBlank until that VBlank's real-time moment.
     void syncToRealTime(uint64_t maxCycles) noexcept;
+    // [gta-recomp][sa] EE executor idle step (PS2X_IDLE_STEP=0 returns false so callers fall back to legacy wait):
+    // realTime=true syncs EE clock to real time and sleeps on m_eventCv until the next deadline/event (at most maxWaitUs);
+    // realTime=false advances EE cycles directly up to the next deadline (at most maxWaitUs of EE time) and latches
+    // m_checkpointPending once due.
+    bool idleStep(bool realTime, uint32_t maxWaitUs) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -435,6 +446,8 @@ private:
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
     bool m_timeSliceExpired = false;
+    uint32_t m_deferCheckpoints = 0u; // [gta-recomp][sa] unified checkpoint defer depth
+    uint32_t m_deferSkips = 0u;       // [gta-recomp] safety cap counter (65536 skips)
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_lastVBlankCycle = 0; // [gta-recomp] the last VBlank start on the chain (syncToRealTime)

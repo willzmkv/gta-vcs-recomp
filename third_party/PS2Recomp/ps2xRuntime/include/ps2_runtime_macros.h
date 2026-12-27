@@ -1,6 +1,7 @@
 #ifndef PS2_RUNTIME_MACROS_H
 #define PS2_RUNTIME_MACROS_H
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <bit>
@@ -278,13 +279,17 @@ inline bool ps2_fnormal(float r)
 inline float ps2_fadd(float a, float b)
 {
     const float r = a + b;
-    return ps2_fnormal(r) ? r : ps2_fadd_slow(a, b);
+    if (ps2_fnormal(r)) [[likely]]
+        return r;
+    return ps2_fadd_slow(a, b);
 }
 
 inline float ps2_fsub(float a, float b)
 {
     const float r = a - b;
-    return ps2_fnormal(r) ? r : ps2_fsub_slow(a, b);
+    if (ps2_fnormal(r)) [[likely]]
+        return r;
+    return ps2_fsub_slow(a, b);
 }
 
 inline float ps2_fmul(float a, float b)
@@ -292,25 +297,33 @@ inline float ps2_fmul(float a, float b)
     const float r = a * b;
     // [gta-recomp] an exact +-0 product is the PS2's too (a zero operand, or an underflow the PS2 flushes; inf / NaN
     // never give 0): no slow path for it - multiplying by 0 is common (vector components)
-    return ps2_fnormal(r) || r == 0.0f ? r : ps2_fmul_slow(a, b);
+    if (ps2_fnormal(r) || r == 0.0f) [[likely]]
+        return r;
+    return ps2_fmul_slow(a, b);
 }
 
 inline float ps2_fdiv(float a, float b)
 {
     const float r = a / b;
-    return ps2_fall_normal(a, b, r) ? r : ps2_fdiv_slow(a, b);
+    if (ps2_fall_normal(a, b, r)) [[likely]]
+        return r;
+    return ps2_fdiv_slow(a, b);
 }
 
 inline float ps2_fsqrt(float a)
 {
     const float r = std::sqrt(a);
-    return ps2_fall_normal(a, a, r) ? r : ps2_fsqrt_slow(a);
+    if (ps2_fall_normal(a, a, r)) [[likely]]
+        return r;
+    return ps2_fsqrt_slow(a);
 }
 
 inline float ps2_frsqrt(float a, float b)
 {
     const float r = a / std::sqrt(b);
-    return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
+    if (ps2_fall_normal(a, b, r)) [[likely]]
+        return r;
+    return ps2_frsqrt_slow(a, b);
 }
 
 enum class Ps2VecOp
@@ -656,6 +669,157 @@ inline void ps2Write(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uin
         ps2WriteChecked<T>(rdram, ctx, runtime, addr, val, pc);
 }
 
+#if PS2X_DIRECT_ARENA && !defined(_MSC_VER) || (PS2X_DIRECT_ARENA && defined(__clang__))
+// [gta-recomp] Direct 4 GiB virtual arena: single unbranched x86-64 MOV (MMIO / mirrors / top-16B wrap /
+// watchpoints trap to ps2_direct_arena's VEH/SIGSEGV handler; ps2pc$m maps fault RIP -> guest pc).
+#ifdef __AVX__
+#define PS2X_ASM_MOV128 "vmovdqu"
+#else
+#define PS2X_ASM_MOV128 "movdqu"
+#endif
+
+#if defined(_WIN32)
+#define PS2X_PC_TABLE_ENTRY(pcSym) \
+    ".pushsection ps2pc$m,\"dr\"\n" \
+    ".p2align 3\n" \
+    ".rva .Lps2_%=\n" \
+    ".long %c[" #pcSym "]\n" \
+    ".popsection\n"
+#elif defined(__linux__)
+#define PS2X_PC_TABLE_ENTRY(pcSym) \
+    ".pushsection ps2pc,\"a\",@progbits\n" \
+    ".p2align 3\n" \
+    ".long .Lps2_%= - .\n" \
+    ".long %c[" #pcSym "]\n" \
+    ".popsection\n"
+#else
+#define PS2X_PC_TABLE_ENTRY(pcSym) ""
+#endif
+
+using ps2_u8_ua = uint8_t __attribute__((aligned(1), may_alias));
+using ps2_u16_ua = uint16_t __attribute__((aligned(1), may_alias));
+using ps2_u32_ua = uint32_t __attribute__((aligned(1), may_alias));
+using ps2_u64_ua = uint64_t __attribute__((aligned(1), may_alias));
+using ps2_m128_ua = __m128i __attribute__((aligned(1), may_alias));
+
+template <typename T, uint32_t Pc = ~0u>
+__attribute__((always_inline)) inline T ps2ReadDirect(uint8_t *rdram, uint32_t addr)
+{
+    // Collapse uncached/KSEG0/KSEG1 RDRAM mirrors (0x20/0x80/0xA0 -> 0x00) and Scratchpad (0x70/0xF0 -> 0x50)
+    // with one AND while preserving I/O/GS/BIOS (0x10/0x90/0xB0 -> 0x10) so traps only fire on special spaces.
+    uint8_t *ptr = rdram + static_cast<size_t>(addr & 0x5FFFFFFFu);
+    if constexpr (sizeof(T) == 1)
+    {
+        uint32_t v;
+        if constexpr (Pc == ~0u)
+            asm("movzbl %[mem], %k[val]" : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u8_ua *>(ptr)));
+        else
+            asm(".Lps2_%=: movzbl %[mem], %k[val]\n" PS2X_PC_TABLE_ENTRY(pc)
+                : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u8_ua *>(ptr)), [pc] "i"(Pc));
+        return static_cast<T>(v);
+    }
+    else if constexpr (sizeof(T) == 2)
+    {
+        uint32_t v;
+        if constexpr (Pc == ~0u)
+            asm("movzwl %[mem], %k[val]" : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u16_ua *>(ptr)));
+        else
+            asm(".Lps2_%=: movzwl %[mem], %k[val]\n" PS2X_PC_TABLE_ENTRY(pc)
+                : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u16_ua *>(ptr)), [pc] "i"(Pc));
+        return static_cast<T>(v);
+    }
+    else if constexpr (sizeof(T) == 4)
+    {
+        uint32_t v;
+        if constexpr (Pc == ~0u)
+            asm("movl %[mem], %[val]" : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u32_ua *>(ptr)));
+        else
+            asm(".Lps2_%=: movl %[mem], %[val]\n" PS2X_PC_TABLE_ENTRY(pc)
+                : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u32_ua *>(ptr)), [pc] "i"(Pc));
+        return static_cast<T>(v);
+    }
+    else if constexpr (sizeof(T) == 8)
+    {
+        uint64_t v;
+        if constexpr (Pc == ~0u)
+            asm("movq %[mem], %[val]" : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u64_ua *>(ptr)));
+        else
+            asm(".Lps2_%=: movq %[mem], %[val]\n" PS2X_PC_TABLE_ENTRY(pc)
+                : [val] "=r"(v) : [mem] "m"(*reinterpret_cast<const ps2_u64_ua *>(ptr)), [pc] "i"(Pc));
+        return static_cast<T>(v);
+    }
+    else
+    {
+        __m128i v;
+        if constexpr (Pc == ~0u)
+            asm(PS2X_ASM_MOV128 " %[mem], %[val]" : [val] "=x"(v) : [mem] "m"(*reinterpret_cast<const ps2_m128_ua *>(ptr)));
+        else
+            asm(".Lps2_%=: " PS2X_ASM_MOV128 " %[mem], %[val]\n" PS2X_PC_TABLE_ENTRY(pc)
+                : [val] "=x"(v) : [mem] "m"(*reinterpret_cast<const ps2_m128_ua *>(ptr)), [pc] "i"(Pc));
+        return v;
+    }
+}
+
+template <typename T, uint32_t Pc = ~0u>
+__attribute__((always_inline)) inline void ps2WriteDirect(uint8_t *rdram, uint32_t addr, T val)
+{
+    uint8_t *ptr = rdram + static_cast<size_t>(addr & 0x5FFFFFFFu);
+    if constexpr (sizeof(T) == 1)
+    {
+        const uint32_t v = static_cast<uint32_t>(val);
+        if constexpr (Pc == ~0u)
+            asm volatile("movb %b[val], %[mem]" : [mem] "=m"(*reinterpret_cast<ps2_u8_ua *>(ptr)) : [val] "r"(v));
+        else
+            asm volatile(".Lps2_%=: movb %b[val], %[mem]\n" PS2X_PC_TABLE_ENTRY(pc)
+                         : [mem] "=m"(*reinterpret_cast<ps2_u8_ua *>(ptr)) : [val] "r"(v), [pc] "i"(Pc));
+    }
+    else if constexpr (sizeof(T) == 2)
+    {
+        const uint32_t v = static_cast<uint32_t>(val);
+        if constexpr (Pc == ~0u)
+            asm volatile("movw %w[val], %[mem]" : [mem] "=m"(*reinterpret_cast<ps2_u16_ua *>(ptr)) : [val] "r"(v));
+        else
+            asm volatile(".Lps2_%=: movw %w[val], %[mem]\n" PS2X_PC_TABLE_ENTRY(pc)
+                         : [mem] "=m"(*reinterpret_cast<ps2_u16_ua *>(ptr)) : [val] "r"(v), [pc] "i"(Pc));
+    }
+    else if constexpr (sizeof(T) == 4)
+    {
+        if constexpr (Pc == ~0u)
+            asm volatile("movl %[val], %[mem]" : [mem] "=m"(*reinterpret_cast<ps2_u32_ua *>(ptr)) : [val] "r"(val));
+        else
+            asm volatile(".Lps2_%=: movl %[val], %[mem]\n" PS2X_PC_TABLE_ENTRY(pc)
+                         : [mem] "=m"(*reinterpret_cast<ps2_u32_ua *>(ptr)) : [val] "r"(val), [pc] "i"(Pc));
+    }
+    else if constexpr (sizeof(T) == 8)
+    {
+        if constexpr (Pc == ~0u)
+            asm volatile("movq %[val], %[mem]" : [mem] "=m"(*reinterpret_cast<ps2_u64_ua *>(ptr)) : [val] "r"(val));
+        else
+            asm volatile(".Lps2_%=: movq %[val], %[mem]\n" PS2X_PC_TABLE_ENTRY(pc)
+                         : [mem] "=m"(*reinterpret_cast<ps2_u64_ua *>(ptr)) : [val] "r"(val), [pc] "i"(Pc));
+    }
+    else
+    {
+        if constexpr (Pc == ~0u)
+            asm volatile(PS2X_ASM_MOV128 " %[val], %[mem]" : [mem] "=m"(*reinterpret_cast<ps2_m128_ua *>(ptr)) : [val] "x"(val));
+        else
+            asm volatile(".Lps2_%=: " PS2X_ASM_MOV128 " %[val], %[mem]\n" PS2X_PC_TABLE_ENTRY(pc)
+                         : [mem] "=m"(*reinterpret_cast<ps2_m128_ua *>(ptr)) : [val] "x"(val), [pc] "i"(Pc));
+    }
+}
+
+#define READ8(addr) ps2ReadDirect<uint8_t, ps2AccessPc>(rdram, (uint32_t)(addr))
+#define READ16(addr) ps2ReadDirect<uint16_t, ps2AccessPc>(rdram, (uint32_t)(addr))
+#define READ32(addr) ps2ReadDirect<uint32_t, ps2AccessPc>(rdram, (uint32_t)(addr))
+#define READ64(addr) ps2ReadDirect<uint64_t, ps2AccessPc>(rdram, (uint32_t)(addr))
+#define READ128(addr) ps2ReadDirect<__m128i, ps2AccessPc>(rdram, (uint32_t)(addr))
+
+#define WRITE8(addr, val) ps2WriteDirect<uint8_t, ps2AccessPc>(rdram, (uint32_t)(addr), (uint8_t)(val))
+#define WRITE16(addr, val) ps2WriteDirect<uint16_t, ps2AccessPc>(rdram, (uint32_t)(addr), (uint16_t)(val))
+#define WRITE32(addr, val) ps2WriteDirect<uint32_t, ps2AccessPc>(rdram, (uint32_t)(addr), (uint32_t)(val))
+#define WRITE64(addr, val) ps2WriteDirect<uint64_t, ps2AccessPc>(rdram, (uint32_t)(addr), (uint64_t)(val))
+#define WRITE128(addr, val) ps2WriteDirect<__m128i, ps2AccessPc>(rdram, (uint32_t)(addr), (val))
+#else
 #define READ8(addr) ps2Read<uint8_t>(rdram, ctx, runtime, (uint32_t)(addr), ps2AccessPc)
 #define READ16(addr) ps2Read<uint16_t>(rdram, ctx, runtime, (uint32_t)(addr), ps2AccessPc)
 #define READ32(addr) ps2Read<uint32_t>(rdram, ctx, runtime, (uint32_t)(addr), ps2AccessPc)
@@ -667,6 +831,7 @@ inline void ps2Write(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uin
 #define WRITE32(addr, val) ps2Write<uint32_t>(rdram, ctx, runtime, (uint32_t)(addr), (uint32_t)(val), ps2AccessPc)
 #define WRITE64(addr, val) ps2Write<uint64_t>(rdram, ctx, runtime, (uint32_t)(addr), (uint64_t)(val), ps2AccessPc)
 #define WRITE128(addr, val) ps2Write<__m128i>(rdram, ctx, runtime, (uint32_t)(addr), (val), ps2AccessPc)
+#endif
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))
@@ -857,7 +1022,20 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+// [gta-recomp] CVT.S.W rounds toward zero like the EE (upstream 4a2fad2, checked there against ps2autotests): an integer
+// with more than 24 significant bits loses its low bits instead of rounding to the nearest float. The game's random
+// numbers are 31-bit integers scaled to 0..1: rounded to nearest, the largest ones came out as exactly 1.
+inline float ps2_cvt_s_w(int32_t value)
+{
+    if (static_cast<uint32_t>(value) + 0x01000000u <= 0x02000000u) [[likely]] // exact below 2^24 in magnitude
+        return static_cast<float>(value);
+    uint32_t magnitude = value < 0 ? 0u - static_cast<uint32_t>(value) : static_cast<uint32_t>(value);
+    const int dropped = std::bit_width(magnitude) - 24;
+    magnitude &= ~((1u << dropped) - 1u);
+    const float truncated = static_cast<float>(magnitude);
+    return value < 0 ? -truncated : truncated;
+}
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 // [gta-recomp] The EE FPU's CVT.W.S always truncates (rounds toward zero) and saturates: it has no rounding-mode
 // control and no NaN / infinity (exponent 255 is just a large number). nearbyintf rounded to nearest, so every
@@ -873,23 +1051,97 @@ static inline int32_t ps2FpuCvtWS(float f)
     return static_cast<int32_t>(f); // C++ float -> int truncates toward zero
 }
 #define FPU_CVT_W_S(a) (ps2FpuCvtWS((float)(a)))
+// [gta-recomp] R5900 COP1 (FPU) comparisons treat exponent 255 as an ordinary finite float (up to +-0x7FFFFFFF)
+// and flush exponent 0 (any mantissa) to +-0 (+0 == -0); unordered never occurs. Without this, saturated 0/0 or
+// overflow results (0x7FFFFFFF) look like host NaN, turning e.g. C.LT.S 1.0, +MAX false in CCollision::TestLineSphere
+// (#103: Hunter's rockets self-detonate at spawn). PS2X_EE_FCMP=0 restores host IEEE comparisons on the slow path.
+PS2_FLOAT_NOINLINE inline int ps2_fcmp_slow(float a, float b)
+{
+    static const bool rawHost = [] {
+        const char *e = std::getenv("PS2X_EE_FCMP");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    if (rawHost)
+    {
+        if (a == b)
+            return 0;
+        if (a < b)
+            return -1;
+        if (a > b)
+            return 1;
+        return 2; // host NaN (unordered)
+    }
+    auto key = [](float x) -> int32_t {
+        const uint32_t u = std::bit_cast<uint32_t>(x);
+        const uint32_t mag = ((u & PS2_FLOAT_EXP_MASK) == 0u) ? 0u : (u & 0x7FFFFFFFu);
+        return (u & PS2_FLOAT_SIGN_MASK) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+    };
+    const int32_t ka = key(a);
+    const int32_t kb = key(b);
+    return (ka > kb) - (ka < kb);
+}
+
+inline bool ps2_feq(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return a == b;
+    return ps2_fcmp_slow(a, b) == 0;
+}
+
+inline bool ps2_flt(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return a < b;
+    return ps2_fcmp_slow(a, b) < 0;
+}
+
+inline bool ps2_fle(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return a <= b;
+    return ps2_fcmp_slow(a, b) <= 0;
+}
+
+inline bool ps2_fun(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return false;
+    return ps2_fcmp_slow(a, b) == 2;
+}
+
+inline float ps2_fmax(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return (a < b) ? b : a;
+    return (ps2_fcmp_slow(a, b) < 0) ? b : a;
+}
+
+inline float ps2_fmin(float a, float b)
+{
+    if (!(ps2_fspecial(a) | ps2_fspecial(b))) [[likely]]
+        return (b < a) ? b : a;
+    return (ps2_fcmp_slow(b, a) < 0) ? b : a;
+}
+
+#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
+#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) ps2_fun((float)(a), (float)(b))
+#define FPU_C_EQ_S(a, b) ps2_feq((float)(a), (float)(b))
+#define FPU_C_UEQ_S(a, b) (ps2_feq((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
+#define FPU_C_OLT_S(a, b) ps2_flt((float)(a), (float)(b))
+#define FPU_C_ULT_S(a, b) (ps2_flt((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
+#define FPU_C_OLE_S(a, b) ps2_fle((float)(a), (float)(b))
+#define FPU_C_ULE_S(a, b) (ps2_fle((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) ps2_fun((float)(a), (float)(b))
+#define FPU_C_SEQ_S(a, b) ps2_feq((float)(a), (float)(b))
+#define FPU_C_NGL_S(a, b) (ps2_feq((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
+#define FPU_C_LT_S(a, b) ps2_flt((float)(a), (float)(b))
+#define FPU_C_NGE_S(a, b) (ps2_flt((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
+#define FPU_C_LE_S(a, b) ps2_fle((float)(a), (float)(b))
+#define FPU_C_NGT_S(a, b) (ps2_fle((float)(a), (float)(b)) || ps2_fun((float)(a), (float)(b)))
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
@@ -975,7 +1227,13 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
 #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
 #define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
+// [gta-recomp] [sa] PEXEW swaps word 0 <-> word 2 keeping 1 and 3: [w3, w0, w1, w2].
+// Compile with -DPS2X_PEXEW_LEGACY=1 to restore the previous shuffle for A/B testing.
+#if defined(PS2X_PEXEW_LEGACY) && PS2X_PEXEW_LEGACY
 #define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
+#else
+#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 1, 2))
+#endif
 #define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
 
 // Additional VU0 operations
@@ -1049,5 +1307,10 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
         if (reg_idx != 0)                  \
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
+
+// [gta-recomp] Local basic-block cached register write helpers (avoid XMM round-trip on scalar GPRs).
+#define PS2_LSET_S32(dst_var, val)  do { (dst_var) = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(val))); } while (0)
+#define PS2_LSET_ZE32(dst_var, val) do { (dst_var) = static_cast<uint64_t>(static_cast<uint32_t>(val)); } while (0)
+#define PS2_LSET_U64(dst_var, val)  do { (dst_var) = static_cast<uint64_t>(val); } while (0)
 
 #endif // PS2_RUNTIME_MACROS_H

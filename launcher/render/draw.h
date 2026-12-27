@@ -68,7 +68,11 @@ namespace render
     };
     extern ImageAtlas imageAtlas;
 
-    bool imagesInit(const std::filesystem::path &assetsDir);
+    // menuBackdrop: the file for ImageId::MenuBackdrop when it is not assetsDir's (the game: the palms from the player's
+    // disc, tools/menu_art.py). mapIcons: the game again, its map's icons (tools/menu_map.py) in place of the launcher's own
+    // pictures
+    bool imagesInit(const std::filesystem::path &assetsDir, const std::filesystem::path &menuBackdrop = {},
+                    const std::filesystem::path &mapIcons = {});
     const ImageEntry &imageInfo(ImageId id);
 
     // Keep in sync with Instance in render/d3d11/ui.hlsl.
@@ -151,5 +155,14 @@ namespace render
     void quad(const float corners[8], Color color);
     void glyph(Rect r, const float uv[4], Color color, float blur = 0); // blur: a radius in pixels
     void image(Rect r, ImageId id, Corners radius = {}, Color tint = 0xFFFFFFFFu, Color border = 0, float borderWidth = 0);
+    // An image whose alpha is the distance to an outline (0.5 on it, `range` image pixels from 0 to 1), filled with the tint
+    // and sharp at any size. Only the game's menu has such images (and its shader: VCS_GAME in ui.hlsl).
+    void imageShape(Rect r, ImageId id, float range, Color tint);
     void imageCover(Rect r, ImageId id, Corners radius = {}, Color tint = 0xFFFFFFFFu);
+
+    // The game's menu only: one of the map's icons (the game's number for it), and the map, a picture of its own with
+    // its smaller copies (menu/kit_frame.h): the whole of it in r.
+    constexpr int kMapIconColumns = 8, kMapIconRows = 7, kMapIconSize = 128;
+    void mapIcon(Rect r, int number, Color tint = 0xFFFFFFFFu);
+    void mapPicture(Rect r, int pictureWidth);
 }

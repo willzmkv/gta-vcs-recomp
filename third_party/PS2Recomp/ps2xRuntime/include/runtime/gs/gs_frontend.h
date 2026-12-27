@@ -134,6 +134,12 @@ public:
     // [gta-recomp] Packet-level HLE: write PRIM as the skipped kick's GIFtag would, then hand the draw to the backend.
     // False when the backend cannot draw it (nothing changed then).
     bool submitNative(uint64_t prim, const GSNativeDraw &draw);
+    // [gta-recomp] True when the native draw's static vertices are already cached on the GS sender / backend cache,
+    // so the caller can pass draw.vertices = nullptr and skip CPU vertex conversion.
+    bool hasCachedNative(const GSNativeDraw &draw) const;
+    // [gta-recomp][sa] the GS stage takes / drops the state lock around a run of its records (gs_frontend.cpp, gsHoldRecords)
+    void lockStateForStage() { m_stateMutex.lock(); }
+    void unlockStateForStage() { m_stateMutex.unlock(); }
 
     const uint8_t *lockDisplaySnapshot(uint32_t &outSize);
     void unlockDisplaySnapshot();

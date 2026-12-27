@@ -728,6 +728,206 @@ pipelines made, tables, fence waits). To do: main-thread ms on the player's PC i
 does not show AMD's D3D11 cost), scenes compare, the readback of the rig's brightness probe (a wait every frame, as
 on D3D11).
 
+### GPU-Driven Milestone 2: WorldArena, GPU Clipping & Bindless Rendering (2026-11-29)
+
+Follows `docs/superpowers/plans/2026-11-28-gpu-driven-m2-world-arena-clipping.md` (commits `390b523`..`6bd45e1`):
+
+- **RHI extensions (`src/rhi/rhi.h`, `rhi_d3d12.cpp`, `rhi_vulkan.cpp`, `rhi_d3d11.cpp`, `rhi_null.cpp`)**: added
+  `updateBufferRegion`, GPU-side `copyBuffer`, `drawIndexedInstanced` (`firstInstance`), and Set 1 `setBindlessSampler`.
+  - Vulkan requests `VK_API_VERSION_1_4` (falling back to 1.3), enables `VkPhysicalDeviceVulkan12Features` descriptor
+    indexing + `drawIndirectCount`, and enables `shaderSampledImageArrayDynamicIndexing` for `gBindlessSamplers[slot]`.
+  - D3D12 root signature & Vulkan descriptor layout expose `t8..t11` (`kGfxStorageBase`) and Set 1 `s0[16]` to both VS
+    and PS (`D3D12_SHADER_VISIBILITY_ALL`, `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`).
+- **Native GPU clipping parity (`src/render/shaders/gs_draw.hlsl`, `src/game/vcs_hle_world.cpp`)**: `PS2X_HLE_CLIPPED` is
+  on by default (replacing `vcs_vu_clipper.cpp` with `SV_ClipDistance0` near/far clip test + `wClip` perspective weight).
+  `PS2X_HLE_CLIPPER_REF=1` (or `PS2X_HLE_CLIPPED=0`) restores C++ clipper reference mode.
+- **Persistent `WorldArena` & bindless `VcsWorld` draw path (`src/render/world_gpu_types.h`, `gs_hw.cpp`)**:
+  - `m_worldVb` (32 MiB..256 MiB, `Vertex | Storage`, 32-byte `WorldIn`), `m_worldIb` (16 MiB..128 MiB, `Index | Storage`,
+    strip->triangle `uint32` list), `m_chunkMetaBuf` (`t8` `GpuChunkMeta`, 64 B), `m_chunkConstBuf` (`t9`
+    `GpuWorldConstants`, 384 B), and stream 1 `m_chunkIdVb` (`CHUNK_ID` uint32 per instance).
+  - `ArenaFreeList` handles neighbor coalescing, capacity growth (`growArenaBuffer`), and 3-frame deferred reclaim on
+    `MeshDelete` eviction.
+  - `prepareArenaBatch()` performs lookahead `GpuChunkMeta`/`GpuWorldConstants` upload before `MeshCreate`/`TexCreate`
+    boundaries, calling `endPass()` before any `copyBuffer`/`updateBufferRegion` so D3D12/Vulkan pass tracking stays
+    synchronized (fixed world-flicker regression in `8f9d69a`).
+  - `vs_world_arena` / `ps_world_arena[dual][shaderDepth]` (`BINDLESS_WORLD=1`, SM 5.1 DXBC & SPIR-V via
+    `NonUniformResourceIndex` / `NURI`) sample `gBindlessTextures[4096]` (`t0, space1`) and `gBindlessSamplers[16]`
+    (`s0, space1`). Legacy `draw()` retains safe offset readback from `*m_worldVb` on `PS2X_HW_ARENA_FALLBACK=1`, and
+    D3D11/`PS2X_GPU_DRIVEN=0` use the non-arena pipeline cleanly.
+  - `TexCreate` populates `TexSlot::backing` in `m_texCache` (`6bd45e1`) so cached textures lazily acquire Set 1
+    bindless slots instead of falling back (`99.97%–99.98%` of steady-state `VcsWorld` draws hit `executeArenaNativeDraw`).
+- **Streaming & RenderWare 3.7 integration (`Proper_Streaming` + `RenderWare3Docs` / `rwsrc-v3.7.0.2`)**:
+  - `ServerDedup` (`PS2X_HW_TEX_DEDUP`, default on; `0` disables): `render::textureHash128` (`XXH3_128bits`) + dimension/
+    format/mip key deduplicates identical GPU `TexBacking` allocations and Set 1 bindless descriptors via
+    `std::weak_ptr<TexBacking>` (`m_texDedup`, executor thread only; `2017` D3D12 / `1951` Vulkan dedup hits in Ocean Drive
+    streaming stress test).
+  - High-water gradual trim (`PS2X_HW_ARENA_TRIM`, default on; `0` disables): `evictMeshes(true)` trims up to 32 stale
+    (`>300` frames unused) `VcsWorld` chunks/frame above `85%` of `kMaxWorldVbVerts`; `trimBindlessPool()` retires up to
+    32 stale Set 1 bindless slots/frame above `80%` of `maxBindlessTextures` and clears `m_texCache`. Remaining M3/M4
+    `Proper_Streaming` items (`MipStreaming` ms upload budget and distance-based mip cap) await indirect GPU culling.
+  - RenderWare 3.7 cross-reference (`vcs_overrides.cpp`): PS2 VCS uses Rockstar Leeds' custom PDS/VU1 world packets
+    (`VcsWorld`, 32-byte vertices) rather than PC RW's `rpworld` driver, so per-chunk `GpuChunkMeta` (`boundingSphere` +
+    `aabbMin`/`aabbMax` computed in `buildWorldStripIndices`) aligns RW's bounding-sphere/sector culling semantics with M3
+    GPU compute culling & `ExecuteIndirect`/`vkCmdDrawIndexedIndirectCount`.
+- **Environment variables (M2):**
+  - `PS2X_GPU_DRIVEN=0`: disable GPU-driven arena/bindless setup (`m_gpuWorldReady=false`), keep legacy VB/per-draw path.
+  - `PS2X_HW_ARENA_FALLBACK=1`: force `VcsWorld` draws through `draw()` (reads `*m_worldVb` with vertex byte offset).
+  - `PS2X_HW_TEX_DEDUP=0`: disable 128-bit content deduplication across `m_textures`.
+  - `PS2X_HW_ARENA_TRIM=0`: disable 85%/80% gradual arena/bindless trim.
+  - `PS2X_HW_ARENA_STATS=1`: log `[world-arena]` metrics every 5 s (`arenaDraws`, `indirectBatches`, `indirectCalls`,
+    `indirectSubs`, `fallback(tr,rt,mesh,idx,tex,cap)`, `chunksResident`, `vb%`, `ib%`, `bindless`, `texDedupHits`).
+
+### GPU-Driven Milestone 3: Two-Pass Reversed-Z Hi-Z Occlusion & Multi-Draw Indirect (2026-11-29)
+
+Follows `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` (commits `1d1283b`, `941513b`):
+
+- **Depth-SRV & MSAA compute readback (`rhi_d3d12.cpp`, `rhi_vulkan.cpp`, `gs_hw.cpp` `makeTarget`):**
+  - Updated `roTexReadable` to allow full-resource (`mip == ~0u`) SRVs on MSAA textures so `D32F` depth targets tagged
+    `UsageDepth | UsageSampled` when `m_gpuWorldReady` feed Hi-Z generation without extra depth resolve passes.
+- **Reversed-Z Hi-Z Pyramid (`src/render/shaders/hiz_downsample.hlsl`, `calcMipLevels`):**
+  - `cs_hiz_mip0` / `cs_hiz_mip0_msaa` project `D32F` scene depth (`0.0f` far clear, `GreaterEqual`) into `R32F` mip 0
+    (`[[vk::image_format("r32f")]]` under `VCS_SPIRV`), taking the conservative `min` across MSAA samples.
+  - `cs_hiz_downsample` performs `min4` across `2x2` blocks plus odd-width/odd-height edge folding (`dims.xy & 1u`) down
+    to `1x1` (`m_hizTex`). Verified on an odd `15x11` pyramid in `checkHiZPipeline`.
+- **Two-Pass GPU Frustum + Hi-Z Culling (`src/render/shaders/gpu_cull.hlsl`, `world_gpu_types.h`):**
+  - `evalChunkScreenBounds()` evaluates all 8 AABB corners of `GpuChunkMeta` through `nativePosition()` (`nat[0..3]`,
+    `nat[11..14]`, `nat31`), rejects off-frustum chunks in homogeneous space, guards near-plane straddling chunks
+    (`touchesNear`), and computes tight screen UV bounds + `zNear` without CPU matrix work (`RwCameraFrustumTestSphere`
+    / RenderWare 3.7 Vol. I Ch. 5 equivalent on GPU).
+  - Persistent per-resident-chunk visibility slots (`ArenaMesh::visSlot` managed by `m_visAlloc` + `m_visHistoryBuf`,
+    initialized to `1u` on `ingestWorldMesh`, reclaimed 3 frames after `MeshDelete`):
+    - **Pass 1 (`cs_cull_pass1`)**: emits previously visible (`visHistory != 0`), near-straddling, or initial chunks as
+      20-byte `GpuDrawIndexedArgs` (`startInstance = outSlot`) and `gVisibleChunkIds[outSlot] = chunkId`, pushing
+      previously occluded in-frustum candidates into `gRetryList`.
+    - **Pass 2 (`cs_cull_pass2`)** & **`cs_update_vis`**: after `drawIndexedIndirectCount` executes Pass 1 buckets and
+      `buildHiZPyramid` updates `m_hizTex`, re-tests `gRetryList` against Frame N Hi-Z for instant zero-pop-in disocclusion
+      recovery, updates `gVisHistory` directly via `RWStructuredBuffer`, and executes surviving Pass 2 buckets.
+    - Subsequent contiguous `VcsWorld` runs on the same frame depth buffer run single-pass against fresh `m_hizTex`
+      (`singlePassHiZ = 1`), preserving exact command ordering around `VcsLit` props and `gs` RT effects.
+- **`RhiExecutor` indirect batching & debug freeze (`gs_hw.cpp`, `gs_hw.h`, `main.cpp`):**
+  - `tryExecuteIndirectWorldRun()` collapses contiguous `>= 4`-draw `VcsWorld` runs sharing `(colorTarget, depthTarget,
+    scissor)` into `<= 8` PSO buckets executed via `drawIndexedIndirectCount` (`ExecuteIndirect` /
+    `vkCmdDrawIndexedIndirectCount`), falling back seamlessly on transient/RT/log/marker draws or `> 8` buckets.
+  - `hiz freeze|unfreeze|toggle` (`ps2control` command via `gsHwSetHiZFreeze`, or `PS2X_HIZ_FREEZE=1`) freezes both
+    `m_visHistoryBuf` and a per-`visSlot` camera snapshot (`m_frozenConstBuf`) in compute while drawing survivors with
+    live camera constants in `vs_world_arena` so occluded blocks behind walls stay visible as holes when sidestepping.
+- **Environment variables & controls (M3):**
+  - `PS2X_HW_INDIRECT=0`: disable M3 compute Hi-Z & `drawIndexedIndirectCount` batching (restores M2 per-draw `executeArenaNativeDraw`).
+  - `PS2X_GPU_CULL=0`: keep multi-draw indirect bucket submission active with compute frustum/bypass mode (`enableHiZ=0`).
+  - `PS2X_HIZ_FREEZE=1` / control command `hiz freeze|unfreeze|toggle`: freeze/inspect Hi-Z occlusion + frustum cull state.
+
+### FSR 3.1 and 4.1 (2026-12-24)
+
+F2 > Graphics > Upscaler: Off, FSR 1, **FSR 3.1**, **FSR 4.1**. The last two are AMD's own libraries (FidelityFX SDK 2.4.0,
+MIT; `third_party/fidelityfx/README.md`), called through `rhi::Device::temporalUpscale` (`src/rhi/fsr.cpp`) on Vulkan and
+D3D12 on Windows, and on Vulkan on x86-64 Linux (below). They need more than a picture: the frames before it, a sub-pixel jitter, a depth buffer and, for every
+pixel, where it was a frame ago. The game knows none of that; `gs_hw.cpp` (`temporal...`) and `gs_temporal.h` make it:
+
+- **Jitter:** a Halton offset added to the picture's 3D in `gs_draw.hlsl` (`jitter`), not to what covers the screen or copies
+  a target. A draw that reads a render target *with a depth test* is 3D: the reflection on car paint. Left unjittered it
+  passed its GEQUAL test in some frames and not in others, and the paint flickered.
+- **Camera:** every native draw carries its window matrix, so for a mesh that stands still `prev * inverse(cur)` takes this
+  frame's window to the last one's. The answer most of up to 48 world meshes agree on is the camera's.
+- **Vectors** (`motion.hlsl`): first the whole picture through the depth buffer and the camera's move, then over it what
+  moved by itself: meshes on the GPU (found again by content), models skinned on the CPU (by their texture coordinates) and
+  the triangles the emulated VU1 still draws, car paint (by texture, count and S/Q, T/Q; the depth gives back the distance).
+- **When:** the vectors and FSR's depth are made just before the game clears its depth for the screen effects (a rectangle
+  with the colour masked, after the 3D); the picture is enlarged at the frame's end, the HUD stays a layer over it.
+- **Depth:** the game's is `a + b / distance`, a > 0, which no near / far pair stands for: converted to an R32F one.
+- No MSAA with it (the vectors need one sample). A cut, a teleport or a size change resets the history.
+- What has no vectors of its own: particles, shadows and other draws without depth (they get those of what is behind them),
+  distant decorative peds and cars (the camera's), models cut by the picture's edge while the VU1 draws them.
+
+- **Linux (2026-12-26):** AMD ships only a Windows DLL. `src/rhi/pe_loader.cpp` maps `amd_fidelityfx_upscaler_vk.dll` into the
+  process, binds its ~110 imports to host functions and gives each call a Windows thread block through GS;
+  `src/rhi/vulkan/fsr_vulkan.cpp` hands it Vulkan. What it needed beyond that: descriptor pools capped at 32 sets, the
+  second memory type of a resizable-BAR card hidden, and for 4.1 on RX 6000 / 7000 a LUID and the card's family through
+  `gdi32.dll`'s `D3DKMT` calls (read from the amdgpu driver; without them only 3.1 is offered). An exception or abort in the
+  DLL leaves the call and turns the upscaler off. The library destroys the views of an upscale three upscales later: a second one in
+  the same frame waits for the first (`temporalUpscale` in `rhi_vulkan.cpp`, Windows too). RX 7700 XT, RADV 26.3.3: versions 4.1.2, 3.1.6, 2.3.4; `fsr_check.py`
+  passes with both; 4.1's first use compiles its shaders (2.6 s, once). With Vulkan validation what remains are messages
+  about AMD's own shaders (three components written to a four-component image, `OpImageWrite-08795`; image format
+  warnings). Not checked: other cards and drivers (NVK, ANV, NVIDIA's), 4.1 on RX 9000.
+- **Quality modes** (`display.upscale_quality`): AMD's five, by their names and ratios, 1.0, 1.5, 1.7, 2.0 and 3.0 each way; the
+  native frame is the window's picture over the ratio (rounded down as AMD's library does), from any Internal resolution.
+  Until 2026-12-24 (the player's report) there were none: choosing FSR alone left Render resolution at 100 %, which is
+  Native AA, the slowest of all - 59.5 fps without it, 35.5 with 4.1 (3840x2160). `Ultra Quality` is not one of AMD's modes.
+- **The model of 4.1** is the library's choice, by the card: INT8 on RX 6000 / 7000, FP8 on RX 9000 (a lighter INT8 on some
+  Ryzen graphics); AMD's API has no call to choose it and reports one 4.1 version per card. FP8 needs 8-bit floats in
+  shaders (`VK_EXT_shader_float8`), which the RX 7700 XT's driver 26.12.1 does not offer.
+
+`python tools/fsr_check.py` (needs numpy) drives a car and warps the frame before by the vectors: the pictures must agree best
+with the vectors as they are, against none, 0.5, 0.8, 1.2 and 1.5 times as long. 2026-12-24: 20 of 20 pairs with FSR 3.1 on
+Vulkan, 19 of 20 with 4.1 on D3D12; 38 of 39 with 4.1 in Performance mode on Vulkan.
+
+At the police station with a full street, 4K window, cap 100 fps, RX 7700 XT / Ryzen 7 5800X (`PS2X_FRAME_STATS=0`; with it on
+the test's own read-back puts the CPU and the GPU in series):
+
+| Render resolution | Upscaler | Vulkan | D3D12 |
+|---|---|---|---|
+| 100 % | Off | 70 fps | - |
+| 67 % | Off, FSR 1 | 100 (the cap) | 100 (Off) |
+| 67 % | FSR 3.1 | 99 | 100 |
+| 67 % | FSR 4.1 | 71 | 71 |
+| 50 % | FSR 3.1 | 100 | - |
+| 50 % | FSR 4.1 | 81 | - |
+
+On the GPU FSR 3.1 takes 2.6 ms and 4.1 9.2 ms a frame there; making the vectors 0.2 ms on the GPU and 1.5 to 4 ms on the
+render thread, more with a fuller street.
+
+By quality mode (the same place, Vulkan, no MSAA, the game's highest cap of 100 fps; GPU milliseconds of the whole frame / of FSR):
+
+| 3840x2160 | Drawn at | FSR 3.1 | FSR 4.1 |
+|---|---|---|---|
+| Off | 3840x2160 | 72 fps, 13.9 | |
+| Native AA | 3840x2160 | 49 fps, 17.8 / 3.6 | 43 fps, 22.9 / 8.8 |
+| Quality | 2560x1440 | 98 fps, 7.1 / 2.1 | 71 fps, 13.9 / 8.8 |
+| Balanced | 2258x1270 | 100 fps, 6.6 / 1.9 | 76 fps, 13.2 / 8.8 |
+| Performance | 1920x1080 | 100 fps, 6.5 / 1.9 | 81 fps, 12.3 / 8.9 |
+| Ultra Performance | 1280x720 | 100 fps, 5.0 / 1.8 | 90 fps, - / 8.8 |
+
+(That table was not guarded against other programs on the card. Off has no fixed value there, 60 to 72 fps with the street's
+traffic: the 59.5 -> 35.5 above is another run than this 72 -> 43, about 40 % less in both.)
+
+**A depth buffer of the full-size picture stayed alive** until 2026-12-24 (the player's suspicion that the internal resolution was
+not really lower): the picture was drawn small, but the depth buffer from before the switch, 3840 wide and with the player's MSAA
+2x, was kept, and `depthFill` clears every buffer at the game's Z address, so it was filled each frame. With MSAA 2x a frame at
+3840x1620 with 4.1 Quality took 13.85 ms of GPU, 10.82 since the switch drops them (10.82 with MSAA 1x too). `upscale status` counts such
+buffers; `fsr_check.py` now switches FSR on in the game, with MSAA 2x, and wants none.
+
+The project owner's screen, 3840x1620, MSAA 2x with Off, Vulkan, GPU milliseconds of the whole frame / of FSR, after that fix:
+
+| 3840x1620 | Drawn at | FSR 3.1 | FSR 4.1 |
+|---|---|---|---|
+| Off | 3840x1620 | 9.2-9.8 | |
+| Native AA | 3840x1620 | | 16.0 / 6.6 |
+| Quality | 2560x1080 | 7.7 / 1.8 | 11.2 / 6.7 |
+| Balanced | 2258x952 | | 10.6 / 6.8 |
+| Performance | 1920x810 | 5.8 / 1.6 | 10.0 / 6.7 |
+| Ultra Performance | 1280x540 | | 9.3 / 7.0 |
+
+The game's picture is cheap: Quality saves about 5 ms of it, and 4.1 costs 6.7 at this output size whatever the mode. In frames per
+second this place cannot tell the modes apart: once the street has filled the game thread is the limit, 83-86 fps with Off and
+76-78 with either FSR (the vectors, 4 to 5 ms on the render thread, slow the game thread by up to 1 ms).
+
+**4.1 is slower on Vulkan than on D3D12**, in AMD's library or driver: FSR alone, without the game (`VCS_SELFTEST=1
+VCS_SELFTEST_FSR_BENCH=1`, sharpening off, the card at 2.45 GHz):
+
+| | FSR 3.1 Vulkan / D3D12 | FSR 4.1 Vulkan / D3D12 |
+|---|---|---|
+| 1280x720 -> 2560x1440 | 0.8 / 1.1 ms | 4.3 / 2.8 ms |
+| 1920x1080 -> 3840x2160 | 1.5 / 1.8 | 9.1 / 5.9 |
+| 2560x1080 -> 3840x1620 | 1.4 / 1.6 | 7.0 / 4.7 |
+
+D3D12's fits AMD's table (2.05 ms on an RX 7800 XT at 2560x1440). On Vulkan the library hands the driver its INT8 shaders with
+packed dot products (looked at on this card). Forcing 32 or 64 wide waves, leaving out cooperative matrices and adding
+`VK_KHR_compute_shader_derivatives` (which those shaders declare: now enabled) changed nothing. The debug-view flag, on by mistake
+until 2026-12-24, was not it either.
+
+On the drive (`bench_avenue.py`, 4K, 67 %, one round, Vulkan): FSR 1 8.74 ms a frame (114 fps), FSR 3.1 9.18 ms (109 fps); p99
+13.9 and 14.9 ms. With the upscaler off, the reference scenes are the same as before the change (Vulkan). Seen clean with 3.1 and
+4.1 while driving by day and by night on both APIs; sparks look slightly bent (no vectors). Not compiled on Linux yet.
+
 ## Verification
 
 - Every stage: the stage 0 capture diff over the reference scenes; perf CSV

@@ -1,4 +1,5 @@
 #include "runtime/ps2_vu1.h"
+#include "runtime/ps2_vu1_compiled.h" // [gta-recomp][sa] g_vuMinMaxRaw, vu1fast::{maxBits,minBits}
 #include "ps2_vu1_detail.h"
 
 #include <cmath>
@@ -100,6 +101,13 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x13: // MAXbc
     {
         float bc = broadcast(vt, op & 3);
+        if (g_vuMinMaxRaw) // [gta-recomp][sa]
+        {
+            for (int c = 0; c < 4; c++)
+                result[c] = vu1fast::maxBits(m_state.vf[fs][c], m_state.vf[ft][op & 3]);
+            applyDest(vd, result, dest);
+            return;
+        }
         for (int c = 0; c < 4; c++)
             result[c] = (vs[c] > bc) ? vs[c] : bc;
         applyDest(vd, result, dest);
@@ -111,6 +119,13 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x17: // MINIbc
     {
         float bc = broadcast(vt, op & 3);
+        if (g_vuMinMaxRaw) // [gta-recomp][sa]
+        {
+            for (int c = 0; c < 4; c++)
+                result[c] = vu1fast::minBits(m_state.vf[fs][c], m_state.vf[ft][op & 3]);
+            applyDest(vd, result, dest);
+            return;
+        }
         for (int c = 0; c < 4; c++)
             result[c] = (vs[c] < bc) ? vs[c] : bc;
         applyDest(vd, result, dest);
@@ -134,7 +149,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1D: // MAXi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > i) ? vs[c] : i;
+            result[c] = g_vuMinMaxRaw ? vu1fast::maxBits(m_state.vf[fs][c], m_state.i) : ((vs[c] > i) ? vs[c] : i); // [gta-recomp][sa]
         applyDest(vd, result, dest);
         return;
     case 0x1E: // MULi
@@ -144,7 +159,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1F: // MINIi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < i) ? vs[c] : i;
+            result[c] = g_vuMinMaxRaw ? vu1fast::minBits(m_state.vf[fs][c], m_state.i) : ((vs[c] < i) ? vs[c] : i); // [gta-recomp][sa]
         applyDest(vd, result, dest);
         return;
     case 0x20: // ADDq
@@ -204,7 +219,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2B: // MAX
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
+            result[c] = g_vuMinMaxRaw ? vu1fast::maxBits(m_state.vf[fs][c], m_state.vf[ft][c]) : ((vs[c] > vt[c]) ? vs[c] : vt[c]); // [gta-recomp][sa]
         applyDest(vd, result, dest);
         return;
     case 0x2C: // SUB
@@ -226,7 +241,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2F: // MINI
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
+            result[c] = g_vuMinMaxRaw ? vu1fast::minBits(m_state.vf[fs][c], m_state.vf[ft][c]) : ((vs[c] < vt[c]) ? vs[c] : vt[c]); // [gta-recomp][sa]
         applyDest(vd, result, dest);
         return;
 
@@ -700,8 +715,16 @@ bool VU1Interpreter::execUpperFast(uint32_t instr)
         case Add: result[c] = fastPlainResult(a + b); break;
         case Sub: result[c] = fastPlainResult(a - b); break;
         case Mul: result[c] = fastPlainResult(a * b); break;
-        case Max: result[c] = (a > b) ? a : b; break;
-        case Mini: result[c] = (a < b) ? a : b; break;
+        case Max:
+            result[c] = g_vuMinMaxRaw // [gta-recomp][sa] raw bits (vu1fast::maxBits)
+                            ? vu1fast::maxBits(vs[c], source == Lane ? vt[c] : source == Broadcast ? vt[bc] : m_state.i)
+                            : ((a > b) ? a : b);
+            break;
+        case Mini:
+            result[c] = g_vuMinMaxRaw
+                            ? vu1fast::minBits(vs[c], source == Lane ? vt[c] : source == Broadcast ? vt[bc] : m_state.i)
+                            : ((a < b) ? a : b);
+            break;
         case Madd:
         {
             const float acc = fastOperand(m_state.acc[c]);

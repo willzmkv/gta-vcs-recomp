@@ -1,6 +1,7 @@
 // The RSL submission trace - see debug/rsl_trace.h.
 #include "debug/rsl_trace.h"
 
+#include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 
 #include <algorithm>
@@ -15,10 +16,8 @@ namespace vcs::rsltrace
 {
     namespace
     {
-        // the packet buffer object (game-internals.md 6i): +0x14 the half in use (two of 0xE6670 bytes from +0x20),
-        // +0x18 the DMA cursor growing up from the half's start, +0x1C a data pointer growing down from its end
-        constexpr uint32_t kBuffer = 0x520F90u, kHalf = 0xE6670u;
-        constexpr uint32_t kRamMask = PS2_RAM_MASK;
+        // the packet buffer object (game-internals.md 6i)
+        constexpr uint32_t kBuffer = 0x520F90u;
 
         // Functions that move the cursor (found by scanning the code for the object at 0x520F90 and its +0x18 field),
         // plus the sector draw and walk (they call emitters; game-internals.md 6b).
@@ -43,24 +42,15 @@ namespace vcs::rsltrace
         bool g_frameOpen = false;
         auto g_lastReport = std::chrono::steady_clock::now();
 
-        uint32_t word(const uint8_t *rdram, uint32_t address)
-        {
-            uint32_t v;
-            std::memcpy(&v, rdram + (address & kRamMask), 4);
-            return v;
-        }
-
         // the half's bytes in use, both ends (FUN_00476770)
         uint32_t used(const uint8_t *rdram)
         {
-            const uint32_t start = kBuffer + word(rdram, kBuffer + 0x14u) * kHalf + 0x20u;
-            const uint32_t up = word(rdram, kBuffer + 0x18u) - (start - 0x10u), down = start + kHalf - word(rdram, kBuffer + 0x1Cu);
-            return (up & ~15u) + down;
+            return vcs::memory::packetUsedRaw(rdram, kBuffer);
         }
 
         uint64_t delta(uint32_t from, uint32_t to)
         {
-            return to >= from && to - from <= kHalf ? to - from : 0u;
+            return to >= from && to - from <= vcs::memory::packetHalfBytes(kBuffer) ? to - from : 0u;
         }
 
         void note(const uint8_t *rdram, int index)
@@ -69,7 +59,7 @@ namespace vcs::rsltrace
             if (!g_frameOpen)
             {
                 g_frameOpen = true;
-                g_restBytes += u <= kHalf ? u : 0u;
+                g_restBytes += u <= vcs::memory::packetHalfBytes(kBuffer) ? u : 0u;
             }
             else if (g_last >= 0)
                 g_fns[g_last].bytes += delta(g_lastUsed, u);
@@ -134,7 +124,7 @@ namespace vcs::rsltrace
         {
             note(rdram, -1); // the last hooked function's tail
             const uint32_t u = used(rdram);
-            g_frameBytes += u <= kHalf ? u : 0u;
+            g_frameBytes += u <= vcs::memory::packetHalfBytes(kBuffer) ? u : 0u;
             ++g_frames;
         }
         g_frameOpen = false;

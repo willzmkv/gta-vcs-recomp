@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_gpu.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_hw.h"            // [gta-recomp] the upload source handed to the GS stage
+#include "runtime/gs/gs_upload_cache.h"  // [gta-recomp] SPSC upload & native mesh byte cache
 #include "runtime/ps2_render_worker.h"   // [gta-recomp] the GS stage
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -180,6 +181,38 @@ namespace
         kGsRegister = 4,
     };
     GS *g_stageGs = nullptr;
+    thread_local const uint8_t *t_cachedImageData = nullptr;
+    thread_local uint32_t t_cachedImageBytes = 0u;
+
+    inline uint64_t nativeCacheKey(const GSNativeDraw &d)
+    {
+        return ps2_upload_cache::mix64(d.meshKey, uint64_t(d.kind) ^ (uint64_t(d.vertexStride) << 8));
+    }
+
+    // [gta-recomp][sa] Hold GS::m_stateMutex across up to gsHoldRecords() consecutive GS-stage records instead of
+    // acquiring/releasing per kick; released when idle, on yield every N records, and before runOnGsStage callbacks.
+    // PS2X_GS_HOLD=<n> (default 32); 0 or 1 = lock/unlock per record as before.
+    uint32_t gsHoldRecords()
+    {
+        static const uint32_t n = [] {
+            const char *e = std::getenv("PS2X_GS_HOLD");
+            const long v = e && *e ? std::strtol(e, nullptr, 10) : 32;
+            return static_cast<uint32_t>(v < 0 ? 0 : v > 4096 ? 4096 : v);
+        }();
+        return n;
+    }
+    bool g_stageHeld = false;
+    uint32_t g_stageHeldRun = 0;
+
+    void gsStagePause()
+    {
+        if (g_stageHeld)
+        {
+            g_stageHeld = false;
+            if (g_stageGs)
+                g_stageGs->unlockStateForStage();
+        }
+    }
 
     void gsStageHandler(const ps2_render_worker::GsCommand &c, const uint8_t *payload)
     {
@@ -188,6 +221,21 @@ namespace
         if (c.uploadBytes)
             gsHwSetUploadSource(c.uploadAddress, c.uploadBytes);
         GS &gs = *g_stageGs;
+        if (gsHoldRecords() > 1u)
+        {
+            if (!g_stageHeld)
+            {
+                gs.lockStateForStage();
+                g_stageHeld = true;
+                g_stageHeldRun = 0;
+            }
+            else if (++g_stageHeldRun >= gsHoldRecords())
+            {
+                gs.unlockStateForStage(); // allow waiters a turn every N records
+                gs.lockStateForStage();
+                g_stageHeldRun = 0;
+            }
+        }
         switch (c.type)
         {
         case kGsGif:
@@ -197,14 +245,87 @@ namespace
             if (!gs.submitPackedKick(payload, c.bytes))
                 gs.processGIFPacket(payload, c.bytes);
             break;
+        case ps2_upload_cache::kCmdGifCachedPacket:
+        {
+            const uint32_t sizeBytes = static_cast<uint32_t>(c.a);
+            const uint64_t key = ps2_upload_cache::mix64(c.b, 0xB22DF002ull);
+            auto &rc = ps2_upload_cache::receiverCache();
+            const uint32_t slot = rc.findGif(key, sizeBytes);
+            ps2_upload_cache::ActiveGifSlotScope scope(slot);
+            gs.processGIFPacket(rc.gifSlots[slot].bytes.data(), sizeBytes);
+            break;
+        }
+        case ps2_upload_cache::kCmdGifStorePacket:
+        {
+            const uint64_t key = ps2_upload_cache::mix64(c.b, 0xB22DF002ull);
+            auto &rc = ps2_upload_cache::receiverCache();
+            const uint32_t slot = rc.insertGif(key, c.bytes, payload, false, 0ull);
+            ps2_upload_cache::ActiveGifSlotScope scope(slot);
+            gs.processGIFPacket(rc.gifSlots[slot].bytes.data(), c.bytes);
+            break;
+        }
+        case ps2_upload_cache::kCmdGifCachedImage:
+        {
+            const uint32_t sizeBytes = static_cast<uint32_t>(c.a & 0x7FFFull) * 16u;
+            const uint64_t key = ps2_upload_cache::mix64(c.b, 0xA11CE001ull);
+            auto &rc = ps2_upload_cache::receiverCache();
+            const uint32_t slot = rc.findGif(key, sizeBytes);
+            ps2_upload_cache::ActiveGifSlotScope scope(slot);
+            uint8_t hdr[16]{};
+            std::memcpy(hdr, &c.a, 8u);
+            t_cachedImageData = rc.gifSlots[slot].bytes.data();
+            t_cachedImageBytes = sizeBytes;
+            gs.processGIFPacket(hdr, 16u);
+            t_cachedImageData = nullptr;
+            t_cachedImageBytes = 0u;
+            break;
+        }
+        case ps2_upload_cache::kCmdGifStoreImage:
+        {
+            const uint64_t key = ps2_upload_cache::mix64(c.b, 0xA11CE001ull);
+            auto &rc = ps2_upload_cache::receiverCache();
+            const uint32_t slot = rc.insertGif(key, c.bytes, payload, true, c.b);
+            ps2_upload_cache::ActiveGifSlotScope scope(slot);
+            uint8_t hdr[16]{};
+            std::memcpy(hdr, &c.a, 8u);
+            t_cachedImageData = rc.gifSlots[slot].bytes.data();
+            t_cachedImageBytes = c.bytes;
+            gs.processGIFPacket(hdr, 16u);
+            t_cachedImageData = nullptr;
+            t_cachedImageBytes = 0u;
+            break;
+        }
         case kGsNative:
+        case ps2_upload_cache::kCmdNativeCached:
+        case ps2_upload_cache::kCmdNativeStore:
         {
             // [gta-recomp] a: bit 0 the vertices follow the draw, bit 1 the instances follow them (GS::submitNative)
             GSNativeDraw draw;
             std::memcpy(&draw, payload, sizeof(draw));
             const uint32_t vertexBytes = (c.a & 1u) ? draw.vertexCount * draw.vertexStride : 0u;
-            draw.vertices = (c.a & 1u) ? payload + sizeof(GSNativeDraw) : nullptr;
-            draw.instances = (c.a & 2u) ? reinterpret_cast<const float *>(payload + sizeof(GSNativeDraw) + vertexBytes) : nullptr;
+            uint32_t activeNatSlot = UINT32_MAX;
+            if (c.type == ps2_upload_cache::kCmdNativeStore)
+            {
+                auto &rc = ps2_upload_cache::receiverCache();
+                const uint32_t slot = rc.insertNative(nativeCacheKey(draw), vertexBytes, payload + sizeof(GSNativeDraw));
+                draw.vertices = rc.nativeSlots[slot].bytes.data();
+                draw.instances = (c.a & 2u) ? reinterpret_cast<const float *>(payload + sizeof(GSNativeDraw) + vertexBytes) : nullptr;
+                activeNatSlot = slot;
+            }
+            else if (c.type == ps2_upload_cache::kCmdNativeCached)
+            {
+                auto &rc = ps2_upload_cache::receiverCache();
+                const uint32_t slot = rc.findNative(nativeCacheKey(draw), vertexBytes);
+                draw.vertices = rc.nativeSlots[slot].bytes.data();
+                draw.instances = (c.a & 2u) ? reinterpret_cast<const float *>(payload + sizeof(GSNativeDraw)) : nullptr;
+                activeNatSlot = slot;
+            }
+            else
+            {
+                draw.vertices = (c.a & 1u) ? payload + sizeof(GSNativeDraw) : nullptr;
+                draw.instances = (c.a & 2u) ? reinterpret_cast<const float *>(payload + sizeof(GSNativeDraw) + vertexBytes) : nullptr;
+            }
+            ps2_upload_cache::ActiveNativeSlotScope scope(activeNatSlot);
             gs.submitNative(c.b, draw);
             break;
         }
@@ -256,6 +377,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
 {
     g_stageGs = this; // [gta-recomp] the GS stage runs its commands on this GS
     ps2_render_worker::setGsHandler(&gsStageHandler);
+    ps2_render_worker::setGsPauseHandler(&gsStagePause); // [gta-recomp][sa] (gsHoldRecords)
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
@@ -902,9 +1024,15 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             if ((nloop * nreg) & 1)
                 offset += 8;
         }
-        else if (flg == GIF_FMT_IMAGE)
+        if (flg == GIF_FMT_IMAGE)
         {
             uint32_t imageBytes = nloop * 16;
+            if (t_cachedImageData && t_cachedImageBytes == imageBytes && sizeBytes == 16u)
+            {
+                processImageData(t_cachedImageData, imageBytes);
+                offset = sizeBytes;
+                continue;
+            }
             if (offset + imageBytes > sizeBytes)
                 imageBytes = sizeBytes - offset;
             processImageData(data + offset, imageBytes);
@@ -1080,8 +1208,9 @@ bool GS::submitPackedKick(const uint8_t *data, uint32_t sizeBytes) // [gta-recom
     // send PRIM with their state in an earlier packet - drawn with the current PRIM; the vertices already in the queue
     // (a strip / fan the earlier packet began) go first, without a kick of their own, as the front end has them.
     else if (flg == GIF_FMT_PACKED && nreg == 1u && (regs & 0xFu) == 0xEu && nloop >= 1u && sizeBytes == 16u + nloop * 16u &&
-             (((loadLE64(data + 24u + leadStates(data, nloop) * 16u) & 0xFFu) == GS_REG_PRIM &&
-               nloop >= leadStates(data, nloop) + 2u && isTriangles(loadLE64(data + 16u + leadStates(data, nloop) * 16u) & 0x7FFu) &&
+             // (the lead can be the whole packet - state writes only: PRIM is read only when entries follow the lead)
+             ((nloop >= leadStates(data, nloop) + 2u &&
+               (loadLE64(data + 24u + leadStates(data, nloop) * 16u) & 0xFFu) == GS_REG_PRIM && isTriangles(loadLE64(data + 16u + leadStates(data, nloop) * 16u) & 0x7FFu) &&
                verticesOnly(data, nloop, leadStates(data, nloop) + 1u)) ||
               (continuedRuns() && isVertexWrite(static_cast<uint32_t>(loadLE64(data + 24) & 0xFFu)) &&
                isTriangles(static_cast<uint64_t>(m_prim.type)))))
@@ -2183,6 +2312,32 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
 
+bool GS::hasCachedNative(const GSNativeDraw &draw) const
+{
+    static const bool lazy = [] {
+        const char *e = std::getenv("PS2X_HW_LAZY_MESH");
+        const char *v = std::getenv("VCS_HLE_LAZY_MESH");
+        return !(e && e[0] == '0') && !(v && v[0] == '0');
+    }();
+    if (!lazy || draw.transient || draw.meshKey == 0ull || !draw.vertexCount || !draw.vertexStride)
+        return false;
+    const uint64_t vertexBytes64 = uint64_t(draw.vertexCount) * draw.vertexStride;
+    if (vertexBytes64 > ps2_upload_cache::kMaxCachedBytes)
+        return false;
+    const uint32_t vertexBytes = static_cast<uint32_t>(vertexBytes64);
+    if (ps2_render_worker::gsStage())
+    {
+        if (!m_backend || m_gpuOnly || m_gpu || !ps2_upload_cache::nativeCacheEnabled())
+            return false;
+        if (!m_backend->AcceptsNative(draw))
+            return false;
+        uint32_t slot = 0;
+        return ps2_upload_cache::senderCache().findNative(nativeCacheKey(draw), vertexBytes, slot);
+    }
+    std::lock_guard<ps2x::RecursiveMutex> lock(m_stateMutex);
+    return m_backend && !m_gpuOnly && m_backend->AcceptsNative(draw) && m_backend->HasCachedMesh(draw.meshKey);
+}
+
 bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
 {
     if (ps2_render_worker::gsStage()) // [gta-recomp] PRIM written either way, as below
@@ -2195,21 +2350,80 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
                 writeRegister(GS_REG_PRIM, prim);
             return false;
         }
-        const uint32_t vertexBytes = draw.vertices ? draw.vertexCount * draw.vertexStride : 0u;
-        if (draw.instanceCount && draw.instances)
+        const uint64_t vertexBytes64 = uint64_t(draw.vertexCount) * draw.vertexStride;
+        const uint32_t vertexBytes = vertexBytes64 <= UINT32_MAX ? static_cast<uint32_t>(vertexBytes64) : 0u;
+        const bool canCacheNative = !draw.transient && draw.meshKey != 0ull && vertexBytes > 0u &&
+                                    vertexBytes <= ps2_upload_cache::kMaxCachedBytes && !m_gpu &&
+                                    ps2_upload_cache::nativeCacheEnabled();
+        if (canCacheNative)
+        {
+            auto &sc = ps2_upload_cache::senderCache();
+            const uint64_t key = nativeCacheKey(draw);
+            uint32_t slot = 0;
+            if (sc.findNative(key, vertexBytes, slot))
+            {
+                if (draw.instanceCount && draw.instances)
+                {
+                    const uint32_t instanceBytes = draw.instanceBytes();
+                    if (toGsStage(ps2_upload_cache::kCmdNativeCached, &draw, sizeof(GSNativeDraw), 3u, prim, draw.instances,
+                                  instanceBytes))
+                    {
+                        ++sc.statNatHit;
+                        return true;
+                    }
+                }
+                else if (toGsStage(ps2_upload_cache::kCmdNativeCached, &draw, sizeof(GSNativeDraw), 1u, prim))
+                {
+                    ++sc.statNatHit;
+                    return true;
+                }
+            }
+            else if (draw.vertices)
+            {
+                if (draw.instanceCount && draw.instances)
+                {
+                    const uint32_t instanceBytes = draw.instanceBytes();
+                    static thread_local std::vector<uint8_t> data;
+                    data.resize(size_t(vertexBytes) + instanceBytes);
+                    std::memcpy(data.data(), draw.vertices, vertexBytes);
+                    std::memcpy(data.data() + vertexBytes, draw.instances, instanceBytes);
+                    if (toGsStage(ps2_upload_cache::kCmdNativeStore, &draw, sizeof(GSNativeDraw), 3u, prim, data.data(),
+                                  vertexBytes + instanceBytes))
+                    {
+                        sc.insertNative(key, vertexBytes);
+                        ++sc.statNatMiss;
+                        return true;
+                    }
+                }
+                else if (toGsStage(ps2_upload_cache::kCmdNativeStore, &draw, sizeof(GSNativeDraw), 1u, prim, draw.vertices, vertexBytes))
+                {
+                    sc.insertNative(key, vertexBytes);
+                    ++sc.statNatMiss;
+                    return true;
+                }
+            }
+        }
+        else if (vertexBytes > 0u)
+            ++ps2_upload_cache::senderCache().statNatSkip;
+        const uint32_t copyVertexBytes = draw.vertices ? vertexBytes : 0u;
+        if (!draw.vertices && !draw.transient)
+        {
+            ps2_render_worker::gsDrain();
+        }
+        else if (draw.instanceCount && draw.instances)
         {
             // [gta-recomp] an instanced draw: its instances after its vertices, in one payload
-            const uint32_t instanceBytes = draw.instanceCount * GSNativeDraw::kInstanceFloats * 4u;
+            const uint32_t instanceBytes = draw.instanceBytes();
             static thread_local std::vector<uint8_t> data;
-            data.resize(size_t(vertexBytes) + instanceBytes);
-            if (vertexBytes)
-                std::memcpy(data.data(), draw.vertices, vertexBytes);
-            std::memcpy(data.data() + vertexBytes, draw.instances, instanceBytes);
+            data.resize(size_t(copyVertexBytes) + instanceBytes);
+            if (copyVertexBytes)
+                std::memcpy(data.data(), draw.vertices, copyVertexBytes);
+            std::memcpy(data.data() + copyVertexBytes, draw.instances, instanceBytes);
             if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), (draw.vertices ? 1u : 0u) | 2u, prim, data.data(),
-                          vertexBytes + instanceBytes))
+                          copyVertexBytes + instanceBytes))
                 return true;
         }
-        else if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), draw.vertices ? 1u : 0u, prim, draw.vertices, vertexBytes))
+        else if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), draw.vertices ? 1u : 0u, prim, draw.vertices, copyVertexBytes))
             return true;
     }
     std::lock_guard<ps2x::RecursiveMutex> lock(m_stateMutex);
@@ -2244,6 +2458,8 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
     batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
+    batch.state.noMips = gsTex1NoMips(tex1); // [gta-recomp][sa] TEX1 max-mip / MXL/MMIN state for native LOD control
+    batch.state.mipK = gsTex1MipK(tex1);     // [gta-recomp][sa] TEX1 signed fixed-point K bias (/16 texels)
     return batch;
 }
 
@@ -2278,4 +2494,76 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_preferredDisplayDestFbp = ctx.frame.fbp;
         m_hasPreferredDisplaySource = true;
     }
+}
+
+bool ps2GsSendVif1CachedImage(uint64_t imageTag, const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash, bool directHl)
+{
+    (void)directHl;
+    if (!g_stageGs || g_stageGs->gpuRenderer() || !data || sizeBytes == 0u || !ps2_render_worker::gsStage())
+        return false;
+    auto &sc = ps2_upload_cache::senderCache();
+    const uint64_t key = ps2_upload_cache::mix64(dataHash, 0xA11CE001ull);
+    uint32_t slot = 0;
+    const bool hit = sc.findGif(key, sizeBytes, slot);
+    ps2_render_worker::GsCommand c;
+    c.type = hit ? ps2_upload_cache::kCmdGifCachedImage : ps2_upload_cache::kCmdGifStoreImage;
+    c.bytes = hit ? 0u : sizeBytes;
+    c.a = imageTag;
+    c.b = dataHash;
+    c.gifPath = 2u;
+    c.producer = g_path1Producer;
+    gsHwTakeUploadSource(c.uploadAddress, c.uploadBytes);
+    uint8_t *p = ps2_render_worker::gsReserve(c);
+    if (!p)
+    {
+        if (c.uploadBytes)
+            gsHwSetUploadSource(c.uploadAddress, c.uploadBytes);
+        return false;
+    }
+    if (!hit)
+    {
+        std::memcpy(p, data, sizeBytes);
+        sc.insertGif(key, sizeBytes);
+        ++sc.statImgMiss;
+    }
+    else
+        ++sc.statImgHit;
+    ps2_render_worker::gsSend();
+    return true;
+}
+
+bool ps2GsSendDirectPacketCached(uint8_t path, const uint8_t *data, uint32_t sizeBytes, uint64_t packetHash, bool directHl)
+{
+    (void)directHl;
+    if (!g_stageGs || g_stageGs->gpuRenderer() || !data || sizeBytes < 16u || !ps2_render_worker::gsStage())
+        return false;
+    auto &sc = ps2_upload_cache::senderCache();
+    const uint64_t key = ps2_upload_cache::mix64(packetHash, 0xB22DF002ull);
+    uint32_t slot = 0;
+    const bool hit = sc.findGif(key, sizeBytes, slot);
+    ps2_render_worker::GsCommand c;
+    c.type = hit ? ps2_upload_cache::kCmdGifCachedPacket : ps2_upload_cache::kCmdGifStorePacket;
+    c.bytes = hit ? 0u : sizeBytes;
+    c.a = sizeBytes;
+    c.b = packetHash;
+    c.gifPath = path;
+    c.producer = g_path1Producer;
+    gsHwTakeUploadSource(c.uploadAddress, c.uploadBytes);
+    uint8_t *p = ps2_render_worker::gsReserve(c);
+    if (!p)
+    {
+        if (c.uploadBytes)
+            gsHwSetUploadSource(c.uploadAddress, c.uploadBytes);
+        return false;
+    }
+    if (!hit)
+    {
+        std::memcpy(p, data, sizeBytes);
+        sc.insertGif(key, sizeBytes);
+        ++sc.statPktMiss;
+    }
+    else
+        ++sc.statPktHit;
+    ps2_render_worker::gsSend();
+    return true;
 }

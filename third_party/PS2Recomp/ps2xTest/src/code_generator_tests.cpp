@@ -2043,6 +2043,203 @@ void register_code_generator_tests()
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
         });
+
+        // [gta-recomp][sa] Split function table registration coverage
+        tc.Run("generateFunctionRegistrationFiles splits large tables cleanly without empty parts", [](TestCase &t) {
+            auto makeSample = [](uint32_t count) {
+                std::vector<Function> funcs;
+                std::vector<Symbol> symbols;
+                funcs.reserve(count);
+                symbols.reserve(count);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t addr = 0x100000u + i * 0x10u;
+                    Function fn{};
+                    fn.name = "sub_" + std::to_string(i);
+                    fn.start = addr;
+                    fn.end = addr + 0x10u;
+                    fn.isRecompiled = true;
+                    funcs.push_back(fn);
+
+                    Symbol sym{};
+                    sym.name = fn.name;
+                    sym.address = addr;
+                    sym.size = 0x10u;
+                    sym.isFunction = true;
+                    symbols.push_back(sym);
+                }
+                return std::pair{std::move(funcs), std::move(symbols)};
+            };
+
+            const std::map<uint32_t, std::string> stubs;
+            {
+                auto [funcs, symbols] = makeSample(6u);
+                CodeGenerator gen(symbols, {});
+
+                const FunctionRegistrationFiles single = gen.generateFunctionRegistrationFiles(funcs, stubs, 1u);
+                t.Equals(single.parts.size(), static_cast<size_t>(0u), "splitCount=1 should emit single main file");
+                t.IsTrue(single.main.find("g_ps2RecompiledFunctionTable[20]") != std::string::npos,
+                         "single file should keep direct slot assignments");
+
+                const FunctionRegistrationFiles two = gen.generateFunctionRegistrationFiles(funcs, stubs, 2u);
+                t.Equals(two.parts.size(), static_cast<size_t>(2u), "splitCount=2 on 6 entries should emit 2 parts");
+                t.IsTrue(two.main.find("ps2RegisterFunctionsPart00();") != std::string::npos,
+                         "main dispatcher should declare/call part00");
+                t.IsTrue(two.main.find("ps2RegisterFunctionsPart01();") != std::string::npos,
+                         "main dispatcher should declare/call part01");
+                if (two.parts.size() == 2u)
+                {
+                    t.IsTrue(two.parts[0].find("const Entry kEntries[] = {") != std::string::npos,
+                             "part file should emit kEntries table");
+                    t.IsTrue(two.parts[0].find("{0u, sub_0}") != std::string::npos &&
+                                 two.parts[1].find("{20u, sub_5}") != std::string::npos,
+                             "all slots must remain distributed in address order across parts");
+                    size_t totalRows = 0;
+                    for (const std::string &part : two.parts)
+                    {
+                        for (size_t pos = 0; (pos = part.find("}, // 0x", pos)) != std::string::npos; pos += 8)
+                            ++totalRows;
+                    }
+                    t.Equals(totalRows, funcs.size(), "split parts must preserve exact entry count");
+                }
+
+                const FunctionRegistrationFiles clamped = gen.generateFunctionRegistrationFiles(funcs, stubs, 16u);
+                t.IsTrue(!clamped.parts.empty() && clamped.parts.size() <= funcs.size(),
+                         "parts must be non-empty and capped at entry count");
+                for (const std::string &part : clamped.parts)
+                {
+                    t.IsTrue(part.find("kEntries[] = {\n};") == std::string::npos,
+                             "no split part may emit an empty kEntries array");
+                }
+
+                const FunctionRegistrationFiles autoSmall = gen.generateFunctionRegistrationFiles(funcs, stubs, 0u);
+                t.Equals(autoSmall.parts.size(), static_cast<size_t>(0u),
+                         "splitCount=0 on small table below kRegisterPartBytes should stay a single file");
+            }
+
+            {
+                auto [manyFuncs, manySymbols] = makeSample(110u);
+                CodeGenerator genMany(manySymbols, {});
+                const FunctionRegistrationFiles tri = genMany.generateFunctionRegistrationFiles(manyFuncs, stubs, 105u);
+                t.IsTrue(tri.parts.size() > 100u, "split >= 100 should support 3-digit part indices");
+                t.IsTrue(tri.main.find("ps2RegisterFunctionsPart100();") != std::string::npos,
+                         "dispatcher should declare/call part100");
+                for (const std::string &part : tri.parts)
+                {
+                    t.IsTrue(part.find("kEntries[] = {\n};") == std::string::npos,
+                             "no >=100 split part may emit an empty kEntries array");
+                }
+            }
+        });
     
+        tc.Run("JALR does not promote entire function to indirect fallback switch", [](TestCase &t) {
+            Function func;
+            func.name = "jalr_no_fallback";
+            func.start = 0xE000;
+            func.end = 0xE014;
+            func.isRecompiled = true;
+
+            Instruction a0 = makeNop(0xE000);
+            Instruction jalr = makeJalr(0xE004, 25, 31);
+            Instruction delay = makeNop(0xE008);
+            Instruction a3 = makeNop(0xE00C);
+
+            CodeGenerator gen({}, {});
+            std::vector<Instruction> insts = {a0, jalr, delay, a3};
+            CodeGenerator::AnalysisResult ar = gen.collectInternalBranchTargets(func, insts);
+            t.IsTrue(ar.indirectFallbackEntryPoints.empty(),
+                     "JALR must not mark all instructions as indirect fallback targets");
+            t.IsTrue(ar.resumeEntryPoints.contains(0xE00Cu),
+                     "JALR must still keep return resume entry at addr+8");
+        });
+
+        tc.Run("localRegCache caches repeated GPRs and flushes before exit", [](TestCase &t) {
+            Function func;
+            func.name = "cache_bb_test";
+            func.start = 0xE100;
+            func.end = 0xE114;
+            func.isRecompiled = true;
+
+            Instruction add1{};
+            add1.address = 0xE100;
+            add1.opcode = OPCODE_ADDIU;
+            add1.rs = 4;
+            add1.rt = 8;
+            add1.simmediate = 4;
+            Instruction add2 = add1;
+            add2.address = 0xE104;
+            add2.rs = 8;
+            add2.rt = 9;
+            add2.simmediate = 8;
+            Instruction add3 = add1;
+            add3.address = 0xE108;
+            add3.rs = 8;
+            add3.rt = 2;
+            add3.simmediate = 12;
+
+            CodeGenerator gen({}, {});
+            gen.setLocalRegCache(true);
+            std::string generated = gen.generateFunction(func, {add1, add2, add3}, false);
+            t.IsTrue(generated.find("uint64_t _lr8 = GPR_U64(ctx, 8);") != std::string::npos,
+                     "localRegCache should cache multi-use GPR $t0 (r8)");
+            t.IsTrue(generated.find("std::memcpy(&ctx->r[8], &_lr8, sizeof(uint64_t));") != std::string::npos,
+                     "localRegCache should flush dirty cached GPR on block exit");
+
+            // MTC1 + SWC1 touching the same FPR must flush memcpy(&ctx->f[...]) writes cleanly.
+            Instruction mtc1{};
+            mtc1.address = 0xE120;
+            mtc1.opcode = OPCODE_COP1;
+            mtc1.rs = COP1_MT;
+            mtc1.rt = 4;
+            mtc1.rd = 2; // fs = $f2
+            Instruction swc1{};
+            swc1.address = 0xE124;
+            swc1.opcode = OPCODE_SWC1;
+            swc1.rs = 29;
+            swc1.rt = 2;
+            swc1.simmediate = 0;
+            std::string fpuCode = gen.generateFunction(func, {mtc1, swc1}, false);
+            t.IsTrue(fpuCode.find("ctx->f[2] = _lf2;") != std::string::npos,
+                     "localRegCache must mark std::memcpy(&ctx->f[2], ...) writes dirty and flush back to ctx->f[2]");
+        });
+
+        tc.Run("loopCheckpointInterval throttles pure loops while keeping MMIO loops unthrottled", [](TestCase &t) {
+            Function func;
+            func.name = "loop_chk_test";
+            func.start = 0xE200;
+            func.end = 0xE218;
+            func.isRecompiled = true;
+
+            Instruction head = makeNop(0xE200);
+            Instruction body{};
+            body.address = 0xE204;
+            body.opcode = OPCODE_ADDIU;
+            body.rs = 4;
+            body.rt = 4;
+            body.simmediate = 1;
+            Instruction br = makeBranch(0xE208, 0);
+            br.simmediate = static_cast<uint32_t>(static_cast<int16_t>(-2)); // target 0xE204
+            Instruction delay = makeNop(0xE20C);
+
+            CodeGenerator gen({}, {});
+            gen.setLoopCheckpointInterval(32u);
+            std::string pureCode = gen.generateFunction(func, {head, body, br, delay}, false);
+            t.IsTrue(pureCode.find("++_ps2_loop_chk & 0x1Fu") != std::string::npos,
+                     "pure short counted loop should throttle eeCheckpointDue by 32");
+
+            Instruction pollBody = makeNop(0xE204);
+            pollBody.isLoad = true;
+            std::string pollCode = gen.generateFunction(func, {head, pollBody, br, delay}, false);
+            t.IsTrue(pollCode.find("_ps2_loop_chk") == std::string::npos,
+                     "memory spin-poll loop without counter must never be throttled");
+
+            Instruction mmioBody = body;
+            mmioBody.isMmio = true;
+            mmioBody.mmioAddress = 0x10008000u;
+            std::string mmioCode = gen.generateFunction(func, {head, mmioBody, br, delay}, false);
+            t.IsTrue(mmioCode.find("_ps2_loop_chk") == std::string::npos,
+                     "MMIO polling loop must never be throttled");
+        });
+
     });
 }

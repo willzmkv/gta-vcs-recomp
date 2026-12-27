@@ -4,6 +4,7 @@
 
 #include "platform/linux/dbus.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <vector>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -325,5 +327,80 @@ namespace launcher
                 return;
             ::usleep(50 * 1000);
         }
+    }
+
+    bool copyText(const std::string &utf8)
+    {
+        auto pipeInto = [&](const std::vector<std::string> &argv) -> bool {
+            int pfd[2];
+            if (::pipe2(pfd, O_CLOEXEC) != 0)
+                return false;
+            const pid_t pid = ::fork();
+            if (pid == 0)
+            {
+                ::close(pfd[1]);
+                ::dup2(pfd[0], 0);
+                ::close(pfd[0]);
+                const int nul = ::open("/dev/null", O_WRONLY);
+                if (nul >= 0)
+                {
+                    ::dup2(nul, 1);
+                    ::dup2(nul, 2);
+                    ::close(nul);
+                }
+                closeInheritedFdsOnExec();
+                std::vector<char *> args;
+                for (const std::string &a : argv)
+                    args.push_back(const_cast<char *>(a.c_str()));
+                args.push_back(nullptr);
+                ::execvp(args[0], args.data());
+                _exit(127);
+            }
+            ::close(pfd[0]);
+            if (pid < 0)
+            {
+                ::close(pfd[1]);
+                return false;
+            }
+            size_t off = 0;
+            while (off < utf8.size())
+            {
+                const ssize_t w = ::write(pfd[1], utf8.data() + off, utf8.size() - off);
+                if (w <= 0)
+                    break;
+                off += static_cast<size_t>(w);
+            }
+            ::close(pfd[1]);
+            int st = 0;
+            ::waitpid(pid, &st, 0);
+            return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        };
+
+        if (const char *wl = std::getenv("WAYLAND_DISPLAY"); wl && *wl)
+            if (pipeInto({"wl-copy"}))
+                return true;
+        if (pipeInto({"xclip", "-selection", "clipboard"}))
+            return true;
+        return pipeInto({"xsel", "--clipboard", "--input"});
+    }
+
+    std::string systemLanguage()
+    {
+        const char *env = std::getenv("LC_ALL");
+        if (!env || !*env)
+            env = std::getenv("LC_MESSAGES");
+        if (!env || !*env)
+            env = std::getenv("LANG");
+        if (!env || !*env)
+            return "en-US";
+        std::string s = env;
+        if (const size_t dot = s.find('.'); dot != std::string::npos)
+            s.resize(dot);
+        if (const size_t at = s.find('@'); at != std::string::npos)
+            s.resize(at);
+        std::replace(s.begin(), s.end(), '_', '-');
+        if (s.empty() || s == "C" || s == "POSIX")
+            return "en-US";
+        return s;
     }
 }

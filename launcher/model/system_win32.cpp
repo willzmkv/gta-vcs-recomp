@@ -9,6 +9,7 @@
 #include <shellapi.h>
 
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <io.h>
 
@@ -202,5 +203,42 @@ namespace launcher
             return; // gone already
         WaitForSingleObject(process, DWORD(seconds * 1000.0));
         CloseHandle(process);
+    }
+
+    bool copyText(const std::string &utf8)
+    {
+        const std::wstring wide = widen(utf8);
+        if (!OpenClipboard(nullptr))
+            return false;
+        EmptyClipboard();
+        const size_t bytes = (wide.size() + 1u) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (!mem)
+        {
+            CloseClipboard();
+            return false;
+        }
+        void *ptr = GlobalLock(mem);
+        if (ptr)
+        {
+            std::memcpy(ptr, wide.c_str(), bytes);
+            GlobalUnlock(mem);
+            if (!SetClipboardData(CF_UNICODETEXT, mem))
+                GlobalFree(mem);
+        }
+        else
+        {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+        return true;
+    }
+
+    std::string systemLanguage()
+    {
+        wchar_t buf[LOCALE_NAME_MAX_LENGTH]{};
+        if (GetUserDefaultLocaleName(buf, LOCALE_NAME_MAX_LENGTH) > 0)
+            return narrow(buf);
+        return "en-US";
     }
 }

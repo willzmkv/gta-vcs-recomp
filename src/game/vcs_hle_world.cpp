@@ -6,8 +6,9 @@
 // (vcs_vu_clipper.cpp) - let the VU1 run, and compare. Reports every 10 s on stderr.
 // Default (PS2X_HLE=0 turns it off): draw world packets natively instead (GS::submitNative, vertex program vs_world in
 // src/render/shaders/gs_draw.hlsl): the VU1 program is skipped; culled packets draw nothing; packets the VU would
-// clip go through the C++ clipper, whose GIF packets the GS gets as the VU's kicks (PS2X_HLE_CLIPPER=0: the VU1;
-// PS2X_HLE_CLIPPED=1: GPU clipping at the clip test's near / far planes - wrong in places, see drawNative).
+// clip go through GPU clipping at the clip test's near / far planes (PS2X_HLE_CLIPPER_REF=1 or PS2X_HLE_CLIPPED=0
+// routes clipped world (VcsWorld) packets through the C++ clipper vcs_vu_clipper.cpp as a verification reference,
+// and on that CPU-clipper path PS2X_HLE_CLIPPER=0 falls back to VU1; drawNativeRigid / drawNativeLit stay GPU-clipped).
 #include "runtime/ps2_hle_survey.h"
 #include "runtime/ps2_vu1_tap.h"
 #include "vcs_vu_clipper.h"
@@ -16,6 +17,7 @@
 #include "runtime/gs/gs_draw_source.h"
 #include "debug/rsl_shadow.h"
 #include "game/vcs_distant.h"
+#include "game/vcs_hle_untimed.h"
 #include "game/vcs_hle_world.h"
 
 #include <algorithm>
@@ -51,8 +53,10 @@ namespace
 
     void setSseRounding(int mode)
     {
+        const unsigned cur = _mm_getcsr();
         const unsigned bits = mode == FE_DOWNWARD ? 1u : mode == FE_UPWARD ? 2u : mode == FE_TOWARDZERO ? 3u : 0u;
-        _mm_setcsr((_mm_getcsr() & ~0x6000u) | (bits << 13));
+        if (((cur >> 13) & 3u) != bits)
+            _mm_setcsr((cur & ~0x6000u) | (bits << 13));
     }
 
     struct Vec4
@@ -268,8 +272,8 @@ namespace
     struct LitPacket
     {
         uint32_t posBase = 0, nrmBase = 0, uvBase = 0, wBase = 0, outBase = 0, count = 0, nloop = 0;
-        float pos[256][3];
-        float nrm[256][3];
+        alignas(16) float pos[256][4];
+        alignas(16) float nrm[256][4];
     };
 
     bool litPacket(const ps2hle::MscalContext &c, LitPacket &lp)
@@ -342,10 +346,11 @@ namespace
     void skin(const uint8_t *vu, LitPacket &lp)
     {
         static const bool verify = std::getenv("VCS_SKIN_VERIFY") != nullptr;
+        static const bool fastSkin = !(std::getenv("VCS_SKIN_FAST") && *std::getenv("VCS_SKIN_FAST") == '0');
         const uint32_t mask = static_cast<uint32_t>(loadI(vu, 0xA8).v[1]);
         auto q = [vu](uint32_t at) { return _mm_loadu_ps(reinterpret_cast<const float *>(vu + (at & (kQwords - 1u)) * 16u)); };
         auto qi = [vu](uint32_t at) { return _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + (at & (kQwords - 1u)) * 16u)); };
-        const __m128 scale = q(42), offset = q(43), one = _mm_set1_ps(1.0f);
+        const __m128 scale = q(42), offset = q(43), one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
         const __m128 inv128 = _mm_set1_ps(bitsToFloat(0x3C000000u));
         const __m128 offsetTimesOne = _mm_mul_ps(offset, one);
         for (uint32_t i = 0; i < lp.count; ++i)
@@ -356,34 +361,30 @@ namespace
             const __m128 p = _mm_add_ps(_mm_mul_ps(pi, scale), offsetTimesOne);
             const __m128 n = _mm_mul_ps(ni, inv128);
             const __m128 p0 = _mm_shuffle_ps(p, p, 0x00), p1 = _mm_shuffle_ps(p, p, 0x55), p2 = _mm_shuffle_ps(p, p, 0xAA);
-            __m128 t[4], b0[3];
-            for (int bone = 0; bone < 4; ++bone)
-            {
-                const uint32_t at = 0xA9u + (static_cast<uint32_t>(wi.v[bone]) & mask);
+            const uint32_t at0 = 0xA9u + (static_cast<uint32_t>(wi.v[0]) & mask);
+            const __m128 b0 = q(at0), b1 = q(at0 + 1), b2 = q(at0 + 2), b3 = q(at0 + 3);
+            __m128 acc0 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(b0, p0), _mm_mul_ps(b1, p1)), _mm_mul_ps(b2, p2));
+            __m128 t0 = _mm_add_ps(acc0, _mm_mul_ps(b3, one));
+            __m128 nr = _mm_mul_ps(b0, _mm_shuffle_ps(n, n, 0x00));
+            nr = _mm_add_ps(nr, _mm_mul_ps(b1, _mm_shuffle_ps(n, n, 0x55)));
+            nr = _mm_add_ps(nr, _mm_mul_ps(b2, _mm_shuffle_ps(n, n, 0xAA)));
+            __m128 ps = _mm_mul_ps(t0, _mm_shuffle_ps(w, w, 0x00));
+            const int nzMask = fastSkin ? (~_mm_movemask_ps(_mm_cmpeq_ps(w, zero)) & 0xF) : 0xF;
+            auto doBone = [&](int idx, __m128 ws) {
+                const uint32_t at = 0xA9u + (static_cast<uint32_t>(wi.v[idx]) & mask);
                 const __m128 r0 = q(at), r1 = q(at + 1), r2 = q(at + 2), r3 = q(at + 3);
-                if (bone == 0)
-                {
-                    b0[0] = r0;
-                    b0[1] = r1;
-                    b0[2] = r2;
-                }
-                __m128 acc = _mm_mul_ps(r0, p0);
-                acc = _mm_add_ps(acc, _mm_mul_ps(r1, p1));
-                acc = _mm_add_ps(acc, _mm_mul_ps(r2, p2));
-                t[bone] = _mm_add_ps(acc, _mm_mul_ps(r3, one));
-            }
-            __m128 nr = _mm_mul_ps(b0[0], _mm_shuffle_ps(n, n, 0x00));
-            nr = _mm_add_ps(nr, _mm_mul_ps(b0[1], _mm_shuffle_ps(n, n, 0x55)));
-            nr = _mm_add_ps(nr, _mm_mul_ps(b0[2], _mm_shuffle_ps(n, n, 0xAA)));
-            __m128 ps = _mm_mul_ps(t[0], _mm_shuffle_ps(w, w, 0x00));
-            ps = _mm_add_ps(ps, _mm_mul_ps(t[1], _mm_shuffle_ps(w, w, 0x55)));
-            ps = _mm_add_ps(ps, _mm_mul_ps(t[2], _mm_shuffle_ps(w, w, 0xAA)));
-            ps = _mm_add_ps(ps, _mm_mul_ps(t[3], _mm_shuffle_ps(w, w, 0xFF)));
-            alignas(16) float nOut[4], pOut[4];
-            _mm_store_ps(nOut, nr);
-            _mm_store_ps(pOut, ps);
-            std::memcpy(lp.nrm[i], nOut, 12);
-            std::memcpy(lp.pos[i], pOut, 12);
+                __m128 acc = _mm_add_ps(_mm_add_ps(_mm_mul_ps(r0, p0), _mm_mul_ps(r1, p1)), _mm_mul_ps(r2, p2));
+                acc = _mm_add_ps(acc, _mm_mul_ps(r3, one));
+                ps = _mm_add_ps(ps, _mm_mul_ps(acc, ws));
+            };
+            if (nzMask & 2)
+                doBone(1, _mm_shuffle_ps(w, w, 0x55));
+            if (nzMask & 4)
+                doBone(2, _mm_shuffle_ps(w, w, 0xAA));
+            if (nzMask & 8)
+                doBone(3, _mm_shuffle_ps(w, w, 0xFF));
+            _mm_store_ps(lp.nrm[i], nr);
+            _mm_store_ps(lp.pos[i], ps);
         }
         if (verify)
         {
@@ -392,8 +393,10 @@ namespace
             ref.posBase = lp.posBase, ref.nrmBase = lp.nrmBase, ref.wBase = lp.wBase, ref.count = lp.count;
             skinScalar(vu, ref);
             ++checked;
-            if (std::memcmp(ref.pos, lp.pos, sizeof(float) * 3u * lp.count) != 0 ||
-                std::memcmp(ref.nrm, lp.nrm, sizeof(float) * 3u * lp.count) != 0)
+            bool bad = false;
+            for (uint32_t i = 0; i < lp.count && !bad; ++i)
+                bad = std::memcmp(ref.pos[i], lp.pos[i], 12) != 0 || std::memcmp(ref.nrm[i], lp.nrm[i], 12) != 0;
+            if (bad)
                 ++wrong;
             if ((checked & 0x3FFFu) == 0u)
                 std::fprintf(stderr, "[skin] verify: %llu packets, %llu differ\n", static_cast<unsigned long long>(checked),
@@ -563,6 +566,89 @@ namespace
                      (unsigned long long)s.clipBad, (unsigned long long)s.clipUnsupported, (unsigned long long)s.clipPacketsOk,
                      (unsigned long long)s.clipPacketsBad, (unsigned long long)s.envExact, (unsigned long long)s.envBad,
                      (unsigned long long)s.envClipped);
+    }
+
+    // [gta-recomp] Coalesce consecutive C++-clipped triangle/fan GIF kicks from a single draw into one TRILIST
+    // packet so RenderWorker/GsStage process ~160 kicks/frame instead of ~62,000 individual 160-byte packets.
+    void sendKicksBatched(const std::vector<std::vector<uint8_t>> &kicks)
+    {
+        static const bool batchOn = [] {
+            const char *e = std::getenv("PS2X_CLIP_BATCH");
+            return !(e && e[0] == '0');
+        }();
+        if (!batchOn || kicks.size() <= 1u)
+        {
+            for (const auto &k : kicks)
+                sendKick(k);
+            return;
+        }
+        static thread_local std::vector<uint8_t> batch;
+        batch.clear();
+        uint32_t verts = 0, curTag1NoPrim = 0, curTag2 = 0, curTag3 = 0;
+        auto flush = [&] {
+            if (verts == 0u)
+                return;
+            uint32_t t[4] = {0x8000u | verts, curTag1NoPrim | (3u << 15), curTag2, curTag3};
+            std::memcpy(batch.data(), t, 16u);
+            sendKick(batch);
+            batch.clear();
+            verts = 0u;
+        };
+        auto appendVerts = [&](const uint8_t *vsrc, uint32_t a, uint32_t b, uint32_t c) {
+            const size_t base = batch.size();
+            batch.resize(base + 144u);
+            std::memcpy(batch.data() + base, vsrc + a * 48u, 48u);
+            std::memcpy(batch.data() + base + 48u, vsrc + b * 48u, 48u);
+            std::memcpy(batch.data() + base + 96u, vsrc + c * 48u, 48u);
+            verts += 3u;
+        };
+        for (const auto &k : kicks)
+        {
+            if (k.size() < 16u + 3u * 48u)
+            {
+                flush();
+                sendKick(k);
+                continue;
+            }
+            uint32_t t[4];
+            std::memcpy(t, k.data(), 16u);
+            const uint32_t n = t[0] & 0x7FFFu;
+            const uint32_t prim = (t[1] >> 15) & 7u;
+            const uint32_t tag1NoPrim = t[1] & ~(7u << 15);
+            if (n < 3u || k.size() != 16u + size_t(n) * 48u || !(prim == 5u || prim == 3u || (prim == 4u && n == 3u)))
+            {
+                flush();
+                sendKick(k);
+                continue;
+            }
+            const uint32_t addedVerts = (prim == 5u) ? ((n - 2u) * 3u) : n;
+            if (verts != 0u &&
+                (tag1NoPrim != curTag1NoPrim || t[2] != curTag2 || t[3] != curTag3 || verts + addedVerts > 32766u))
+            {
+                flush();
+            }
+            if (verts == 0u)
+            {
+                batch.resize(16u);
+                curTag1NoPrim = tag1NoPrim;
+                curTag2 = t[2];
+                curTag3 = t[3];
+            }
+            const uint8_t *vsrc = k.data() + 16u;
+            if (prim == 5u)
+            {
+                for (uint32_t j = 1u; j + 1u < n; ++j)
+                    appendVerts(vsrc, 0u, j, j + 1u);
+            }
+            else
+            {
+                const size_t base = batch.size();
+                batch.resize(base + size_t(n) * 48u);
+                std::memcpy(batch.data() + base, vsrc, size_t(n) * 48u);
+                verts += n;
+            }
+        }
+        flush();
     }
 
     // PS2X_CLIP_DUMP=<dir>[,<n>]: the first n (default 300) world packets the VU sends through its clipper, as
@@ -1026,6 +1112,10 @@ namespace
             }
             return o;
         };
+        static const bool useSse = [] {
+            const char *e = std::getenv("VCS_SSE_SETUP");
+            return !(e && e[0] == '0');
+        }();
         Vec4 ar[4], br[4], pr[4], o1[4];
         for (uint32_t i = 0; i < 4; ++i)
         {
@@ -1033,12 +1123,74 @@ namespace
             br[i] = loadF(vu, b + i);
             pr[i] = loadF(vu, p + i);
         }
-        for (uint32_t i = 0; i < 4; ++i)
-            o1[i] = mul(br, ar[i]);
-        for (uint32_t i = 0; i < 4; ++i)
-            storeF(vu, out + i, o1[i]);
-        for (uint32_t i = 0; i < 4; ++i)
-            storeF(vu, out + 4 + i, mul(pr, o1[i]));
+        bool sseDone = false;
+        if (useSse)
+        {
+            // Fast 4-lane SSE path (under FE_TOWARDZERO / no-FMA): falls back cleanly to exact scalar `mul` if any
+            // input, product, or sum is denormal or has exponent 255 (Inf/NaN/overflow).
+            const __m128i absMask = _mm_set1_epi32(0x7FFFFFFF);
+            const __m128i minNorm = _mm_set1_epi32(0x00800000);
+            const __m128i maxFin = _mm_set1_epi32(0x7F7FFFFF);
+            const __m128i zero = _mm_setzero_si128();
+            __m128i bad = zero;
+            auto check = [&](__m128 v) {
+                const __m128i av = _mm_and_si128(_mm_castps_si128(v), absMask);
+                const __m128i isDenorm = _mm_and_si128(_mm_cmplt_epi32(av, minNorm), _mm_cmpgt_epi32(av, zero));
+                const __m128i isInfNan = _mm_cmpgt_epi32(av, maxFin);
+                bad = _mm_or_si128(bad, _mm_or_si128(isDenorm, isInfNan));
+            };
+            __m128 am[4], bm[4], pm[4], o1m[4], o2m[4];
+            for (int i = 0; i < 4; ++i)
+            {
+                am[i] = _mm_loadu_ps(ar[i].v);
+                bm[i] = _mm_loadu_ps(br[i].v);
+                pm[i] = _mm_loadu_ps(pr[i].v);
+                check(am[i]);
+                check(bm[i]);
+                check(pm[i]);
+            }
+            if (_mm_testz_si128(bad, bad))
+            {
+                auto mulRow = [&](const __m128 m[4], __m128 r) -> __m128 {
+                    const __m128 r0 = _mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 0, 0, 0));
+                    const __m128 r1 = _mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1));
+                    const __m128 r2 = _mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2));
+                    const __m128 r3 = _mm_shuffle_ps(r, r, _MM_SHUFFLE(3, 3, 3, 3));
+                    const __m128 p0 = _mm_mul_ps(m[0], r0);
+                    const __m128 p1 = _mm_mul_ps(m[1], r1);
+                    const __m128 p2 = _mm_mul_ps(m[2], r2);
+                    const __m128 p3 = _mm_mul_ps(m[3], r3);
+                    const __m128 s1 = _mm_add_ps(p0, p1);
+                    const __m128 s2 = _mm_add_ps(s1, p2);
+                    const __m128 s3 = _mm_add_ps(s2, p3);
+                    check(p0); check(p1); check(p2); check(p3);
+                    check(s1); check(s2); check(s3);
+                    return s3;
+                };
+                for (int i = 0; i < 4; ++i)
+                    o1m[i] = mulRow(bm, am[i]);
+                for (int i = 0; i < 4; ++i)
+                    o2m[i] = mulRow(pm, o1m[i]);
+                if (_mm_testz_si128(bad, bad))
+                {
+                    for (uint32_t i = 0; i < 4; ++i)
+                    {
+                        _mm_storeu_ps(reinterpret_cast<float *>(vu + ((out + i) & (kQwords - 1u)) * 16u), o1m[i]);
+                        _mm_storeu_ps(reinterpret_cast<float *>(vu + ((out + 4u + i) & (kQwords - 1u)) * 16u), o2m[i]);
+                    }
+                    sseDone = true;
+                }
+            }
+        }
+        if (!sseDone)
+        {
+            for (uint32_t i = 0; i < 4; ++i)
+                o1[i] = mul(br, ar[i]);
+            for (uint32_t i = 0; i < 4; ++i)
+                storeF(vu, out + i, o1[i]);
+            for (uint32_t i = 0; i < 4; ++i)
+                storeF(vu, out + 4 + i, mul(pr, o1[i]));
+        }
     }
 
     // slot routine 0xc8 (byte 0x0640): the camera (32) in object space - the rotation (0-2) transposed (ADDx from vf00:
@@ -1935,6 +2087,24 @@ namespace
         return h;
     }
 
+    // [gta-recomp] Hash only xyz/uvq (12 bytes) per qword: VIF UNPACK V3_* leaves stale .w lanes across VU1 TOP
+    // ping-pong buffers, which gave static rigid objects ~150+ phantom new mesh keys per frame (#113).
+    // VCS_RIGID_MASK_W=0 restores hashing all 16 bytes.
+    uint64_t hashQwords3(const uint8_t *vu, uint32_t base, uint32_t count, uint64_t h)
+    {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            uint64_t lo = 0;
+            uint32_t hi = 0;
+            const uint8_t *p = vu + ((base + i) & (kQwords - 1u)) * 16u;
+            std::memcpy(&lo, p, 8);
+            std::memcpy(&hi, p + 8, 4);
+            h = (h ^ lo) * 0x100000001B3ull;
+            h = (h ^ hi) * 0x100000001B3ull;
+        }
+        return h;
+    }
+
     void putRow(float *out, const Vec4 &r)
     {
         std::memcpy(out, r.v, 16);
@@ -1942,7 +2112,17 @@ namespace
 
     // vcs_hle_world.h: the RSL world replay's mesh hint / capture for the next world packet (this thread)
     thread_local const vcs::hleworld::WorldMesh *t_meshHint = nullptr;
+    thread_local vcs::hleworld::ReplayFallbackFn t_meshFallback = nullptr;
+    thread_local void *t_meshFallbackCtx = nullptr;
     thread_local vcs::hleworld::WorldMesh *t_meshCapture = nullptr;
+
+    void flushMeshFallback()
+    {
+        if (t_meshFallback)
+            t_meshFallback(t_meshFallbackCtx);
+        t_meshFallback = nullptr;
+        t_meshFallbackCtx = nullptr;
+    }
 
     bool drawNative(const ps2hle::MscalContext &c)
     {
@@ -2012,15 +2192,20 @@ namespace
             return true; // the VU program ends without drawing or touching VU memory the game reads
         }
         const bool clipped = (any & 0xFC0u) != 0u;
-        // Packets the VU would send through its clipper stay on the VU1 by default: GPU clipping drew some of them
-        // black (the poolside ground in GON_C3's cutscene, game-internals.md 6h); PS2X_HLE_CLIPPED=1 draws them
-        // natively (GPU-clipped at the clip test's near / far planes) for working on that.
-        static const bool clippedNative = [] {
-            const char *e = std::getenv("PS2X_HLE_CLIPPED");
-            return e && e[0] == '1';
+        // Clipped world (VcsWorld) packets go through GPU clipping natively by default (gs_draw.hlsl: homogeneous clip
+        // space + SV_ClipDistance0 at the clip test's near / far planes). Set PS2X_HLE_CLIPPER_REF=1 (or
+        // PS2X_HLE_CLIPPED=0) to route them through the C++ clipper (vcs_vu_clipper.cpp) as a reference; only on that
+        // CPU-clipper path does PS2X_HLE_CLIPPER=0 fall back to VU1 (drawNativeRigid / drawNativeLit stay GPU-clipped).
+        static const bool clipperRef = [] {
+            const char *r = std::getenv("PS2X_HLE_CLIPPER_REF");
+            if (r && *r)
+                return r[0] == '1';
+            const char *c = std::getenv("PS2X_HLE_CLIPPED");
+            return c && c[0] == '0';
         }();
-        if (clipped && !clippedNative)
+        if (clipped && clipperRef)
         {
+            flushMeshFallback();
             // the VU's clipper in C++ (vcs_vu_clipper.cpp, checked bit-exact with PS2X_HLE_VERIFY): its GIF packets go to
             // the GS as the VU's XGKICKs would (PATH1); PS2X_HLE_CLIPPER=0 runs the VU1 instead
             static const bool cppClipper = !(std::getenv("PS2X_HLE_CLIPPER") && *std::getenv("PS2X_HLE_CLIPPER") == '0');
@@ -2035,8 +2220,7 @@ namespace
             setSseRounding(g_callerRounding); // the GS runs in the caller's mode, as for the VU's kicks
             gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
             gsSetCurrentGifPath(1u);
-            for (const auto &p : packets)
-                sendKick(p);
+            sendKicksBatched(packets);
             gsSetCurrentGifPath(3u);
             setSseRounding(rounding);
             const int32_t variant = 711; // 52.z, as the VU leaves it after its clipper
@@ -2059,32 +2243,40 @@ namespace
         }
         else
         {
+            flushMeshFallback();
             uint64_t key = 0xCBF29CE484222325ull ^ count;
             key = hashQwords(vu, posBase, count, key);
             key = hashQwords(vu, uvBase, count, key);
             key = hashQwords(vu, colBase, count, key);
             d.meshKey = key;
-            static thread_local std::vector<uint8_t> verts;
-            verts.resize(size_t(count) * 32u);
-            for (uint32_t i = 0; i < count; ++i)
+            if (!t_meshCapture && ps2hle::gs()->hasCachedNative(d))
             {
-                const Vec4 pos = itof(loadI(vu, posBase + i)), uv = itof(loadI(vu, uvBase + i));
-                const IVec4 col = loadI(vu, colBase + i);
-                uint8_t *v = verts.data() + size_t(i) * 32u;
-                std::memcpy(v, pos.v, 12);
-                std::memcpy(v + 12, uv.v, 12);
-                const uint32_t rgba = (uint32_t(col.v[0]) & 0xFF) | ((uint32_t(col.v[1]) & 0xFF) << 8) | ((uint32_t(col.v[2]) & 0xFF) << 16) |
-                                      ((uint32_t(col.v[3]) & 0xFF) << 24);
-                std::memcpy(v + 24, &rgba, 4);
-                std::memset(v + 28, 0, 4);
+                d.vertices = nullptr;
             }
-            d.vertices = verts.data();
-            if (vcs::hleworld::WorldMesh *capture = t_meshCapture) // recording a block for the RSL world replay
+            else
             {
-                capture->valid = true;
-                capture->key = d.meshKey;
-                capture->count = count;
-                capture->vertices = verts;
+                static thread_local std::vector<uint8_t> verts;
+                verts.resize(size_t(count) * 32u);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const Vec4 pos = itof(loadI(vu, posBase + i)), uv = itof(loadI(vu, uvBase + i));
+                    const IVec4 col = loadI(vu, colBase + i);
+                    uint8_t *v = verts.data() + size_t(i) * 32u;
+                    std::memcpy(v, pos.v, 12);
+                    std::memcpy(v + 12, uv.v, 12);
+                    const uint32_t rgba = (uint32_t(col.v[0]) & 0xFF) | ((uint32_t(col.v[1]) & 0xFF) << 8) | ((uint32_t(col.v[2]) & 0xFF) << 16) |
+                                          ((uint32_t(col.v[3]) & 0xFF) << 24);
+                    std::memcpy(v + 24, &rgba, 4);
+                    std::memset(v + 28, 0, 4);
+                }
+                d.vertices = verts.data();
+                if (vcs::hleworld::WorldMesh *capture = t_meshCapture) // recording a block for the RSL world replay
+                {
+                    capture->valid = true;
+                    capture->key = d.meshKey;
+                    capture->count = count;
+                    capture->vertices = verts;
+                }
             }
         }
         t_meshCapture = nullptr;
@@ -2400,21 +2592,39 @@ namespace
         d.vertexStride = 48;
         d.vertexCount = count;
         d.drawCount = std::min(static_cast<uint32_t>(header.v[3]), count);
+        static const bool maskW = !(std::getenv("VCS_RIGID_MASK_W") && *std::getenv("VCS_RIGID_MASK_W") == '0');
         uint64_t key = 0x52494749ull ^ count;
-        key = hashQwords(vu, posBase, count, key);
-        key = hashQwords(vu, uvBase, count, key);
-        key = hashQwords(vu, nrmBase, count, key);
-        d.meshKey = key;
-        static thread_local std::vector<uint8_t> verts;
-        verts.assign(size_t(count) * 48u, 0);
-        for (uint32_t i = 0; i < count; ++i)
+        if (maskW)
         {
-            uint8_t *v = verts.data() + size_t(i) * 48u;
-            std::memcpy(v, itof(loadI(vu, posBase + i)).v, 12);
-            std::memcpy(v + 12, itof(loadI(vu, uvBase + i)).v, 12);
-            std::memcpy(v + 24, itof(loadI(vu, nrmBase + i)).v, 12);
+            key = hashQwords3(vu, posBase, count, key);
+            key = hashQwords3(vu, uvBase, count, key);
+            key = hashQwords3(vu, nrmBase, count, key);
         }
-        d.vertices = verts.data();
+        else
+        {
+            key = hashQwords(vu, posBase, count, key);
+            key = hashQwords(vu, uvBase, count, key);
+            key = hashQwords(vu, nrmBase, count, key);
+        }
+        d.meshKey = key;
+        if (ps2hle::gs()->hasCachedNative(d))
+        {
+            d.vertices = nullptr;
+        }
+        else
+        {
+            static thread_local std::vector<uint8_t> verts;
+            verts.resize(size_t(count) * 48u);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint8_t *v = verts.data() + size_t(i) * 48u;
+                std::memcpy(v, itof(loadI(vu, posBase + i)).v, 12);
+                std::memcpy(v + 12, itof(loadI(vu, uvBase + i)).v, 12);
+                std::memcpy(v + 24, itof(loadI(vu, nrmBase + i)).v, 12);
+                std::memset(v + 36, 0, 12);
+            }
+            d.vertices = verts.data();
+        }
         float *k = d.constants;
         Vec4 m[4];
         foldMatrix(vu, 28, m);
@@ -2644,6 +2854,227 @@ namespace
         if (!litPacket(c, lp))
             return false;
         ++g_nativeLit.packets;
+
+        // PS2X_GPU_SKIN=1: off by default - no gain measured (38 % more draws), and the skinned positions are not
+        // written back to VU memory as skin()'s are below (DECISIONS.md 2026-12-23)
+        static const bool gpuSkin = std::getenv("PS2X_GPU_SKIN") && *std::getenv("PS2X_GPU_SKIN") == '1';
+        static const bool skinVerify = std::getenv("VCS_SKIN_VERIFY") != nullptr;
+        static const bool hleVerify = std::getenv("PS2X_HLE_VERIFY") != nullptr;
+
+        vcs::distant::Proxies px;
+        const bool proxies = vcs::distant::workerProxies(px); // DISTANT_LIFE.md: a template ped's walkers
+
+        auto fillLitConstants = [&](GSNativeDraw &d) {
+            float *k = d.constants;
+            for (int r = 0; r < 4; ++r)
+                putRow(k + r * 4, loadF(vu, 28 + r));
+            const float inv255 = bitsToFloat(0x3B808081u);
+            for (int r = 0; r < 3; ++r)
+            {
+                Vec4 row = loadF(vu, 44 + r);
+                for (int l = 0; l < 3; ++l)
+                    row.v[l] *= inv255;
+                row.v[3] = 0.0f;
+                putRow(k + 16 + r * 4, row);
+            }
+            const Vec4 fog = loadF(vu, 53);
+            k[28] = (loadI(vu, 52).v[1] & 2) ? 1.0f : 0.0f;
+            k[29] = fog.v[2];
+            k[30] = fog.v[3];
+            for (int r = 0; r < 4; ++r)
+                putRow(k + 32 + r * 4, loadF(vu, 24 + r));
+            const LitLights L = litLights(vu);
+            for (int r = 0; r < 3; ++r)
+                putRow(k + 48 + r * 4, L.dir[r]);
+            for (int r = 0; r < 4; ++r)
+                putRow(k + 60 + r * 4, L.col[r]);
+            putRow(k + 76, L.ambient);
+            putRow(k + 80, L.clamp);
+            k[84] = static_cast<float>(L.alpha);
+            d.constantCount = 88;
+        };
+
+        const IVec4 tag = loadI(vu, 49);
+        const uint64_t tagLo = uint64_t(uint32_t(tag.v[0])) | (uint64_t(uint32_t(tag.v[1])) << 32);
+        const uint32_t prim = static_cast<uint32_t>((tagLo >> 47) & 0x7FFu);
+
+        if (gpuSkin && !proxies && !hleVerify && lp.count > 0u)
+        {
+            const uint32_t mask = static_cast<uint32_t>(loadI(vu, 0xA8).v[1]);
+            const Vec4 scale = loadF(vu, 42);
+            const Vec4 offset = loadF(vu, 43);
+            uint64_t key = 0x534B494Eull ^ uint64_t(lp.count) ^ (uint64_t(lp.nloop) << 32) ^ (uint64_t(mask) << 16);
+            for (int q = 0; q < 3; ++q)
+            {
+                uint32_t sBits = 0u, oBits = 0u;
+                std::memcpy(&sBits, &scale.v[q], 4);
+                std::memcpy(&oBits, &offset.v[q], 4);
+                key = (key ^ sBits) * 0x100000001B3ull;
+                key = (key ^ oBits) * 0x100000001B3ull;
+            }
+            key = hashQwords3(vu, lp.posBase, lp.count, key);
+            key = hashQwords3(vu, lp.uvBase, lp.count, key);
+            key = hashQwords3(vu, lp.nrmBase, lp.count, key);
+            key = hashQwords(vu, lp.wBase, lp.count, key);
+
+            struct BoneMetaEntry
+            {
+                uint64_t key = 0;
+                uint16_t boneCount = 0;
+                bool valid = false;
+            };
+            static constexpr size_t kBoneCacheSize = 4096u;
+            static thread_local std::vector<BoneMetaEntry> boneCache(kBoneCacheSize);
+            BoneMetaEntry &bce = boneCache[(key ^ (key >> 17)) & (kBoneCacheSize - 1u)];
+
+            uint32_t boneCount = 0u;
+            bool skinMetaValid = false;
+            if (bce.key == key && bce.boneCount > 0u)
+            {
+                skinMetaValid = bce.valid;
+                boneCount = bce.boneCount;
+            }
+            else
+            {
+                skinMetaValid = true;
+                uint32_t maxBone = 0u;
+                for (uint32_t i = 0; i < lp.count && skinMetaValid; ++i)
+                {
+                    const IVec4 wi = loadI(vu, lp.wBase + i);
+                    const Vec4 w = loadF(vu, lp.wBase + i);
+                    for (int bi = 0; bi < 4; ++bi)
+                    {
+                        if (bi > 0 && w.v[bi] == 0.0f)
+                            continue;
+                        const uint32_t boneOff = static_cast<uint32_t>(wi.v[bi]) & mask;
+                        const uint32_t bIdx = boneOff >> 2u;
+                        if ((boneOff & 3u) != 0u || bIdx >= GSNativeDraw::kMaxSkinBones ||
+                            (0xA9u + (bIdx + 1u) * 4u) > kQwords)
+                        {
+                            skinMetaValid = false;
+                            break;
+                        }
+                        if (bIdx > maxBone)
+                            maxBone = bIdx;
+                    }
+                }
+                boneCount = maxBone + 1u;
+                bce.key = key;
+                bce.boneCount = static_cast<uint16_t>(boneCount);
+                bce.valid = skinMetaValid;
+            }
+
+            if (skinMetaValid && boneCount > 0u && boneCount <= GSNativeDraw::kMaxSkinBones)
+            {
+                if (skinVerify)
+                {
+                    skin(vu, lp);
+                    static uint64_t gpuSkinChecked = 0u, gpuSkinDiff = 0u;
+                    bool diff = false;
+                    for (uint32_t i = 0; i < lp.count && !diff; ++i)
+                    {
+                        const IVec4 piI = loadI(vu, lp.posBase + i), niI = loadI(vu, lp.nrmBase + i);
+                        const IVec4 wi = loadI(vu, lp.wBase + i);
+                        const Vec4 w = loadF(vu, lp.wBase + i);
+                        float px3[3]{float(piI.v[0]) * scale.v[0] + offset.v[0],
+                                     float(piI.v[1]) * scale.v[1] + offset.v[1],
+                                     float(piI.v[2]) * scale.v[2] + offset.v[2]};
+                        float nx3[3]{float(niI.v[0]) / 128.0f, float(niI.v[1]) / 128.0f, float(niI.v[2]) / 128.0f};
+                        float outP[3]{0.0f, 0.0f, 0.0f}, outN[3]{0.0f, 0.0f, 0.0f};
+                        for (int bi = 0; bi < 4; ++bi)
+                        {
+                            const uint32_t b = (bi > 0 && w.v[bi] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[bi]) & mask) >> 2u);
+                            const uint32_t at = 0xA9u + b * 4u;
+                            const Vec4 r0 = loadF(vu, at), r1 = loadF(vu, at + 1u), r2 = loadF(vu, at + 2u), r3 = loadF(vu, at + 3u);
+                            for (int k = 0; k < 3; ++k)
+                            {
+                                const float tk = r0.v[k] * px3[0] + r1.v[k] * px3[1] + r2.v[k] * px3[2] + r3.v[k];
+                                outP[k] += tk * w.v[bi];
+                                if (bi == 0)
+                                    outN[k] = r0.v[k] * nx3[0] + r1.v[k] * nx3[1] + r2.v[k] * nx3[2];
+                            }
+                        }
+                        for (int k = 0; k < 3; ++k)
+                            if (std::abs(outP[k] - lp.pos[i][k]) > 1e-3f || std::abs(outN[k] - lp.nrm[i][k]) > 1e-3f)
+                                diff = true;
+                    }
+                    ++gpuSkinChecked;
+                    if (diff)
+                        ++gpuSkinDiff;
+                    if ((gpuSkinChecked & 0x3FFFu) == 0u)
+                        std::fprintf(stderr, "[gpu-skin] verify: %llu packets, %llu differ\n",
+                                     static_cast<unsigned long long>(gpuSkinChecked),
+                                     static_cast<unsigned long long>(gpuSkinDiff));
+                }
+
+                static thread_local std::vector<float> bonePalette;
+                bonePalette.resize(size_t(boneCount) * 16u);
+                std::memcpy(bonePalette.data(), vu + 0xA9u * 16u, size_t(boneCount) * 64u);
+
+                GSNativeDraw d;
+                d.kind = GSNativeDraw::VcsSkinned;
+                d.transient = false;
+                d.meshKey = key;
+                d.vertexStride = 56;
+                d.vertexCount = lp.count;
+                d.drawCount = lp.nloop;
+                d.instances = bonePalette.data();
+                d.instanceCount = boneCount;
+                fillLitConstants(d);
+
+                static thread_local std::vector<uint8_t> skinnedVerts;
+                if (ps2hle::gs()->hasCachedNative(d))
+                {
+                    d.vertices = nullptr;
+                }
+                else
+                {
+                    skinnedVerts.resize(size_t(lp.count) * 56u);
+                    const __m128 vScale = _mm_set_ps(0.0f, scale.v[2], scale.v[1], scale.v[0]);
+                    const __m128 vOffset = _mm_set_ps(0.0f, offset.v[2], offset.v[1], offset.v[0]);
+                    const __m128 vInv128 = _mm_set1_ps(bitsToFloat(0x3C000000u));
+                    for (uint32_t i = 0; i < lp.count; ++i)
+                    {
+                        uint8_t *dst = skinnedVerts.data() + size_t(i) * 56u;
+                        float *vf = reinterpret_cast<float *>(dst);
+                        const __m128i pi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.posBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128i uvi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.uvBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128i ni = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.nrmBase + i) & (kQwords - 1u)) * 16u));
+                        const __m128 p = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(pi), vScale), vOffset);
+                        const __m128 uvf = _mm_cvtepi32_ps(uvi);
+                        const __m128 nrmf = _mm_mul_ps(_mm_cvtepi32_ps(ni), vInv128);
+                        float tmp4[4];
+                        _mm_storeu_ps(tmp4, p);
+                        std::memcpy(vf + 0, tmp4, 12);
+                        _mm_storeu_ps(tmp4, uvf);
+                        std::memcpy(vf + 3, tmp4, 12);
+                        _mm_storeu_ps(tmp4, nrmf);
+                        std::memcpy(vf + 6, tmp4, 12);
+
+                        const Vec4 w = loadF(vu, lp.wBase + i);
+                        const IVec4 wi = loadI(vu, lp.wBase + i);
+                        std::memcpy(vf + 9, w.v, 16);
+                        const uint32_t b0 = (static_cast<uint32_t>(wi.v[0]) & mask) >> 2u;
+                        const uint32_t b1 = (w.v[1] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[1]) & mask) >> 2u);
+                        const uint32_t b2 = (w.v[2] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[2]) & mask) >> 2u);
+                        const uint32_t b3 = (w.v[3] == 0.0f) ? 0u : ((static_cast<uint32_t>(wi.v[3]) & mask) >> 2u);
+                        const uint32_t packedBones = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                        std::memcpy(dst + 52u, &packedBones, 4);
+                    }
+                    d.vertices = skinnedVerts.data();
+                }
+
+                if (ps2hle::gs()->submitNative(prim, d))
+                {
+                    const int32_t variant = 698;
+                    std::memcpy(vu + 52u * 16u + 8u, &variant, 4);
+                    g_nativeLit.drawn += 1;
+                    g_nativeLit.vertices += lp.nloop;
+                    return true;
+                }
+            }
+        }
+
         skin(vu, lp);
         // the skinning stage writes the skinned position (xyz) and normal (xyz) back over its inputs; a later pass
         // over the same buffer (stage table 0x13) reads them
@@ -2655,8 +3086,6 @@ namespace
         uint32_t any = 0, all = 0;
         if ((loadI(vu, 52).v[0] & 0xFFFF) == 0xE9)
             litClip(vu, lp, any, all);
-        vcs::distant::Proxies px;
-        const bool proxies = vcs::distant::workerProxies(px); // DISTANT_LIFE.md: a template ped's walkers
         if (all != 0u && !proxies)
         {
             ++g_nativeLit.culled;
@@ -2671,53 +3100,28 @@ namespace
         d.vertexCount = lp.count;
         d.drawCount = lp.nloop;
         static thread_local std::vector<uint8_t> verts;
-        verts.assign(size_t(lp.count) * 48u, 0);
+        verts.resize(size_t(lp.count) * 48u);
         for (uint32_t i = 0; i < lp.count; ++i)
         {
-            uint8_t *v = verts.data() + size_t(i) * 48u;
-            const Vec4 uv = itof(loadI(vu, lp.uvBase + i));
-            std::memcpy(v, lp.pos[i], 12);
-            std::memcpy(v + 12, uv.v, 12);
-            std::memcpy(v + 24, lp.nrm[i], 12);
+            const __m128i uvi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.uvBase + i) & (kQwords - 1u)) * 16u));
+            float *vf = reinterpret_cast<float *>(verts.data() + size_t(i) * 48u);
+            _mm_storeu_ps(vf, _mm_load_ps(lp.pos[i]));
+            _mm_storeu_ps(vf + 3, _mm_cvtepi32_ps(uvi));
+            _mm_storeu_ps(vf + 6, _mm_load_ps(lp.nrm[i]));
+            vf[9] = 0.0f;
+            vf[10] = 0.0f;
+            vf[11] = 0.0f;
         }
         d.vertices = verts.data();
-        float *k = d.constants;
-        for (int r = 0; r < 4; ++r)
-            putRow(k + r * 4, loadF(vu, 28 + r));
-        const float inv255 = bitsToFloat(0x3B808081u);
-        for (int r = 0; r < 3; ++r)
-        {
-            Vec4 row = loadF(vu, 44 + r);
-            for (int l = 0; l < 3; ++l)
-                row.v[l] *= inv255;
-            row.v[3] = 0.0f;
-            putRow(k + 16 + r * 4, row);
-        }
-        const Vec4 fog = loadF(vu, 53);
-        k[28] = (loadI(vu, 52).v[1] & 2) ? 1.0f : 0.0f;
-        k[29] = fog.v[2];
-        k[30] = fog.v[3];
-        for (int r = 0; r < 4; ++r)
-            putRow(k + 32 + r * 4, loadF(vu, 24 + r));
-        const LitLights L = litLights(vu);
-        for (int r = 0; r < 3; ++r)
-            putRow(k + 48 + r * 4, L.dir[r]);
-        for (int r = 0; r < 4; ++r)
-            putRow(k + 60 + r * 4, L.col[r]);
-        putRow(k + 76, L.ambient);
-        putRow(k + 80, L.clamp);
-        k[84] = static_cast<float>(L.alpha);
-        d.constantCount = 88;
-        const IVec4 tag = loadI(vu, 49);
-        const uint64_t tagLo = uint64_t(uint32_t(tag.v[0])) | (uint64_t(uint32_t(tag.v[1])) << 32);
+        fillLitConstants(d);
         if (proxies)
-            drawLitProxies(vu, (tagLo >> 47) & 0x7FFu, d, lp, px);
+            drawLitProxies(vu, prim, d, lp, px);
         if (all != 0u)
         {
             ++g_nativeLit.culled;
             return true;
         }
-        if (!ps2hle::gs()->submitNative((tagLo >> 47) & 0x7FFu, d))
+        if (!ps2hle::gs()->submitNative(prim, d))
         {
             ++g_nativeLit.fallback;
             return false; // (the skinned write-back above is what the VU's own run does first anyway)
@@ -2765,14 +3169,12 @@ namespace
                 ++g_nativeEnv.fallback;
                 return false;
             }
-            const int rounding = sseRounding();
             setSseRounding(g_callerRounding);
             gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
             gsSetCurrentGifPath(1u);
             for (const auto &k : kicks)
                 sendKick(k);
             gsSetCurrentGifPath(3u);
-            setSseRounding(rounding);
             ++g_nativeEnv.clipped;
             return true;
         }
@@ -2795,14 +3197,12 @@ namespace
             const int32_t variant = 698; // what drawNativeRigid leaves at 52.z for an unclipped packet (the VU's own write)
             std::memcpy(vu + 52u * 16u + 8u, &variant, 4);
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (size_t i = nativePass1 ? 1 : 0; i < kicks.size(); ++i)
             sendKick(kicks[i]);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeEnv.drawn;
         return true;
     }
@@ -2826,14 +3226,12 @@ namespace
             ++g_nativeRedraw.fallback;
             return false;
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (const auto &k : kicks)
             sendKick(k);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeRedraw.drawn;
         return true;
     }
@@ -2851,14 +3249,12 @@ namespace
             ++g_nativeRedraw.fallback;
             return false;
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (const auto &k : kicks)
             sendKick(k);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeRedraw.drawn;
         return true;
     }
@@ -3310,17 +3706,54 @@ namespace
             handled = drawNativeShine(c, shineP, shineQ);
         else if (redraw && c.startPc == 0x2C0u && ps2hle::gs() && isRedraw(c))
             handled = drawNativeRedraw(c);
-        else if (redraw && c.startPc == 0x30u && ps2hle::gs() && isPrelitFloat(c))
-            handled = drawNativeRedraw(c); // the same float path, without the setup
-        else if (lit && c.startPc == 0x30u && ps2hle::gs() && isLitPipeline(c.vuCode, c.vuData, c.codeGeneration))
-            handled = drawNativeLit(c);
-        else if (lit && env && c.startPc == 0x30u && ps2hle::gs() && isEnvPipeline(c.vuCode, c.vuData, c.codeGeneration))
-            handled = drawNativeEnv(c);
-        else if (lit && c.startPc == 0x30u && ps2hle::gs() && isRigidPipeline(c.vuCode, c.vuData, c.codeGeneration))
-            handled = drawNativeRigid(c);
-        else
-            handled = drawNative(c);
+        else if (c.startPc == 0x30u && ps2hle::gs())
+        {
+            const uint32_t t38 = static_cast<uint32_t>(loadI(c.vuData, 38).v[0]) & 0xFFFFu;
+            if (redraw && isPrelitFloat(c))
+                handled = drawNativeRedraw(c); // the same float path, without the setup
+            else if (lit && t38 == 0x16u && isLitPipeline(c.vuCode, c.vuData, c.codeGeneration))
+                handled = drawNativeLit(c);
+            else if (lit && env && t38 == 0x13u && isEnvPipeline(c.vuCode, c.vuData, c.codeGeneration))
+                handled = drawNativeEnv(c);
+            else if (lit && t38 == 0x19u && isRigidPipeline(c.vuCode, c.vuData, c.codeGeneration))
+                handled = drawNativeRigid(c);
+            else
+            {
+                vcs::hleworld::WorldMesh *cap = t_meshCapture;
+                handled = drawNative(c);
+                if (handled && cap && cap->valid && isWorldPipeline(c.vuCode, c.vuData, c.codeGeneration))
+                {
+                    const IVec4 i47 = loadI(c.vuData, 47), i48 = loadI(c.vuData, 48), i52 = loadI(c.vuData, 52);
+                    const uint32_t mask = static_cast<uint32_t>(i48.v[2]);
+                    if ((mask & 0x3FFu) == 0x3FFu && i47.v[0] >= 0 && i47.v[2] >= 0 && i47.v[3] >= 0)
+                    {
+                        const uint32_t posRel = static_cast<uint32_t>(i47.v[0]);
+                        const uint32_t uvRel = static_cast<uint32_t>(i47.v[2]);
+                        const uint32_t colRel = static_cast<uint32_t>(i47.v[3]);
+                        if (posRel + cap->count <= 1024u && uvRel + cap->count <= 1024u && colRel + cap->count <= 1024u &&
+                            posRel > 0u)
+                        {
+                            const IVec4 hdr = loadI(c.vuData, posRel + (c.top & 0x3FFu) - 1u);
+                            if (static_cast<uint32_t>(hdr.v[2]) == cap->count)
+                            {
+                                cap->topMasked = true;
+                                cap->relPosBase = static_cast<uint16_t>(posRel);
+                                cap->relUvBase = static_cast<uint16_t>(uvRel);
+                                cap->relColBase = static_cast<uint16_t>(colRel);
+                                static const bool safeSkip = !(std::getenv("VCS_RSL_SAFE_SKIP_UNPACK") &&
+                                                               std::getenv("VCS_RSL_SAFE_SKIP_UNPACK")[0] == '0');
+                                cap->skipPosOnReplay = !safeSkip && ((i52.v[0] & 0xFFFFu) != 0xE9u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!handled)
+            flushMeshFallback();
         setSseRounding(rounding);
+        if (!handled && vcs::hleuntimed::beforeMscal(c))
+            return true;
         // PS2X_HLE_STATS=1: which stage tables (38-41, entry 52.x) of 0x0030 still run on the VU1, every 10 s
         static const bool stats = std::getenv("PS2X_HLE_STATS") != nullptr;
         if (stats && !handled && c.startPc != 0x30u && c.startPc != 0x2C0u) // other programs: why not reproduced
@@ -3391,6 +3824,11 @@ namespace
         return handled;
     }
 
+    void afterNative(const ps2hle::MscalContext &c)
+    {
+        vcs::hleuntimed::afterMscal(c);
+    }
+
     struct Registrar
     {
         Registrar()
@@ -3400,10 +3838,17 @@ namespace
             if (std::getenv("PS2X_HLE_VERIFY"))
                 ps2hle::setMscalHooks(&before, &after);
             else if (!(hle && *hle == '0'))
-                ps2hle::setMscalHooks(&beforeNative, nullptr);
+                ps2hle::setMscalHooks(&beforeNative, &afterNative);
+            else
+                ps2hle::setMscalHooks(&vcs::hleuntimed::beforeMscal, &vcs::hleuntimed::afterMscal);
         }
     } registrar;
 }
 
 void vcs::hleworld::setMeshCapture(WorldMesh *capture) { t_meshCapture = capture; }
-void vcs::hleworld::setMeshHint(const WorldMesh *hint) { t_meshHint = hint; }
+void vcs::hleworld::setMeshHint(const WorldMesh *hint, ReplayFallbackFn onFallback, void *fallbackCtx)
+{
+    t_meshHint = hint;
+    t_meshFallback = hint ? onFallback : nullptr;
+    t_meshFallbackCtx = hint ? fallbackCtx : nullptr;
+}

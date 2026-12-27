@@ -19,9 +19,20 @@
 #if defined(_WIN32) && defined(_LIBCPP_VERSION)
 #define PS2X_HOST_TIME_WIN32 1
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace ps2x
 {
+    // [gta-recomp][sa] Portable spin-wait hint (x86-64 PAUSE / arm64 YIELD).
+#if defined(__x86_64__) || defined(_M_X64)
+    inline void cpuRelax() noexcept { _mm_pause(); }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    inline void cpuRelax() noexcept { __asm__ __volatile__("yield" ::: "memory"); }
+#else
+    inline void cpuRelax() noexcept {}
+#endif
 #if PS2X_HOST_TIME_WIN32
     std::chrono::steady_clock::time_point hostNow() noexcept; // the same values as steady_clock::now
     // false: timed out. Waits at most `ms` (the caller rounds up); wakes may be spurious.

@@ -121,10 +121,19 @@ class Check:
             trig = (press("a"), press("x"))
             g.cmd("gamepad rt 1")
             rt = self.pad()["buttons"]
+            g.cmd("gamepad rt 0.5")
+            rt_half = self.pad()
             g.cmd("gamepad rt 0")
+            g.cmd("gamepad lt 0.5")
+            lt_half = self.pad()
+            g.cmd("gamepad lt 0")
             g.wait_frames(3)
             self.ok("Drive with the triggers: the pad's Cross / Square do not drive, R2 does", trig == (R1, 0) and rt == CROSS,
                     "cross %04x square %04x r2 %04x" % (trig + (rt,)))
+            self.ok("Analog trigger pressure: half RT/LT gives ~128 on Cross/Square",
+                    rt_half["buttons"] == CROSS and 120 <= rt_half.get("pcross", 0) <= 136 and
+                    lt_half["buttons"] == SQUARE and 120 <= lt_half.get("psquare", 0) <= 136,
+                    "rt=%s lt=%s" % (rt_half, lt_half))
             sides = (press("lb"), press("rb"))
             self.ok("GTA V buttons: L1 / R1 look left / right", sides == (L2, R2), "l1 %04x r1 %04x" % sides)
             # Drive with the triggers alone: the D-pad looks left / right and, down, behind
@@ -201,15 +210,15 @@ class Check:
             rec = g.u32(0x6EDD94)
             return g.peek(g.u32(g.u32(rec) + 8) + 0x800, 4).hex()
 
-        circle = clut0()
-        self.setting("enhance.reticle", 1)
-        g.wait_frames(5)
         dot = clut0()
         self.setting("enhance.reticle", 0)
         g.wait_frames(5)
+        circle = clut0()
+        self.setting("enhance.reticle", 1)
+        g.wait_frames(5)
         back = clut0()
-        self.ok("free aim reticle: the dot, then the circle back", circle == "ffffff80" and dot == "00000000" and back == circle,
-                "circle %s dot %s back %s" % (circle, dot, back))
+        self.ok("free aim reticle: default dot, circle, then dot back", dot == "00000000" and circle == "ffffff80" and back == dot,
+                "dot %s circle %s back %s" % (dot, circle, back))
 
     def held(self, *keys):
         for k in keys:
@@ -458,23 +467,27 @@ class Check:
 
         # the mouse wheel on the radio (game-internals.md 12a "The radio"): a notch down is the next station, a notch up
         # the one before (the vehicle's +0x2BA: 0..8 the stations, 9 off). The game drops L1 while the radio plays an
-        # announcement (15 - 40 s after getting in, in this save), so a step is waited for.
+        # announcement (15 - 40 s after getting in, or right after retuning, in this save), so each step waits if dropped.
         station = lambda: g.peek(car + 0x2BA, 1)[0]
-        s0, t0, took = station(), time.time(), False
-        while time.time() - t0 < 80 and not took:
-            g.cmd("press wheeldown 100")
-            time.sleep(2.0)
-            took = station() == (s0 + 1) % 10
-            if not took:
+        s0 = station()
+        deadline = time.time() + 100
+
+        def wheel_step(cmd, want):
+            while time.time() < deadline:
+                g.cmd("press %s 100" % cmd)
+                time.sleep(2.0)
+                if station() == want:
+                    return True
                 time.sleep(4.0)
-        g.cmd("press wheelup 100")
-        time.sleep(2.0)
+            return False
+
+        took = wheel_step("wheeldown", (s0 + 1) % 10)
+        up1 = took and wheel_step("wheelup", s0)
         s1 = station()
-        g.cmd("press wheelup 100")
-        time.sleep(2.0)
+        up2 = up1 and wheel_step("wheelup", (s0 + 9) % 10)
         s2 = station()
-        self.ok("wheel: radio stations", took and s1 == s0 and s2 == (s0 + 9) % 10,
-                "from %d: down %s, up %d, up %d" % (s0, "took" if took else "not taken in 80 s", s1, s2))
+        self.ok("wheel: radio stations", took and up1 and up2 and s1 == s0 and s2 == (s0 + 9) % 10,
+                "from %d: down %s, up %d, up %d" % (s0, "took" if took else "not taken in 100 s", s1, s2))
 
         # out of the car: the on-foot keys and the mouse look again
         g.cmd("key space down")
@@ -570,6 +583,107 @@ class Check:
             g.cmd("press backspace 150")
             time.sleep(1.5)
             steps += 1
+
+    def foot_gta_pc_and_prompts(self):
+        """Native GTA PC foot movement: mouse orbits freely when idle, W steers smoothly with the camera,
+        A/D/S walk straight relative to camera without PS2 auto-swing, and smooth mouse / light triggers
+        switch enhance.prompts=1 (Automatic)."""
+        g = self.g
+
+        def angle(a, b):
+            return (b - a + math.pi) % (2 * math.pi) - math.pi
+
+        def walk_dir(dt=0.35):
+            _, (x0, y0, _), _ = g.player()
+            time.sleep(dt)
+            _, (x1, y1, _), _ = g.player()
+            return math.atan2(y1 - y0, x1 - x0), math.hypot(x1 - x0, y1 - y0)
+
+        def pstate():
+            return dict(kv.split("=", 1) for kv in g.cmd("prompts").split() if "=" in kv)
+
+        g.teleport(575.0, 175.0, -100.0, 0.0)
+        time.sleep(1.5)
+        g.cmd("press q 150")
+        time.sleep(0.5)
+        # Idle 360 orbit: camera turns freely while Vic stays in place
+        _, p_idle0, _ = g.player()
+        _, _, ch_idle0 = self.cam()
+        for _ in range(10):
+            g.cmd("mouse 40 0")
+            g.wait_frames(1)
+        g.wait_frames(3)
+        _, p_idle1, _ = g.player()
+        _, _, ch_idle1 = self.cam()
+        idle_dist = math.hypot(p_idle1[0] - p_idle0[0], p_idle1[1] - p_idle0[1])
+
+        # Moving with W + mouse orbit: Vic steers smoothly with the camera
+        g.cmd("key w down")
+        time.sleep(0.35)
+        dir0, dist0 = walk_dir(0.35)
+        _, _, h0 = self.cam()
+        for _ in range(10):
+            g.cmd("mouse 40 0")
+            g.wait_frames(1)
+        g.wait_frames(4)
+        _, _, h1 = self.cam()
+        dir_orbit, dist_orbit = walk_dir(0.35)
+        g.cmd("key w up")
+        time.sleep(0.3)
+        self.ok("GTA PC on-foot: idle orbits freely, W steers with camera",
+                idle_dist < 0.05 and abs(angle(ch_idle0, ch_idle1) + 1.0) < 0.08 and
+                dist0 > 0.3 and dist_orbit > 0.3 and abs(angle(h0, h1) + 1.0) < 0.08 and
+                abs(angle(dir0, dir_orbit) + 1.0) < 0.25,
+                "idle=%.2f(%+.3f) cam=%+.3f dir=%+.3f->%+.3f" %
+                (idle_dist, angle(ch_idle0, ch_idle1), angle(h0, h1), dir0, dir_orbit))
+
+        # A and D walk cleanly sideways without PS2 auto-swing turning the camera
+        g.cmd("press q 150")
+        time.sleep(0.5)
+        _, _, h_a0 = self.cam()
+        g.cmd("key a down")
+        time.sleep(0.8)
+        g.cmd("key a up")
+        time.sleep(0.2)
+        _, _, h_a1 = self.cam()
+        g.cmd("key d down")
+        time.sleep(0.8)
+        g.cmd("key d up")
+        time.sleep(0.2)
+        _, _, h_d1 = self.cam()
+        self.ok("A/D strafe holds camera without PS2 auto-swing",
+                abs(angle(h_a0, h_a1)) < 0.03 and abs(angle(h_a1, h_d1)) < 0.03,
+                "dH(A)=%+.4f dH(D)=%+.4f" % (angle(h_a0, h_a1), angle(h_a1, h_d1)))
+
+        # Automatic prompt switching: gamepad -> slow smooth mouse (4 px x3) -> light trigger pull -> mouse
+        self.setting("enhance.prompts", 1)
+        g.wait_frames(4)
+        g.cmd("gamepad on")
+        g.cmd("gamepad a 1")
+        g.wait_frames(3)
+        g.cmd("gamepad a 0")
+        g.wait_frames(4)
+        st_pad = pstate()
+        for _ in range(3):
+            g.cmd("mouse 4 0")
+            g.wait_frames(2)
+        g.wait_frames(3)
+        st_mouse = pstate()
+        g.cmd("gamepad lt 0.35")
+        g.wait_frames(3)
+        st_trig = pstate()
+        g.cmd("gamepad lt 0")
+        g.cmd("gamepad off")
+        g.wait_frames(2)
+        g.cmd("mouse 6 0")
+        g.wait_frames(3)
+        st_back = pstate()
+        self.ok("automatic prompts switch on smooth mouse and light trigger",
+                st_pad.get("device") == "gamepad" and
+                st_mouse.get("device") == "keyboard" and st_mouse.get("shown") == "keyboard" and
+                st_trig.get("device") == "gamepad" and
+                st_back.get("device") == "keyboard",
+                "pad=%s slow_mouse=%s trig=%s mouse=%s" % (st_pad, st_mouse, st_trig, st_back))
 
     # ---- free aim (src/game/vcs_aim.cpp, game-internals.md 12c) ----
     PED_POOL, PED_SIZE = 0x487A94, 0xD20
@@ -723,6 +837,41 @@ class Check:
                 "mode %d heading %+.3f" % (mode, dh))
 
         self.sprint_aim()
+
+        # free aim makes the aimed ped react (CanSeeEntity + ReactToPointGun, threat +0x6B4 set to player)
+        g.teleport(605.0, 175.0, -100.0, 0.0)
+        time.sleep(1.5)
+        ped = g.player()[0]
+        r0 = int(dict(re.findall(r"(\w+)=(\d+)", g.cmd("aimstate"))).get("reacts", 0))
+        g.cmd("key mouseright down")
+        time.sleep(1.0)
+        (px, py, pz), dum = g.peekf(ped + 0x30, 3), g.u32(ped + self.PED_TARGET)
+        (tx, ty, tz) = g.peekf(dum + 0x30, 3) if dum else (px, py + 12.0, pz + 0.6)
+        ux, uy = tx - px, ty - py
+        un = math.hypot(ux, uy) or 1.0
+        ux, uy = ux / un, uy / un
+        # Level the aim onto Vic's chest height first, then spawn a civilian 4.5 m directly under the reticle facing Vic
+        g.cmd("mouse 0 %d" % round(math.atan2(tz - (pz + 0.6), math.hypot(tx - px, ty - py)) * 400))
+        g.wait_frames(6)
+        rx, ry = px + ux * 4.5, py + uy * 4.5
+        S = rig.Scm
+        deg = math.degrees(math.atan2(ux, -uy)) % 360.0
+        rints, _ = g.scm_outputs(
+            S.op(S.REQUEST_MODEL, S.i(55)) + S.op(S.LOAD_ALL_MODELS_NOW) +
+            S.op(S.CREATE_CHAR, S.i(4), S.i(55), S.f(rx), S.f(ry), S.f(-100.0), S.LOCAL0) +
+            S.op(S.SET_CHAR_HEADING, S.LOCAL0, S.f(deg)) +
+            S.op(S.MARK_CHAR_AS_NO_LONGER_NEEDED, S.LOCAL0), 1)
+        reactor = g.u32(g.u32(self.PED_POOL)) + (rints[0] >> 8) * self.PED_SIZE
+        time.sleep(1.5)
+        d_react = dict(re.findall(r"(\w+)=(\d+)", g.cmd("aimstate")))
+        r1 = int(d_react.get("reacts", 0))
+        threat = g.u32(reactor + 0x6B4)
+        obj_byte = g.u32(reactor + 0x7B0) & 0xFF
+        g.cmd("key mouseright up")
+        time.sleep(1.0)
+        self.ok("free aim makes the aimed ped react", r1 > r0 and threat == ped and obj_byte == 0x76,
+                "reacts %d->%d threat=0x%x (want 0x%x) obj=0x%02x" % (r0, r1, threat, ped, obj_byte))
+
         self.setting("mouse.free_aim", 0)
 
         # the gamepad: Gamepad > Free aim, RB (R1) aims, the right stick turns it (2 radians a second at full tilt), the
@@ -949,10 +1098,14 @@ class Check:
         g.cmd("mouse 0 -400")
         g.wait_frames(10)
         up = elevation()
-        g.cmd("mouse 0 %d" % round(math.radians(20.0) * 400))  # level again
+        g.cmd("mouse 0 1000")
+        g.wait_frames(10)
+        down = elevation()
+        g.cmd("mouse 0 %d" % round(math.radians(-35.0) * 400))  # level again
         g.wait_frames(10)
         # (seen from Vic: the game pulls the dummy along the camera's line onto what it hits, a degree or so either way)
-        self.ok("in a car: the aim's height in the game's limits", 18.0 < up < 22.0, "%.1f deg up" % up)
+        self.ok("in a car: the aim's height in the game's limits", 18.0 < up < 22.0 and -37.5 < down < -25.0,
+                "%.1f deg up, %.1f deg down" % (up, down))
 
         hit, missed, shots = self.shot_under_circle(ped, "car_free_aim")
         self.ok("in a car: the shot goes through the circle", hit < 100 and missed == 100 and shots >= 1,
@@ -1249,11 +1402,34 @@ class Check:
             self.ok("Cross rebound", p_g["buttons"] == CROSS and p_shift["buttons"] == 0, "G %s, Shift %s" % (p_g, p_shift))
             self.setting("keys.cross", KEY_SHIFT)
 
-            # walk: the stick at the walking speed while held
+            # walk: the stick at the walking speed while held (both cardinal and diagonal, plus subtle gamepad diagonal)
             self.setting("keys.walk", KEY_G)
             p = self.held("w", "g")
             want = round(128 - 0.45 * 128)
             self.ok("walk key", abs(p["ly"] - want) <= 1, "ly %d (want %d)" % (p["ly"], want))
+            p_dw = self.held("w", "d", "g")
+            before_dw = g.player()[1]
+            for k in ("w", "d", "g"):
+                g.cmd("key %s down" % k)
+            time.sleep(1.0)
+            for k in ("w", "d", "g"):
+                g.cmd("key %s up" % k)
+            time.sleep(0.3)
+            after_dw = g.player()[1]
+            dist_dw = math.hypot(after_dw[0] - before_dw[0], after_dw[1] - before_dw[1])
+            self.ok("diagonal walk moves Vic", dist_dw > 0.8 and p_dw["lx"] > 170 and p_dw["ly"] < 86,
+                    "%.2f m, lx %d ly %d" % (dist_dw, p_dw["lx"], p_dw["ly"]))
+            g.cmd("gamepad on")
+            g.cmd("gamepad lx 0.32")
+            g.cmd("gamepad ly -0.32")
+            p_gd = self.pad()
+            before_gd = g.player()[1]
+            time.sleep(1.0)
+            after_gd = g.player()[1]
+            g.cmd("gamepad off")
+            dist_gd = math.hypot(after_gd[0] - before_gd[0], after_gd[1] - before_gd[1])
+            self.ok("gamepad partial diagonal moves Vic", dist_gd > 0.8 and p_gd["lx"] > 170 and p_gd["ly"] < 86,
+                    "%.2f m, lx %d ly %d" % (dist_gd, p_gd["lx"], p_gd["ly"]))
             walk = self.setting("keys.walk", 0)
             self.ok("walk unbound", walk == "0", walk)
 
@@ -1282,9 +1458,10 @@ class Check:
             self.setting("audio.volume", 40)
             self.setting("pad.vibration", 0)
             self.setting("advanced.reset_all")
-            got = {k: self.setting(k) for k in ("keys.cross", "audio.volume", "pad.vibration", "controls.menu_key")}
+            got = {k: self.setting(k) for k in ("keys.cross", "audio.volume", "pad.vibration", "controls.menu_key",
+                                              "enhance.prompts")}
             self.ok("Reset all settings", got == {"keys.cross": str(KEY_SHIFT), "audio.volume": "100", "pad.vibration": "100",
-                                                  "controls.menu_key": str(KEY_F2)}, str(got))
+                                                  "controls.menu_key": str(KEY_F2), "enhance.prompts": "1"}, str(got))
             p = self.held("shift")
             self.ok("bindings after the reset", p["buttons"] == CROSS, str(p))
 
@@ -1304,6 +1481,18 @@ class Check:
                     os.path.getsize(os.path.join(shots, pngs[0])) > 10000,
                     "%s, %s, pad %s" % (saved.group(0) if saved else "no [screenshot] line", pngs, p))
 
+            # Task 4.1: mousecap & toolkeys control telemetry (hidden mode stays uncaptured, Chord mode labels Ctrl+Shift+F8)
+            mc = g.cmd("mousecap")
+            self.ok("mousecap state machine reports uncaptured in hidden run",
+                    "want=0" in mc and "captured=0" in mc, mc)
+            tk0 = g.cmd("toolkeys")
+            self.setting("controls.tool_keys", 1)
+            tk1 = g.cmd("toolkeys")
+            self.setting("controls.tool_keys", 2)
+            self.ok("toolkeys switches Plain <-> Chord",
+                    "mode=2" in tk0 and "screenshot=F8/" in tk0 and "mode=1" in tk1 and "screenshot=Ctrl+Shift+F8/" in tk1,
+                    "plain=[%s] chord=[%s]" % (tk0, tk1))
+
             # the settings menu's pages
             for page in ("Display", "Graphics", "Audio", "Game", "Keyboard", "Gamepad", "Enhancements", "Advanced"):
                 g.cmd("menu " + page)
@@ -1320,7 +1509,9 @@ class Check:
             # the mouse's camera at a wall. Here, after the weapon checks, not among them: it moves Vic across the map
             # and back, the city around him loads anew, and with it before them the shot and wheel checks failed
             # now and then (a 50 ms wheel press lost to a long frame, a shot that missed its man)
+            # Re-check wall camera after weapons checks; then GTA PC movement & gentle mouse prompt switch
             self.foot_wall()
+            self.foot_gta_pc_and_prompts()
 
             # vibration: an explosion next to Vic (the game shakes the pad; god mode so he lives)
             g.cmd("trainer toggle god 1")

@@ -17,6 +17,7 @@ set(VCS_UI_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/render/d3d11/ui.hlsl")
 
 set(VCS_LAUNCHER_COMMON
     main.cpp
+    core/i18n.cpp
     core/png.cpp
     render/draw.cpp
     render/font.cpp
@@ -33,7 +34,9 @@ set(VCS_LAUNCHER_COMMON
     screens/overlays.cpp
     screens/gallery.cpp
     screens/gamemenu.cpp
+    screens/report.cpp
     model/tasks.cpp
+    model/tasklog.cpp
     model/game_config.cpp
     model/hardware.cpp
     model/scskiller.cpp
@@ -41,7 +44,11 @@ set(VCS_LAUNCHER_COMMON
     model/process.cpp
     model/disc_check.cpp
     model/json.cpp
+    model/mods_native.cpp
+    model/saves_formats.cpp
+    model/saves_native.cpp
     "${VCS_ROOT}/src/disc/iso_image.cpp"
+    "${VCS_ROOT}/src/mods/vcs_mod_install.cpp"
 )
 
 if(WIN32)
@@ -84,7 +91,7 @@ if(WIN32)
     vcs_game_dxbc(shaders/gs_draw.hlsl vs_world vs_5_0 kGsWorldVS gs_world_vs.h)
     vcs_game_dxbc(shaders/gs_draw.hlsl vs_lit vs_5_0 kGsLitVS gs_lit_vs.h)
     vcs_game_dxbc(shaders/gs_draw.hlsl vs_lit_inst vs_5_0 kGsLitInstVS gs_lit_inst_vs.h)
-    foreach(mode RANGE 0 6)
+    foreach(mode RANGE 0 7)
         vcs_game_dxbc(shaders/gs_draw.hlsl ps_main ps_5_0 kGsDrawPS${mode} gs_draw_ps${mode}.h DUAL_SOURCE=0 SAMPLE_MODE=${mode})
         vcs_game_dxbc(shaders/gs_draw.hlsl ps_main ps_5_0 kGsDrawPS${mode}Dual gs_draw_ps${mode}_dual.h DUAL_SOURCE=1 SAMPLE_MODE=${mode})
         vcs_game_dxbc(shaders/gs_draw.hlsl ps_main ps_5_0 kGsDrawPS${mode}NoZ gs_draw_ps${mode}_noz.h DUAL_SOURCE=0 SAMPLE_MODE=${mode} SHADER_DEPTH=0)
@@ -160,11 +167,11 @@ else()
             VERBATIM)
     endforeach()
 
-    # the X11 window icon, drawn by make_icon.py (Wayland's comes from the .desktop entry: the app id)
+    # the window's icon on X11 and Wayland: launcher.ico's, as the Windows launcher shows (make_icon.py --header)
     add_custom_command(
         OUTPUT "${VCS_LAUNCHER_SHADERS}/launcher_icon.h"
         COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" --header "${VCS_LAUNCHER_SHADERS}/launcher_icon.h"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" "${CMAKE_CURRENT_SOURCE_DIR}/launcher.ico"
         COMMENT "make_icon.py --header"
         VERBATIM)
 

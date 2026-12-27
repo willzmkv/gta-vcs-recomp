@@ -18,6 +18,32 @@ namespace vcs::rwconv
     bool dffToMdl(const std::vector<uint8_t> &dff, const std::vector<uint8_t> &templateMdl, const std::vector<uint8_t> *txd,
                   std::vector<uint8_t> &out, std::string &report, const std::string &weapon = {});
 
+    // [vcs][sa] Pure helpers for Phase A fixes (unit-tested in selftest.cpp):
+    // Maps PC vehicle material marker colors: 0=primary (60,255,0), 1=secondary (255,0,175),
+    // 2=tertiary (0,255,255 -> secondary/neutral), 3=quaternary (255,0,255 -> primary/neutral), -1=none.
+    int classifyVehiclePaintColor(uint8_t r, uint8_t g, uint8_t b, bool extraColors) noexcept;
+    // Matches a VCS dummy base name (e.g. "bonnet") against PC atomic frame names including common typos ("bonet_ok").
+    int matchDamageablePartName(const std::string &dummyBase, bool damaged, const std::vector<std::string> &atomicNames,
+                                const std::vector<char> &used) noexcept;
+    // Computes translation needed to recenter a misplaced damaged part onto its paired intact part's local AABB center.
+    bool computeDamagedAtOkShift(const double okMin[3], const double okMax[3], const double damMin[3],
+                                 const double damMax[3], double outShift[3]) noexcept;
+
+    // [vcs][sa] Extracts one named wheel frame (or first wheel frame) from a PC wheels.dff onto a VCS single-element wheel .mdl.
+    bool dffToWheelMdl(const std::vector<uint8_t> &dff, const std::vector<uint8_t> &templateMdl,
+                       const std::vector<uint8_t> *txd, const std::string &wheelPartName, std::vector<uint8_t> &out,
+                       std::string &report);
+
+    // [vcs][sa] Full-resolution RGBA8 decoded PC .txd entry (no 128px downscale or 4/8-bit palette quantization):
+    // shared by vcs_moddraw (host hybrid PC renderer) and vcs_texmod (name-based texture replacement).
+    struct DecodedPcTexture
+    {
+        std::string name;
+        uint32_t width = 0, height = 0;
+        std::vector<uint8_t> rgba; // tightly packed width * height * 4
+    };
+    bool decodePcTxd(const std::vector<uint8_t> &txd, std::vector<DecodedPcTexture> &out, std::string &report);
+
     // A PC (D3D8: VC's, D3D9: SA's) .txd into a VCS texture dictionary (a `tex` resource): each texture's top level, halved down to
     // `maxSize` pixels, quantised to 4 or 8 bit. `keep`: the VCS dictionary it replaces (may be null) - its textures
     // the .txd has no name for follow as they are (the parts of the VCS model the conversion keeps use them).

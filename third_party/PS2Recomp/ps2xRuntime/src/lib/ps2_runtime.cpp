@@ -1,6 +1,7 @@
 #include "runtime/ps2_render_worker.h" // [gta-recomp]
 #include "runtime/ps2_present.h" // [gta-recomp]
 #include "runtime/ps2_iop_native.h" // [gta-recomp]
+#include "runtime/ps2_vu1_untimed.h" // [gta-recomp][sa]
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_gpu.h"
 #include "runtime/gs/gs_hw.h"
@@ -18,6 +19,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "render/presenter.h"
+#include "platform/thread_role.h" // [gta-recomp]
 #include "rhi/rhi.h" // [gta-recomp] backendName
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -26,6 +28,7 @@
 #include "runtime/ps2_perf.h"
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_hle_survey.h"
+#include "runtime/ps2_direct_arena.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -403,6 +406,8 @@ namespace
 bool g_checkpointUnwind = false; // [gta-recomp] extern in ps2_runtime.h (the inline dispatch)
 void ps2ClearCheckpointUnwind() { g_checkpointUnwind = false; }
 
+// [gta-recomp] Checkpoint deferral (ps2PushCheckpointDefer/ps2PopCheckpointDefer) is unified in EeScheduler.cpp.
+
 // [gta-recomp] PS2X_TRACE_VU1=1: per VU1 program start address, runs / XGKICKs / where it stopped, every 5 s.
 extern uint64_t g_vu1XgkickCount;
 static void traceVu1Program(uint32_t startPc, uint64_t kicks, uint32_t endPc)
@@ -441,6 +446,51 @@ void ps2ReportUnlistedResume(const R5900Context *ctx, uint32_t functionStart)
               << std::dec << std::endl;
 }
 
+// [gta-recomp][sa] Continue VU1 programs that exceed one 65536-cycle slice up to PS2X_VU1_SLICES (default 64, 0 disables).
+extern std::atomic<bool> g_vu1LastRunDone; // ps2_vu1_core.cpp
+static void finishLongVu1Program(VU1Interpreter &vu1, PS2Memory &memory, GS &gs, uint32_t program)
+{
+    static const uint32_t extraSlices = []
+    {
+        const char *e = std::getenv("PS2X_VU1_SLICES");
+        if (!e || !*e || *e == '-')
+            return 64u;
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(e, &end, 10);
+        return end != e ? static_cast<uint32_t>(parsed) : 64u;
+    }();
+    if (g_vu1LastRunDone.load(std::memory_order_relaxed) || extraSlices == 0u)
+        return;
+    uint32_t slices = 0u;
+    while (slices < extraSlices && !g_vu1LastRunDone.load(std::memory_order_relaxed))
+    {
+        const uint32_t pc = vu1.state().pc;
+        const uint64_t cycles = vu1.state().cycles;
+        vu1.resume(memory.getVU1Code(), PS2_VU1_CODE_SIZE, memory.getVU1Data(), PS2_VU1_DATA_SIZE, gs, &memory,
+                   vu1.state().top, vu1.state().itop, 65536);
+        ++slices;
+        if (vu1.state().pc == pc && vu1.state().cycles == cycles)
+            break;
+    }
+    static std::mutex s_logMutex;
+    static std::map<uint32_t, uint32_t> s_mostSlices;
+    std::lock_guard<std::mutex> lock(s_logMutex);
+    auto it = s_mostSlices.find(program);
+    if (it == s_mostSlices.end())
+    {
+        if (s_mostSlices.size() >= 32u)
+            return;
+        it = s_mostSlices.emplace(program, 0u).first;
+    }
+    if (slices > it->second)
+    {
+        it->second = slices;
+        std::fprintf(stderr, "[vu1] program 0x%04x ran past one slice: %u more slice(s), %s (PS2X_VU1_SLICES)\n",
+                     program, slices,
+                     g_vu1LastRunDone.load(std::memory_order_relaxed) ? "ended" : "still running, left as it was");
+    }
+}
+
 // [gta-recomp] the "burst" control command's state (main thread)
 static struct
 {
@@ -477,6 +527,17 @@ static bool UploadGpuFrame(present::Picture &owned, present::Picture &shown, PS2
             letterbox(present::displayAspect(hw->presenter().showing3d()), outW, outH);
             // the native frame keeps the 3D frames' size when a menu shows at 4:3 (no resizing back and forth)
             letterbox(present::displayAspect(true), frameW, frameH);
+            if (gsHwTemporalUpscaler() && frameW && frameH) // [gta-recomp] FSR 3.1 / 4.1: the quality mode's size, as AMD's library rounds it
+            {
+                const float ratio = gsHwTemporalRatio();
+                frameW = std::max<uint32_t>(64u, static_cast<uint32_t>(frameW / ratio));
+                frameH = std::max<uint32_t>(64u, static_cast<uint32_t>(frameH / ratio));
+            }
+            else if (const int pct = gsHwRenderPercent(); pct < 100 && frameW && frameH) // [gta-recomp][sa] render resolution
+            {
+                frameW = std::max<uint32_t>(64u, static_cast<uint32_t>(std::lround(frameW * pct / 100.0)));
+                frameH = std::max<uint32_t>(64u, static_cast<uint32_t>(std::lround(frameH * pct / 100.0)));
+            }
             gsHwSetOutputSize(outW, outH);
             gsHwSetFrameSize(frameW, frameH);
         }
@@ -538,13 +599,34 @@ namespace
     uint64_t g_hostTick = 0, g_tickTaken = 0;
     std::atomic<bool> g_hostPaced{false};
     std::atomic<uint64_t> g_framesPosted{0}, g_framesTaken{0}; // frames on their way to the window
+    std::atomic<uint32_t> g_framesQueued{0};                 // completed GS frames currently in m_queue
     int g_deferredTick = -1; // a tick held back by a backlog: frames allowed on their way when it goes (g_tickMutex)
+
+    bool pacingStallFixEnabled()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("PS2X_PACING_STALL_FIX");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    uint64_t pipelineAllowance()
+    {
+        const uint64_t stages = (ps2_render_worker::enabled() ? 1ull : 0ull) +
+                                (ps2_render_worker::gsStageActive() ? 1ull : 0ull);
+        return stages > 0ull ? stages : 1ull;
+    }
 
     // a tick, when no more than `allowed` frames are on their way; held back until then otherwise (g_tickMutex held)
     bool releaseTickLocked(uint64_t allowed)
     {
         const uint64_t posted = g_framesPosted.load(std::memory_order_relaxed), taken = g_framesTaken.load(std::memory_order_relaxed);
-        if (posted > taken && posted - taken > allowed)
+        const uint64_t effective = (pacingStallFixEnabled() && allowed > 0u &&
+                                    g_framesQueued.load(std::memory_order_relaxed) == 0u)
+                                       ? std::max<uint64_t>(allowed, pipelineAllowance())
+                                       : allowed;
+        if (posted > taken && posted - taken > effective)
             return false;
         ++g_hostTick;
         return true;
@@ -589,23 +671,33 @@ void ps2NoteFramesTaken(uint32_t frames)
         g_tickCv.notify_all();
 }
 
-void ps2HostTick(bool lead, bool paced)
+void ps2SetFramesQueued(uint32_t queued)
 {
-    // A backlog (ps2_present.h): with paced host frames the frame starts at the next tick instead - which brings its phase
-    // back to ready-just-in-time (started on a later release it would be a host frame late again). Unpaced (the GPU or
-    // the CPU is the limit) the frame waiting is what keeps the GPU fed: the tick goes when the main thread takes it
-    // (ps2NoteFramesTaken), a few ms later in the same host frame.
+    g_framesQueued.store(queued, std::memory_order_relaxed);
+}
+
+bool ps2HostTick(bool lead, bool paced)
+{
+    const bool pacingStallFix = pacingStallFixEnabled();
+    // A backlog (ps2_present.h): when host-paced and no frame is ready yet, wait until ps2NoteFramesTaken releases
+    // it (`g_deferredTick`) instead of discarding the entire period (which caused 100 Hz -> 49.7 fps alternating drops
+    // near 10 ms frame times). When m_queue is empty, allow one frame per active async pipeline stage (RenderWorker +
+    // GsStage) so stages run concurrently without stalling GameThread, and never clobber g_deferredTick on lead.
     {
         std::lock_guard<std::mutex> lock(g_tickMutex);
         const uint64_t allowed = lead ? 0u : 1u;
         if (!releaseTickLocked(allowed))
         {
-            g_deferredTick = (lead || paced) ? -1 : static_cast<int>(allowed);
-            return;
+            if (!lead)
+                g_deferredTick = (pacingStallFix || !paced) ? static_cast<int>(allowed) : -1;
+            else if (!pacingStallFix)
+                g_deferredTick = -1;
+            return false;
         }
         g_deferredTick = -1;
     }
     g_tickCv.notify_all();
+    return true;
 }
 
 bool ps2WaitHostTick()
@@ -626,6 +718,20 @@ bool ps2WaitHostTick()
 }
 
 void ps2SetHostPacedFrames(bool on) { g_hostPaced.store(on, std::memory_order_relaxed); }
+
+// [gta-recomp][sa] Decides whether a host tick needs to draw and present the swapchain window.
+bool ps2ShouldPresentHostTick(const PS2PresentDedupInput &in)
+{
+    if (!in.hwRenderer || in.movieActive || in.movieUpdated || in.winResized || in.burstCapture || in.frameStats)
+        return true;
+    const bool newPicture = (in.framesTaken > 0u) && !in.lastBatchBlank;
+    const bool gameRunning = in.sinceLastNewPictureMs < in.dedupMs;
+    const bool blankCopy = in.dedupEnabled && !newPicture && in.sinceLastPresentMs < in.dedupMs &&
+                           (in.framesTaken > 0u || gameRunning);
+    const bool repeatSkip = in.repeatEnabled && in.repeatMs > 0.0 && in.framesTaken == 0u &&
+                            in.sinceLastPresentMs < in.repeatMs;
+    return !(blankCopy || repeatSkip);
+}
 
 void ps2PresentGameFrame()
 {
@@ -881,6 +987,8 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        if (vu1RuntimeState() == &m_vu1.state()) // [gta-recomp][sa]
+            vu1SetRuntimeState(nullptr);
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -1021,6 +1129,16 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
         const char *v = std::getenv("PS2X_IOP_REALTIME");
         return !(v && v[0] == '0');
     }();
+    // [gta-recomp][sa] Keep SPU2 production (native sound driver & emulated IOP) from outrunning the wall clock by
+    // > 30 ms, preventing audio ring bursts/drops. Checked before crediting `given` and gated on `realtime` so
+    // PS2X_IOP_REALTIME=0 restores pure EE-derived time. PS2X_IOP_CAP=0 disables.
+    static const bool cap = []
+    {
+        const char *v = std::getenv("PS2X_IOP_CAP");
+        return !(v && v[0] == '0');
+    }();
+    if (realtime && cap && ps2AudioProducedAheadMs() > 30.0)
+        return;
     if (realtime)
     {
         using Clock = std::chrono::steady_clock;
@@ -1190,6 +1308,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+                                     finishLongVu1Program(m_vu1, m_memory, m_gs, startPC); // [gta-recomp][sa]
                                      traceVu1Program(startPC, g_vu1XgkickCount - kicksBefore, m_vu1.state().pc);
                                      ps2perf::add(ps2perf::Counter::Vu1Programs); // [gta-recomp]
                                      if (cpuContext)
@@ -1219,6 +1338,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
+                                     finishLongVu1Program(m_vu1, m_memory, m_gs, gsDrawSourceProgram(gsCurrentDrawSource())); // [gta-recomp][sa]
                                      if (cpuContext)
                                      cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
@@ -1227,6 +1347,7 @@ bool PS2Runtime::syncCoreSubsystems()
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
+    vu1SetRuntimeState(&m_vu1.state()); // [gta-recomp][sa]
 
     m_boundRdram = rdram;
     m_boundGSVram = gsVram;
@@ -1242,11 +1363,22 @@ bool PS2Runtime::initialize(const char *title)
             std::cerr << "Failed to initialize PS2 memory" << std::endl;
             return false;
         }
+        ps2directarena::bindRuntime(m_memory.getRDRAM(), this); // [gta-recomp]
 
         if (!syncCoreSubsystems())
         {
             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
             return false;
+        }
+        // [gta-recomp] Main RDRAM is 128 MB (PS2_RAM_SIZE), no special registers reside below PS2_IO_BASE (0x10000000);
+        // keep fast inline reads/writes up to PS2_RAM_SIZE - 16u unless a watchpoint is armed or PS2X_FAST_RAM_32MB=1.
+        {
+            const char *fast32 = std::getenv("PS2X_FAST_RAM_32MB");
+            const uint32_t fullLimit = (fast32 && fast32[0] == '1') ? PS2_FAST_RAM_LIMIT : (PS2_RAM_SIZE - 16u);
+            if (g_ps2ReadWatch.span == 0u)
+                g_ps2FastReadLimit = fullLimit;
+            if (g_ps2WriteWatch.span == 0u)
+                g_ps2FastWriteLimit = fullLimit;
         }
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
@@ -2818,8 +2950,35 @@ uint16_t PS2Runtime::loadSlow16(uint8_t *rdram, R5900Context *ctx, uint32_t vadd
     }
 }
 
+namespace
+{
+    // [gta-recomp][sa] Trace guest PCs touching VIF1/GIF/GS MMIO when PS2X_IO_FENCE_LOG=1
+    inline void maybeLogIoFence(const R5900Context *ctx, uint32_t vaddr, uint32_t value, bool write)
+    {
+        static const bool ioFenceLog = [] {
+            const char *e = std::getenv("PS2X_IO_FENCE_LOG");
+            return e && *e && *e != '0';
+        }();
+        if (!ioFenceLog)
+            return;
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        if (!((phys >= 0x10003000u && phys < 0x10003800u) || (phys >= 0x10003C00u && phys < 0x10004000u) ||
+              (phys >= 0x10005000u && phys < 0x10007000u)))
+            return;
+        static std::atomic<int> count{0};
+        if (count.load(std::memory_order_relaxed) < 200 &&
+            count.fetch_add(1, std::memory_order_relaxed) < 200)
+            std::fprintf(stderr, "[io-fence] %s addr=0x%08x pc=0x%08x ra=0x%08x val=0x%08x\n",
+                         write ? "write" : "read ", phys, ctx->pc, GPR_U32(ctx, 31), value);
+    }
+}
+
 uint32_t PS2Runtime::loadSlow32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (!m_ioPcRules.empty()) // [gta-recomp][sa] addIoReadAtPc
+        if (const IoPcRule *r = ioPcRule(ctx->pc, vaddr, false))
+            return r->value;
+    maybeLogIoFence(ctx, vaddr, 0u, false);
     try
     {
         return m_memory.read32(vaddr);
@@ -2889,6 +3048,13 @@ void PS2Runtime::storeSlow16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, 
 void PS2Runtime::storeSlow32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+    if (!m_ioPcRules.empty()) // [gta-recomp][sa] addIoStorePostedAtPc
+        if (ioPcRule(ctx->pc, vaddr, true))
+        {
+            m_memory.postIORegisterStore(vaddr & 0x1FFFFFFFu, value);
+            return;
+        }
+    maybeLogIoFence(ctx, vaddr, value, true);
     try
     {
         m_memory.write32(vaddr, value);
@@ -3156,6 +3322,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp]
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -3174,6 +3341,7 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    platform::setThreadRole(platform::ThreadRole::Frame); // [gta-recomp] (last: threads made by this one start with its nice value)
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
@@ -3226,11 +3394,36 @@ void PS2Runtime::run()
         double spikeCpuFrames = 0.0;
         SpikeClock::time_point spikeT[6];
         const bool spikeLead = platform::frameLeadRan();
+        static const bool prePresentTickOn = [] {
+            const char *e = std::getenv("PS2X_PRE_PRESENT_TICK");
+            return !(e && e[0] == '0');
+        }();
+        static const bool prePresentGuardOn = [] {
+            const char *e = std::getenv("PS2X_PRE_PRESENT_GUARD");
+            return !(e && e[0] == '0');
+        }();
+        static bool prePresentTicked = false;
+        static bool prevPresentThisTick = false;
+        static uint32_t unpacedStreak = 0u;
+        bool hostTickedThisFrame = false;
+        SpikeClock::time_point topTickAt{};
+        present::frameStart();  // [gta-recomp] AMD Anti-Lag 2 waits here, before the input is read
         platform::pumpEvents(); // [gta-recomp]
-        // [gta-recomp] host-paced game frames start on fresh input (ps2_present.h): here, unless the frame lead started
-        // this one already, early enough to be ready now (below)
-        if (!platform::frameLeadRan())
-            ps2HostTick(false, platform::frameSlept());
+        const bool leadRan = platform::frameLeadRan();
+        const bool frameSlept = platform::frameSlept();
+        if (!leadRan && !frameSlept && prevPresentThisTick)
+            ++unpacedStreak;
+        else if (leadRan || (frameSlept && prevPresentThisTick))
+            unpacedStreak = 0u;
+        // [gta-recomp] host-paced game frames start on fresh input (ps2_present.h): here, unless the frame lead or the
+        // pre-present tick (VSync/uncap overlap) started this one already
+        if (!leadRan && !prePresentTicked)
+        {
+            ps2HostTick(false, frameSlept);
+            hostTickedThisFrame = true;
+            topTickAt = SpikeClock::now();
+        }
+        prePresentTicked = false;
         spikeT[0] = SpikeClock::now();
         present::beginFrame();
         platform::beginFrame();
@@ -3249,24 +3442,36 @@ void PS2Runtime::run()
         float aspect = present::displayAspect(!hwRenderer() || hwRenderer()->presenter().showing3d());
         // [gta-recomp] the game's frame (the 3D frames' shape): 4:3 frames (menus, loading screens) are placed inside it
         float frameAspect = present::displayAspect(true);
+        bool movieUpdated = false, movieShown = false; // [gta-recomp][sa]
         { // [gta-recomp] a movie playing (ps2_present.h): its picture instead of the game's
             static present::Picture moviePicture;
             static uint64_t movieSequence = 0;
+            static bool wasMovieActive = false;
             std::lock_guard<std::mutex> lock(g_movieFrame.mutex);
             if (g_movieFrame.active && g_movieFrame.width > 0)
             {
+                movieShown = true;
+                if (!wasMovieActive || moviePicture.width != g_movieFrame.width || moviePicture.height != g_movieFrame.height)
+                    movieUpdated = true;
                 if (moviePicture.width != g_movieFrame.width || moviePicture.height != g_movieFrame.height)
                     moviePicture = present::createPicture(g_movieFrame.width, g_movieFrame.height, true);
                 if (movieSequence != g_movieFrame.sequence)
                 {
                     present::updatePicture(moviePicture, g_movieFrame.rgba.data());
                     movieSequence = g_movieFrame.sequence;
+                    movieUpdated = true;
                 }
                 shownTex = moviePicture;
                 presentWidth = static_cast<uint32_t>(g_movieFrame.width);
                 presentHeight = static_cast<uint32_t>(g_movieFrame.height);
                 aspect = g_movieFrame.aspect;
                 frameAspect = 0.0f; // movies: the whole window, as before
+                wasMovieActive = true;
+            }
+            else if (wasMovieActive)
+            {
+                wasMovieActive = false;
+                movieUpdated = true;
             }
         }
         static float lastAspect = 0.0f; // [gta-recomp] log the presentation shape when it changes
@@ -3326,8 +3531,64 @@ void PS2Runtime::run()
         platform::endUiFrame();
         int windowWidth = 0, windowHeight = 0;
         platform::windowSize(windowWidth, windowHeight);
+        // [gta-recomp][sa] Deduplicate unchanged alternate VBlanks / uncapped idle ticks across all present modes.
+        // VCS_PRESENT_DEDUP=0 (or PS2X_SKIP_DUP_PRESENT=0) restores legacy presents; PS2X_PRESENT_REPEAT_MS (default 8.0)
+        // limits UI-only re-presents once paused/idle (>= 50 ms since last new picture).
+        auto envFlagDefaultOn = [](const char *name) {
+            const char *e = std::getenv(name);
+            if (!e || !*e)
+                return true;
+            std::string lower;
+            for (const unsigned char *p = reinterpret_cast<const unsigned char *>(e); *p && lower.size() < 8; ++p)
+                lower.push_back(static_cast<char>(std::tolower(*p)));
+            return !(lower == "0" || lower == "false" || lower == "off" || lower == "no");
+        };
+        auto envDoubleNonNeg = [](const char *name, double fallback) {
+            const char *e = std::getenv(name);
+            if (!e || !*e)
+                return fallback;
+            char *end = nullptr;
+            const double v = std::strtod(e, &end);
+            return (end != e && std::isfinite(v) && v >= 0.0) ? v : fallback;
+        };
+        static const bool skipDupEnv = envFlagDefaultOn("PS2X_SKIP_DUP_PRESENT");
+        static const bool dedupEnv = envFlagDefaultOn("VCS_PRESENT_DEDUP");
+        static const double dedupMs = envDoubleNonNeg("VCS_PRESENT_DEDUP_MS", 50.0);
+        static const double repeatMs = envDoubleNonNeg("PS2X_PRESENT_REPEAT_MS", 8.0);
+        using HostTimePoint = decltype(ps2x::hostNow());
+        static HostTimePoint s_lastPresentTime{};
+        static HostTimePoint s_lastNewPicture{};
+        static int s_lastPresentW = 0, s_lastPresentH = 0;
+        const auto nowPresent = ps2x::hostNow();
+        const bool winResized = (windowWidth != s_lastPresentW || windowHeight != s_lastPresentH);
+        const bool newPicture = ps2LastFramesTaken() > 0u && !gsHwLastBatchBlank();
+        if (newPicture)
+            s_lastNewPicture = nowPresent;
+        const double sinceLastPresentMs = s_lastPresentTime.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(nowPresent - s_lastPresentTime).count()
+            : 1e9;
+        const double sinceLastNewPictureMs = s_lastNewPicture.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(nowPresent - s_lastNewPicture).count()
+            : 1e9;
+        PS2PresentDedupInput dedupIn{};
+        dedupIn.dedupEnabled = skipDupEnv && dedupEnv;
+        dedupIn.repeatEnabled = skipDupEnv && (repeatMs > 0.0);
+        dedupIn.hwRenderer = hwRenderer() != nullptr;
+        dedupIn.movieActive = movieShown;
+        dedupIn.movieUpdated = movieUpdated;
+        dedupIn.winResized = winResized;
+        dedupIn.burstCapture = g_burst.left > 0;
+        dedupIn.frameStats = frameStats;
+        dedupIn.lastBatchBlank = gsHwLastBatchBlank();
+        dedupIn.framesTaken = ps2LastFramesTaken();
+        dedupIn.sinceLastPresentMs = sinceLastPresentMs;
+        dedupIn.sinceLastNewPictureMs = sinceLastNewPictureMs;
+        dedupIn.dedupMs = dedupMs;
+        dedupIn.repeatMs = repeatMs;
+        const bool presentThisTick = ps2ShouldPresentHostTick(dedupIn);
         spikeT[3] = SpikeClock::now();
-        present::drawWindow(shownTex, srcWidth, srcHeight, aspect, windowWidth, windowHeight, frameAspect);
+        if (presentThisTick)
+            present::drawWindow(shownTex, srcWidth, srcHeight, aspect, windowWidth, windowHeight, frameAspect);
         spikeT[4] = SpikeClock::now();
 
         // [gta-recomp] control channel (runtime/ps2_control.h): screenshots render the same picture off-screen, so
@@ -3384,7 +3645,23 @@ void PS2Runtime::run()
         }
         ps2control::pump(capturePng, shootPng, [this] { requestStop(); });
         present::setFrameInputTime(gsHwShownInputNs()); // [gta-recomp] input-to-screen delay (PS2X_RHI_STATS)
-        present::present();
+        prevPresentThisTick = presentThisTick;
+        const bool canOverlapBottom = !prePresentGuardOn || !hostTickedThisFrame ||
+            (unpacedStreak >= 4u && std::chrono::duration<double, std::milli>(SpikeClock::now() - topTickAt).count() >= 4.0);
+        // (not with Anti-Lag 2: it would read the next frame's input before the wait that makes it recent)
+        if (prePresentTickOn && !present::antiLag() && g_hostPaced.load(std::memory_order_relaxed) && !leadRan && canOverlapBottom)
+        {
+            platform::pumpEvents(false);
+            ps2HostTick(false, false);
+            prePresentTicked = true;
+        }
+        if (presentThisTick)
+        {
+            present::present();
+            s_lastPresentTime = ps2x::hostNow();
+            s_lastPresentW = windowWidth;
+            s_lastPresentH = windowHeight;
+        }
         spikeT[5] = SpikeClock::now();
         if (spikeMs > 0.0)
         {
@@ -3406,19 +3683,32 @@ void PS2Runtime::run()
         // ready just in time instead of a host frame late. PS2X_FRAME_LEAD=0: at the host frame's start (no lead);
         // PS2X_FRAME_LEAD_MARGIN_US=<us> (1500).
         {
-            static const bool leadOn = [] {
+            static const int leadMode = [] {
                 const char *e = std::getenv("PS2X_FRAME_LEAD");
-                return !(e && e[0] == '0');
+                if (!e || !*e)
+                    return 0;
+                if (e[0] == '0')
+                    return 0;
+                if (e[0] == '2' || std::strcmp(e, "force") == 0)
+                    return 2;
+                return 1;
             }();
             static const int64_t marginNs = [] {
                 const char *e = std::getenv("PS2X_FRAME_LEAD_MARGIN_US");
                 return (e && *e ? std::atoll(e) : 1500ll) * 1000ll;
             }();
             const int64_t build = gsHwFrameBuildNs();
-            const bool lead = leadOn && g_hostPaced.load(std::memory_order_relaxed) && build > 0;
-            platform::setFrameLead(lead ? static_cast<uint64_t>(build + marginNs) : 0u, [] {
+            const uint64_t period = platform::framePeriodNs();
+            const uint64_t leadTotal = (build > 0 && build + marginNs > 0) ? static_cast<uint64_t>(build + marginNs) : 0ull;
+            // Frame lead cuts latency only when genuine idle slack exists inside the host period; when build + margin
+            // approaches or exceeds period (e.g. 100 Hz / 10 ms), early lead wakes stall GameThread into sawtooth drops.
+            const bool hasSlack = (leadMode == 2) ||
+                                  (period > 0ull && leadTotal * 4ull <= period * 3ull && leadTotal + 2000000ull < period);
+            const bool lead = (leadMode != 0) && hasSlack && g_hostPaced.load(std::memory_order_relaxed) &&
+                              build > 0 && !prePresentTicked;
+            platform::setFrameLead(lead ? leadTotal : 0u, []() -> bool {
                 platform::pumpEvents(false);
-                ps2HostTick(true);
+                return ps2HostTick(true);
             });
         }
         platform::waitNextFrame();
@@ -3452,4 +3742,17 @@ void PS2Runtime::run()
     platform::shutdown();
 
     RUNTIME_LOG("[run] exiting loop");
+}
+
+// [gta-recomp][sa] VRNEXT writes stepped 23-bit LFSR R into ft (ps2_runtime.h / vu_translation_helpers.cpp).
+bool ps2Vu0RnextWrites()
+{
+    static const bool on = [] {
+        const char *v = std::getenv("VCS_VU0_RNEXT");
+        if (v && v[0] == '0')
+            return false;
+        const char *e = std::getenv("PS2X_VU0_RNEXT");
+        return !(e && e[0] == '0');
+    }();
+    return on;
 }

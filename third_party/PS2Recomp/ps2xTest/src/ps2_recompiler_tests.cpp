@@ -1905,5 +1905,95 @@ void register_ps2_recompiler_tests()
             t.IsTrue(PS2Recompiler::ClampFilenameLength("ReallyLongFunctionNameReallyLongFunctionNameReallyLongFunctionName_0x12345678", ".cpp", 50).rfind("0x12345678") != std::string::npos, "Function name must mantain the function address at the end, if present");
             
         });
+
+        // [gta-recomp][sa] ConfigManager register_split bounds/round-trip and multi-part + stale cleanup check
+        tc.Run("ConfigManager parses/clamps register_split and output removes stale part files", [](TestCase &t) {
+            namespace fs = std::filesystem;
+            const auto uniqueSuffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const fs::path tempRoot = fs::temp_directory_path() / ("ps2recomp-register-split-" + uniqueSuffix);
+            std::error_code ec;
+            fs::remove_all(tempRoot, ec);
+            fs::create_directories(tempRoot / "out", ec);
+
+            const fs::path elfPath = tempRoot / "test.elf";
+            const fs::path cfgPath = tempRoot / "test.toml";
+            const fs::path outPath = tempRoot / "out";
+            t.IsTrue(writeMinimalMipsElfWithCodeAndDataFunctionSymbols(elfPath), "ELF fixture should be written");
+
+            {
+                std::ofstream cfg(cfgPath);
+                cfg << "[general]\n";
+                cfg << "input = \"" << elfPath.generic_string() << "\"\n";
+                cfg << "output = \"" << outPath.generic_string() << "\"\n";
+                cfg << "register_split = 999\n";
+            }
+
+            ConfigManager mgr(cfgPath.string());
+            const RecompilerConfig loadedHigh = mgr.loadConfig();
+            t.Equals(loadedHigh.registerSplit, static_cast<uint32_t>(256u),
+                     "register_split above 256 should clamp to 256");
+
+            {
+                std::ofstream negCfg(cfgPath);
+                negCfg << "[general]\n";
+                negCfg << "input = \"" << elfPath.generic_string() << "\"\n";
+                negCfg << "output = \"" << outPath.generic_string() << "\"\n";
+                negCfg << "register_split = -3\n";
+            }
+            const RecompilerConfig loadedLow = ConfigManager(cfgPath.string()).loadConfig();
+            t.Equals(loadedLow.registerSplit, static_cast<uint32_t>(0u),
+                     "negative register_split should clamp to 0");
+
+            RecompilerConfig toSave = loadedHigh;
+            toSave.registerSplit = 12u;
+            const fs::path savedPath = tempRoot / "saved.toml";
+            ConfigManager(savedPath.string()).saveConfig(toSave);
+            const RecompilerConfig reloaded = ConfigManager(savedPath.string()).loadConfig();
+            t.Equals(reloaded.registerSplit, static_cast<uint32_t>(12u),
+                     "saved config should preserve register_split");
+
+            {
+                std::ofstream stale(outPath / "register_functions_part99.cpp");
+                stale << "// stale\n";
+            }
+            {
+                std::ofstream multiCfg(cfgPath);
+                multiCfg << "[general]\n";
+                multiCfg << "input = \"" << elfPath.generic_string() << "\"\n";
+                multiCfg << "output = \"" << outPath.generic_string() << "\"\n";
+                multiCfg << "entry_points = [\"0x00100004\"]\n";
+                multiCfg << "register_split = 2\n";
+            }
+            {
+                PS2Recompiler multiRecomp(cfgPath.string());
+                t.IsTrue(multiRecomp.initialize(), "multi-part recompiler initialize should succeed");
+                t.IsTrue(multiRecomp.recompile(), "multi-part recompiler recompile should succeed");
+                multiRecomp.generateOutput();
+                t.IsTrue(fs::exists(outPath / "register_functions.cpp"), "register_functions.cpp should be written");
+                t.IsTrue(fs::exists(outPath / "register_functions_part00.cpp"), "part00 should be written");
+                t.IsTrue(fs::exists(outPath / "register_functions_part01.cpp"), "part01 should be written");
+                t.IsFalse(fs::exists(outPath / "register_functions_part99.cpp"),
+                          "stale register_functions_part99.cpp must be removed when split shrinks");
+            }
+
+            {
+                std::ofstream singleCfg(cfgPath);
+                singleCfg << "[general]\n";
+                singleCfg << "input = \"" << elfPath.generic_string() << "\"\n";
+                singleCfg << "output = \"" << outPath.generic_string() << "\"\n";
+                singleCfg << "register_split = 1\n";
+            }
+            PS2Recompiler singleRecomp(cfgPath.string());
+            t.IsTrue(singleRecomp.initialize(), "single-file recompiler initialize should succeed");
+            t.IsTrue(singleRecomp.recompile(), "single-file recompiler recompile should succeed");
+            singleRecomp.generateOutput();
+            t.IsTrue(fs::exists(outPath / "register_functions.cpp"),
+                     "register_functions.cpp should be written");
+            t.IsFalse(fs::exists(outPath / "register_functions_part00.cpp") ||
+                          fs::exists(outPath / "register_functions_part01.cpp"),
+                      "stale split part files must be removed when switching to register_split = 1");
+
+            fs::remove_all(tempRoot, ec);
+        });
     });
 }

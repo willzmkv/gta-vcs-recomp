@@ -23,3 +23,7 @@
 00370c70 2a30 30
 003abaa0 2b50 256
 003ac2a0 3350 122
+
+# [gta-recomp][sa] Untimed copies run on the host at MSCAL instead of the VU1 (runtime/ps2_vu1_untimed.h, src/game/vcs_hle_untimed.cpp).
+@untimed vcs_setup_2b50 003abaa0 003ac2a0
+@untimed_segs vcs_0030_d0629d8e 0:2ac130:256 800:2ac930:256 1000:2ad130:256 1800:2ad930:256 2000:2ae130:224 2700:2f13d0:158 2bf0:2d08f0:112
