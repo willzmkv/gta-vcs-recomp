@@ -3126,9 +3126,9 @@ Found by a helper agent reading the decompiled code (its findings are also the h
   as a size-0 corona with the lamps' texture (so the pass makes an Im2D call with their texture, blend and depth test
   every frame), and that call's vertices are replaced by a triangle list of every far lamp's quad (in guest memory at
   `0x7C00000`); a lamp the game draws itself gets the complement of its alpha.
-- Which sprite routine: `CCoronas::Render` draws a corona with the default texture (`*0x487778`) and the flares through
-  `FUN_003A03A8` (Im2D return `0x3A07A8`) with the depth test off, and any other texture - the lamps' - through
-  `FUN_003A0D08` (return `0x3A1260`; `FUN_003A12B0`, return `0x3A18A0`, when slot +0 is set) with it on. The far lamps
+- Which sprite routine: `CCoronas::Render` draws a corona with the default texture (`*0x487778`: the cars' lights) and
+  the flares through `FUN_003A03A8` (Im2D return `0x3A07A8`), and any other texture - the lamps' - through
+  `FUN_003A0D08` (return `0x3A1260`; `FUN_003A12B0`, return `0x3A18A0`, when slot +0 is set), depth tested. The far lamps
   ride the lamps' call, so they are depth tested like the game's own. Im2D vertex alpha 0 is dropped by the renderer: the
   first version wrote 0 and rode the flares' call - nothing far was ever seen (found with the F12 draw log,
   `PS2X_HW_DUMP_ALLVERTS=1`: the injected vertices at alpha 0 in a `ztst=1` draw). A far lamp keeps at least 3 px of half
@@ -3175,6 +3175,29 @@ Found by a helper agent reading the decompiled code (its findings are also the h
   bits of u and v (1.15) with bit 4 set and alpha 0xFE as the mark, and the renderer (gs_hw.cpp `recordPrimitive`,
   PATH2 only) adds it back. Traffic lights far: half the lamps' reach, colour x 0.5 (the player: seen as far as the
   lamps they looked unreal).
+- **Coronas small far away, huge up close** (the player, 2026-12-27, at 21:9). Measured on one avenue lamp (its 2dfx: size
+  4 m, shown to 300 m; the ordinary posts': 2 m, 100 m) with `VCS_TRACE_CORONA=1` (what the game's sprite routines get)
+  and `VCS_HD_CORONADEBUG=6` (the far quads). Two causes:
+  - *Width.* `CalcScreenCoors` divides its width by the aspect global `0x487488`, which stays 4:3 under Hor+: every
+    corona and flare was `aspectWidening()` times too wide (1.33 at 16:9, 1.78 at 21:9). The half width (`$f15`) is now
+    corrected on entry to the sprite routines, by `CCoronas::Render`'s return addresses (`0x27C9D4` / `0x27CC90` in
+    `0x3A03A8`, `0x27CA98` in `0x3A12B0`, `0x27CB44` in `0x3A0D08`; `vcs_display.cpp`, `VCS_CORONA_ASPECT=0`), and the
+    far quads take the same factor. Unchanged at 4:3.
+  - *Hand-over.* The far quad was capped (3.5 of 448 pixels of half height at 290 m) while the game's own faded in at
+    9.3: 2.6 times beyond perspective between 300 and 150 m (1.6 for the ordinary posts). A steady lamp (types 0 / 1)
+    now has the game's size up to its show distance and eases to the capped size at the reach (`farSize`,
+    `VCS_HD_CORONA_EASE=0`); signs and traffic lights stay capped. Both then measure the same from 290 to 160 m.
+  - The registered size is the 2dfx size times the time cycle's SpriteSize (`+0x32FC`), which differs by weather: at
+    about 2:00, 1.2 (type 6), 1.5 (0, 1, 3, 5), 2.1 (2), 2.6 (4, 7). So an avenue lamp's glow is 6 m in one weather
+    and 10.6 m in another. That is the game's own data, left as it is.
+- **Coronas and what hides them** (the player's report of 2026-12-27, a lamp's glow in front of the building that hides
+  it: not reproduced). The depth test is per slot: `CCoronas::Render` sets render state 4 from bit 0 of the slot's +0x48
+  (`FUN_00175198` case 4 writes the GS's TEST: `0x50000`, ZTST GEQUAL, or `0x30000`, ALWAYS, when the bit is set). No slot
+  had bit 0 at 49 points over both islands at 1:00, and the draw log (F12) shows the lamps', the far lamps' and the cars'
+  lights with `ztst=2` (the cars' were noted here as untested before: wrong). Bit 3, the cars' lights, adds a line of
+  sight test (`FUN_0018FC88`) repeated every 2000 ms, its result in bit 4. With `VCS_HD_CORONADEBUG=3` the lamps behind
+  walls show, without it none did, in the same 12 views (3440x1440, FSR 4.1). Levels 3 to 5 draw in front of everything:
+  no evidence for a depth bug.
 
 ### 9l. Parked cars: the car generators (2026-11-12)
 
@@ -4499,7 +4522,7 @@ measured with `tools/melee_check.py`.
 ## 12i. Cutscene `SET_CHAR_VISIBLE` bit 51 & `CClouds::Render` Moon (`2026-11-27`)
 - **`op_0200` (`0x00416630`) vs `CPed::Render` (`0x00201300`) / `CPlayerPed::Render` (`0x0023A2C8`):** `SET_CHAR_VISIBLE(ped, FALSE)` clears `entity + 0x48` bit 19 (`~(1ULL << 19)`) and sets bit 51 (`1ULL << 51`). Only `CPlayerPed::Render` checks bit 51 before reaching `CEntity::Render` (`0x003C3E58`); non-player `CPed::Render` does not, so hidden non-player `CPed` models (such as cutscene dummy `L19` in `ch_mart` `MAR_A3`) render if scanned. `vcs_script_fixes.cpp` (`pedRenderVisibilityFix`, toggle `VCS_CUTSCENE_VISIBILITY_FIX=0`) adds the bit-51 early return on `0x00201300`.
 - **`CClouds::Render` (`0x0018CE80`) Moon gate & Hor+ scaling (`vcs_display.cpp`, `VCS_MOON_FIX=0`):** calls `FUN_0039FED8` (`0x0018CF44`, return `0x0018CF4C`) before Moon setup, tests `fabsf(Hours*60 + Minutes + Seconds/60 - 180.0f) < 180.0f` (hiding the Moon from dusk until midnight), zeros alpha whenever `CloudCoverage` (`0x004CD2C8`) or `Foggyness` (`0x004CD14C`) hits `1.0f` (`weather=1, 2, 3, 5, 6`, plus `CWeather::Update` `0x3E3D10..0x3E3D64` checking `OldWeatherType` `0x004CD29E` twice and pinning `0x004CD14C = 1.0f` across the entire transition hour after `weather=3`), and sizes `RenderOneXLUSprite` (`0x003A03A8`, called at `0x0018D1AC`) from `CalcScreenCoors` (`0x0039FC48`) `outW` without correcting for Hor+ `aspectWidening()`. `drawFixedMoon` (matching unique return PCs `0x0018CF4C` / `0x0018D1AC` under `CheckpointDeferGuard` rather than a thread-local flag, immune to `EeScheduler::checkpointDue` unwinds) renders across `19:00..06:00` (peak `180 * (1 - 0.40*fog) * (1 - 0.35*rain) * (1 - 0.35*cloud)` across `20:30..05:00`) with `halfW = halfH * (640.0f / 448.0f) / ((4.0f / 3.0f) * aspectWidening())`.
-- **The Moon's size while driving (2026-12-24, the player's report):** three things changed it. (1) `RenderOneXLUSprite` (`0x003A03A8`) cuts each corner to a whole pixel of 640x448 (`Im2D` vertices are s16), so width and height moved by one, each on its own. (2) `CalcScreenCoors` (`0x0039FC48`) gives `448 / depth` along the camera's direction, so the disc grew towards the sides. (3) `CCam` `+0x1A8` from `TheCamera` (`0x006F4678`, per camera `0x270`) is `tan(35 deg) / tan(FOV / 2)`: a fast car's camera opens from 70 to 80 degrees, 0.84. Now its size comes from the distance (always 101.1), the factor only counts above 1 (scopes), and the packet `FUN_002FB690` has just written gets corners in sixteenths of a pixel. Driven down the avenue: width 62 to 106 pixels and 171 changes in 1,065 frames before, one size after. `VCS_TRACE_MOON=1` logs both. Stars and coronas still go through (1).
+- **The Moon's size while driving (2026-12-24, the player's report):** three things changed it. (1) `RenderOneXLUSprite` (`0x003A03A8`) cuts each corner to a whole pixel of 640x448 (`Im2D` vertices are s16), so width and height moved by one, each on its own. (2) `CalcScreenCoors` (`0x0039FC48`) gives `448 / depth` along the camera's direction, so the disc grew towards the sides. (3) `CCam` `+0x1A8` from `TheCamera` (`0x006F4678`, per camera `0x270`) is `tan(35 deg) / tan(FOV / 2)`: a fast car's camera opens from 70 to 80 degrees, 0.84. Now its size comes from the distance (always 101.1), the factor only counts above 1 (scopes), and the packet `FUN_002FB690` has just written gets corners in sixteenths of a pixel. Driven down the avenue: width 62 to 106 pixels and 171 changes in 1,065 frames before, one size after. `VCS_TRACE_MOON=1` logs both. Stars and the game's coronas still go through (1); the coronas' width under Hor+ is corrected since 2026-12-27 (9k).
 
 ## 12j. Double-buffered DMA packet buffer expansion (`0x00520F90` -> `2 x 2 MB`, `2026-11-28`)
 - **PS2 limit & PC overflow (`0x00520F90` / `FUN_00476770` / `FUN_00478628`):** the guest DMA packet object at `0x00520F90` allocates two alternating `0x000E6670` (`~921 KB`) halves inline starting at `+0x20` (`0x00520FB0` and `0x00607620`). Under 21:9 + `VCS_HD_RADIUS=3` + `VCS_VIEW_DISTANCE=1000` + `VCS_SECTOR_EXTEND=650` while driving at high speed (`194 km/h`), per-frame packet traffic hits `933..952 KB` (up to `1446 KB` under `VCS_RSL_ITEMS=0`), crossing guest cutoff thresholds (`FUN_00478628 <= 0x12BFF` / `<= 0x50` or high `FUN_00476770` usage) and causing massive single-frame sector/prop dropouts (`74–86` missing sectors in `[hdworld-drop]`).

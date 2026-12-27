@@ -9,6 +9,7 @@
 #include "game/vcs_bugshot.h"
 #include "game/vcs_diag.h"
 #include "game/vcs_display.h"
+#include "game/vcs_world_hd_coronas.h"
 #include "game/vcs_hud.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_guest.h"
@@ -476,6 +477,36 @@ namespace vcs
                         ++bad;
                 }
                 std::fprintf(stderr, "[selftest] %s the Moon's corners (%u places wrong)\n", bad ? "FAIL" : "ok  ", bad);
+                if (bad)
+                    ++fails;
+            }
+
+            // 1c2. Coronas: round at every aspect; a steady far lamp the game's size where the game draws it, never smaller on
+            // the screen as it comes closer, and without a step.
+            {
+                uint32_t bad = 0u;
+                const float was = vcs::aspectWidening();
+                for (const float aspect : {4.0f / 3.0f, 16.0f / 9.0f, 3408.0f / 1440.0f})
+                {
+                    vcs::setAspectWidening(aspect / (4.0f / 3.0f));
+                    // CalcScreenCoors' width per height, in 640 x 448 pixels shown at `aspect`
+                    const float shown = 1.4285715f / (4.0f / 3.0f) * vcs::coronaWidthFactor() * (aspect / (640.0f / 448.0f));
+                    bad += std::fabs(shown - 1.0f) > 0.001f;
+                }
+                vcs::setAspectWidening(was);
+                using vcs::world_hd_coronas::farSize;
+                for (const float show : {100.0f, 300.0f})
+                    for (const float size : {1.0f, 2.0f, 4.0f})
+                    {
+                        bad += farSize(size, show, false, show * 0.5f, 720.0f) != size;
+                        for (float d = 720.0f; d > 20.0f; d -= 1.0f)
+                        {
+                            const float a = farSize(size, show, false, d, 720.0f), b = farSize(size, show, false, d - 1.0f, 720.0f);
+                            bad += b / (d - 1.0f) < a / d || std::fabs(a - b) > 0.02f;
+                        }
+                    }
+                bad += farSize(5.0f, 100.0f, true, 90.0f, 720.0f) != 1.25f;
+                std::fprintf(stderr, "[selftest] %s the coronas' shape and far size (%u wrong)\n", bad ? "FAIL" : "ok  ", bad);
                 if (bad)
                     ++fails;
             }
