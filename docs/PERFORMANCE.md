@@ -1592,3 +1592,15 @@ switches cost 8 MB and then nothing. glibc raises the size from which a block is
 blocks stayed in the arena of each thread that had used one. With the threshold fixed at 2 MB: 24 switches +113 MB -> -10 MB, 32
 more +1 MB, and the save starts at 430 MB instead of 494. Uncapped at four spots, side by side: 133.2 / 133.6, 102.9 / 100.9, 76.8 /
 76.4, 119.1 / 119.8 fps, at most 4 page faults a frame. Windows' heap gives blocks of a megabyte and more a mapping of their own.
+
+**What is left of the growth** (2026-12-26, Linux, on an invisible KWin at 1080p, FSR 4.1, the AI driving). Memory of the process's
+own (RssAnon), with a new spot every 58 s for 110 minutes: 859 MB after 1 minute, 1052 after 30, 1070 after 60, 1080 after 80, 1093 at
+the end - 0.8, 0.5 and 0.3 MB a minute over the three half hours from minute 20, in steps with flat stretches between. Its parts:
+
+- The recordings (`VCS_RSL_RECORDINGS_MB`, 256): a spot every 20 s for 15 minutes ends at 988 MB with 256 and at 840 with 64, the
+  recordings holding 243 and 53 MB. They fill as new streets are driven, then stay under the limit.
+- Window and full screen: 695 switches in 50 minutes left nothing behind; the two states differ by about 15 MB.
+- The disc image is mapped: the pages read of it count in the process's total (459 MB after 46 minutes) and are the system's to take
+  back. They, not a leak, are why the total (VmRSS) goes on rising, to 1804 MB here.
+
+Not found: what the last small steps are. Lists that double when they are full would look like them.
