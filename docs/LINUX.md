@@ -179,3 +179,26 @@ and both render threads left at their defaults.
 | The GitHub issues round of 2026-11-10 (0.2.5's changes: Purple Haze, the radio wheel, rotor damage, F12, the graphics card) | done (2026-11-10; PROGRESS.md milestone 9 has the numbers): first behind a locked desktop on the null renderer, then on the HD 520 with the window shown - all pass (`haze_check.py` with its picture, `controls_check.py` 75 of 75, `shakedown.py`), 57.5 fps at a 60 cap as before; the Vulkan backend got its `[rhi] graphics cards` line. 2026-11-12: merged with the setting's list of cards by name; the list, the "(integrated)" mark and the one log line seen on the HD 520. Not checked: a ThinLTO build, two cards |
 | Performance on this laptop (i5 Skylake, HD 520: the "modest hardware" target) in PERFORMANCE.md | 30 locked (original timing), 60 locked at a 60 cap, ~83 shown fps uncapped (frame-rate independent; PERFORMANCE.md 16-18) |
 | `exp/native-cxx` on Linux (the direct arena, FSR 3.1 / 4.1's code, the global menu) | builds and runs (2026-12-26, CachyOS, clang 23, ThinLTO, RX 7700 XT / RADV 26.3.3; the launcher too). Fixed: AMD's header's `__declspec` (`src/rhi/fsr.h`), missing `<cstring>`s, the arena's signal handler (it ran with the default MXCSR: PS2RECOMP_PATCHES.md), the graphics card's name wider than its menu row (RADV and NVK append the chip and compiler in brackets: left out unless two cards would read the same), a new game stuck behind the loading bar with original timing and a low `Population distance` (game-internals.md 4). `VCS_SELFTEST` 0 failures on null and Vulkan with validation, `gmenu_check.py --backends vulkan` 114 of 114. Regression: every pass / fail step passes, no crash; the tour's one falling spot (-925, 1175) is the Windows run's of 2026-11-18 too. Not checked: the reference scenes against Windows (no baseline kept), a window on screen, sound by ear, a physical gamepad. FSR 3.1 / 4.1 work since 2026-12-26 (AMD's Windows DLL in the game's own loader: NATIVE_RENDERER.md "FSR 3.1 and 4.1"), checked on this card only |
+
+## The Windows game built and tested on Linux (2026-12-27)
+
+No Windows PC is left to test releases on, so `vcs.exe` is cross-compiled here and run under Proton. The source stays as it is; the
+build folder is one of its own (`../vcs-agent-build-wincross`).
+
+- **Compiler**: the Linux archive of the llvm-mingw release `tools/toolchain.py` pins (`...-ucrt-ubuntu-22.04-x86_64.tar.xz`), a CMake
+  toolchain file with `CMAKE_SYSTEM_NAME Windows` and the `x86_64-w64-mingw32-` programs, and CMake run directly with the options
+  `toolchain.configure` passes. **`-DPS2X_ENABLE_AGRESSIVE_LOGS=OFF` among them**: it is on by default, and the game then writes every
+  guest call to `ps2_log.txt` (over 1 GB, 80 ms a frame instead of 4).
+- **Shaders**: `tools/hlsl_dxbc.py` needs Microsoft's `d3dcompiler_47.dll`. A wrapper given as `Python3_EXECUTABLE` copies the headers a
+  Windows build of the same shader sources left in `release/src/render/shaders/dxbc`. When a shader changes, they must be made again.
+- **Running**: a script named `vcs` beside `vcs.exe` starts it with Proton's `runinprefix` (the verb that passes the output on), a
+  prefix per control port, `Z:` paths, and `WINEDLLOVERRIDES="d3d11,d3d10core,d3d9,dxgi,d3d12,d3d12core=n"`: without it Wine's own D3D12
+  answers, as an "ATI Radeon HD 5600", and the self-test's GPU culling fails. `VCS_BUILD_DIR=<folder>` then makes the tools use it. Two
+  games of the same check need two build folders, or they write one log.
+- **What it covers**: that it compiles, the game's logic, both renderers through vkd3d-proton and RADV. Not Windows' own heap, its
+  graphics drivers, or the launcher's installation.
+
+First result (`exp/native-cxx`): the branch did not compile for Windows (`std::abs` without `<cstdlib>`, `display_pace.h`). With that
+fixed, on D3D12 and Vulkan: `radar_check`, `hud_check`, `gps_check`, `limits_check`, `fsr_check` pass and 25 minutes of driving in a
+visible window, switched to full screen and back, with FSR 4.1.2 ran at 60 fps without a crash; the self-test (0 failures) and
+`distance_check` on D3D12.
