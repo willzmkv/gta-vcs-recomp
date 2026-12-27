@@ -2030,9 +2030,11 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   file cannot carry an icon of its own: the file manager shows one only for the shortcut the launcher makes.
 - `make_icon.py` without `--header` still draws the old icons and would replace the artwork; its help says so.
 
-## 2026-12-27 - The GPS keeps to the streets
+## 2026-12-27 - The GPS keeps to the streets and ends with the arrival
 
-- The player's report: the way went between houses.
+- The player's report: the way went between houses, and the destination stayed on after they had reached it.
 - What the traffic is kept out of (alleys, yards, the beach, a footbridge) is no way through any more, even where that makes the way
   longer, and for a place on a long alley the way ends on the street beside it. From the airport's edge to the street across the water it is about 1,450 m by the streets, 254 m over the footbridge.
-- For a destination on a house the line stops on the street in front of it.
+- For a destination on a house the line stops on the street in front of it, and being there counts as the arrival. A destination
+  more than 80 m from any road goes only when the player is within 20 m of it.
+- With the GPS off the destination stays until the player removes it, as in the original.

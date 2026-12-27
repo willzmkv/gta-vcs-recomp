@@ -4608,6 +4608,10 @@ water nodes were found by olaftnt (gothamor/gta-vcs-recomp, PR 183); the lanes w
   Only the beach and the airfield, with no street near, still have longer stretches. The last straight line to the destination is drawn up to 8 m (it was 15 m).
 - Some streets run under the map picture's white blocks (the docks near -936, -1326; -30, -1307): the picture is off there, from
   above they are streets.
+- The game never takes the player's own destination off. With the GPS on, `gps::arrived` does, at the frame kick with the game's own
+  routine: within 20 m of it, or of the way's end when that is less than 80 m from it (half of the places on buildings are over 39 m
+  from a road). The player must have been away from that one of
+  the two since it was set: a house beside the street they stand on would go at once otherwise. Mission marks are never touched.
 - Radar: `FUN_00113418` draws the marks, for the HUD and for the game's pause map (`+0x1AD9` set); `FUN_00114C98` world to radar
   (middle `0x4D3E68`, sine / cosine `0x4D3E70` / `74`, range `+0x1AC8`), `FUN_00114758` radar to the screen. The line goes out
   before it, by `drawHudStrips` (`vcs_hud.cpp`): `RwIm2D` takes whole pixels, so the packet's places are rewritten in sixteenths, as

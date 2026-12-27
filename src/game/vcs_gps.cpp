@@ -43,7 +43,7 @@ namespace vcs::gps
         constexpr uint32_t kOptions = 0x0048F3D0u, kRadarMiddle = 0x004D3E68u, kRadarSin = 0x004D3E70u, kRadarCos = 0x004D3E74u;
         constexpr uint32_t kScaleX = 0x0048A0D8u, kScaleY = 0x0048A0DCu; // the 2D's units (480x272) to pixels
         constexpr float kArrived = 20, kShortLeg = 15, kOffRoute = 30;  // metres
-        constexpr float kOnRoad = 8, kStreetNear = 100, kLongAlley = 60;
+        constexpr float kOnRoad = 8, kStreetNear = 100, kLongAlley = 60, kEndNear = 80;
         constexpr uint32_t kOwnColour = 0xFF0000;                       // as the game paints the destination's mark
 
         enum Mode { Off, InVehicle, Always };
@@ -551,6 +551,31 @@ namespace vcs::gps
         return out;
     }
 
+    bool arrived(const uint8_t *ram)
+    {
+        // The destinations the player has been away from, and from the way's end: one set right here is no arrival yet.
+        static uint32_t left = 0, leftEnd = 0;
+        if (g_mode.load(std::memory_order_relaxed) == Off || rd32(ram, kArea))
+            return false;
+        const map::Trip trip = map::trip(const_cast<uint8_t *>(ram));
+        const auto own = std::find_if(trip.goals.begin(), trip.goals.end(), [](const map::Goal &g) { return g.own; });
+        if (!trip.player || own == trip.goals.end())
+            return false;
+        const bool there = std::hypot(own->x - trip.x, own->y - trip.y) < kArrived;
+        if (!there)
+            left = own->mark;
+        bool atEnd = false;
+        if (g_own.have && g_own.mark == own->mark && g_own.way.arrives) // off the road: where the way ends, unless that is far from it
+        {
+            const MapPoint end = g_own.way.points.back();
+            atEnd = std::hypot(end.x - trip.x, end.y - trip.y) < kArrived;
+            if (!atEnd)
+                leftEnd = own->mark;
+            atEnd = atEnd && std::hypot(end.x - own->x, end.y - own->y) < kEndNear;
+        }
+        return (there && left == own->mark) || (atEnd && leftEnd == own->mark);
+    }
+
     void registerSettings()
     {
         settings::Spec s;
@@ -559,7 +584,7 @@ namespace vcs::gps
         s.section = "Radar";
         s.label = "GPS route";
         s.help = "A line along the roads to the destination you set on the map and to the mission's mark, on the radar and the "
-                 "map. In a vehicle: on the radar only while you are in one.";
+                 "map. In a vehicle: on the radar only while you are in one. The destination is taken off when you get there.";
         s.type = settings::Type::Choice;
         s.choices = {{"Off", Off}, {"In a vehicle", InVehicle}, {"Always", Always}};
         s.defaultValue = Off;
