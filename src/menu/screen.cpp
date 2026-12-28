@@ -37,6 +37,7 @@ namespace menuscreen
         constexpr const char *kPageIds[kPageCount] = {"hub", "game", "map", "brief", "stats", "settings", "mods", "trainer", "quit"};
 
         int g_page = kHub;
+        bool g_saveOnly = false; // opened directly on Save Game from a safehouse: back closes to the game
         int g_hubRow = 0, g_tab = 0, g_row = 0;
         float g_scroll = 0, g_scrollTo = 0; // units
         float g_bar = -1;                   // the selection's y, eased (units; -1: jump there)
@@ -928,6 +929,7 @@ namespace menuscreen
     void reset(const std::string &page)
     {
         settings::refresh();
+        g_saveOnly = false;
         const size_t colon = page.find(':');
         const std::string id = page.substr(0, colon);
         go(kHub);
@@ -937,10 +939,24 @@ namespace menuscreen
                 go(i);
         if (colon != std::string::npos)
         {
-            const std::vector<std::string> names = settingsTabs();
-            for (size_t i = 0; i < names.size(); ++i)
-                if (names[i] == page.substr(colon + 1))
-                    g_tab = int(i);
+            const std::string sub = page.substr(colon + 1);
+            if (g_page == kGame && sub == "save")
+            {
+                g_saveOnly = true;
+                if (vcs::menu::ListSource *list = source())
+                {
+                    const std::vector<ListRow> rows = list->rows();
+                    if (!rows.empty() && rows[0].enabled)
+                        list->select(0);
+                }
+            }
+            else
+            {
+                const std::vector<std::string> names = settingsTabs();
+                for (size_t i = 0; i < names.size(); ++i)
+                    if (names[i] == sub)
+                        g_tab = int(i);
+            }
         }
     }
 
@@ -1063,8 +1079,11 @@ namespace menuscreen
                 break;
             const char *name = g_page == kTrainer ? "TRAINER" : g_page == kGame ? tr("GAME") : tr("QUIT GAME");
             const std::string page = list->title();
+            const bool hadTitle = !page.empty();
             page.empty() ? title(nullptr, name) : title(name, page.c_str());
             if (!gameList(*list, keys))
+                return false;
+            if (g_saveOnly && g_page == kGame && hadTitle && list->title().empty())
                 return false;
             break;
         }
@@ -1138,7 +1157,19 @@ namespace menuscreen
         if (nav.back || what == kBack || (platform::input.pressed[platform::kMouseRight] && !overKey))
         {
             if (vcs::menu::ListSource *list = source(); list && list->back())
+            {
+                if (g_saveOnly && g_page == kGame && list->title().empty())
+                {
+                    cue(Cue::Back);
+                    return false;
+                }
                 turnPage(list->row());
+            }
+            else if (g_saveOnly && g_page == kGame)
+            {
+                cue(Cue::Back);
+                return false;
+            }
             else
                 go(kHub);
             cue(Cue::Back);

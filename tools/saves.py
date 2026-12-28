@@ -79,7 +79,7 @@ def main():
         order = os.path.join(seed_folder, ".ps2x-order")
         text = open(order).read().replace("1 In the beginning", "2 In the beginning")
         open(order, "w", newline="\n").write(text)
-    g = rig.Game.start(save=seed, name="saves", data_dir=data, port=a.port)
+    g = rig.Game.start(save=seed, name="saves", data_dir=data, port=a.port, env={"VCS_NEW_PAUSE_MENU": "0"})
     shots = [0]
 
     def parse_menu(raw):
