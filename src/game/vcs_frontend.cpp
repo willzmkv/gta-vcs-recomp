@@ -304,12 +304,40 @@ namespace vcs::frontend
             }
         }
 
+        std::atomic<ErrandState> g_errandState{ErrandState::None};
+        std::atomic<int> g_errandAsked{-1}; // what * 8 + slot, taken by the game thread
+        std::atomic<bool> g_newMenu{false}, g_startPressed{false}, g_saveMenuWanted{false};
+        bool g_saveRedirecting = false; // game thread: closing SURE_SAVE_GAME_PAGE to open the global menu
+        int g_saveRedirectFrames = 0;
+
+        bool isSaveStartPage(const Menu &m)
+        {
+            return m.open && !m.tabBar && m.active && itemName(m.active) == "SURE_SAVE_GAME_PAGE";
+        }
+
+        bool shouldHideOldSaveMenu(const Menu &m)
+        {
+            if (g_errandState.load(std::memory_order_relaxed) == ErrandState::Running)
+                return g_newMenu.load(std::memory_order_relaxed);
+            if (g_saveRedirecting)
+                return g_saveRedirectFrames <= 120;
+            return g_newMenu.load(std::memory_order_relaxed) && isSaveStartPage(m);
+        }
+
         PS2Runtime::RecompiledFunction g_origMenuDraw = nullptr, g_origPageDraw = nullptr, g_origRender = nullptr,
                                        g_origRenderIndexed = nullptr;
         std::array<PS2Runtime::RecompiledFunction, std::size(kAfterItems)> g_origAfter{};
 
         PS2_GUEST_CC void menuDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
+            if (shouldHideOldSaveMenu(readMenu()))
+            {
+                g_drawing.clear();
+                g_drawn.clear();
+                g_inMenu = false;
+                g_item = 0;
+                return;
+            }
             for (Drawn &d : g_drawing)
                 if (itemClass(d.item) == kMap)
                     clipToRect(d);
@@ -712,8 +740,6 @@ namespace vcs::frontend
         }
 
         // ---- the global menu's errands (startErrand) -----------------------------------------------------------------
-        std::atomic<ErrandState> g_errandState{ErrandState::None};
-        std::atomic<int> g_errandAsked{-1}; // what * 8 + slot, taken by the game thread
         struct Run // game thread
         {
             Errand what = Errand::Save;
@@ -779,6 +805,7 @@ namespace vcs::frontend
                 g.goal = {};
                 g.taps.clear();
                 g.rest = false;
+                g_saveRedirecting = false;
             }
             if (g_errandState.load(std::memory_order_relaxed) != ErrandState::Running)
                 return false;
@@ -848,6 +875,39 @@ namespace vcs::frontend
             g_run.asked = rig::startCodeScript(g_rdram, kCode, sizeof(kCode), "savemnu") != 0;
         }
 
+        // When the game's own script opens SURE_SAVE_GAME_PAGE (safehouse floppy disk / ACTIVATE_SAVE_MENU) outside an
+        // errand from the global menu, close it and open the global menu straight on Save Game instead.
+        bool redirectSaveMenu(const Menu &m, bool blocked)
+        {
+            if (!g_saveRedirecting)
+            {
+                if (blocked || !g_newMenu.load(std::memory_order_relaxed) || !isSaveStartPage(m))
+                    return false;
+                g_saveRedirecting = true;
+                g_saveRedirectFrames = 0;
+                g.goal = {};
+                g.taps.clear();
+                g.rest = false;
+                std::fprintf(stderr, "[menu] redirecting SURE_SAVE_GAME_PAGE to the global menu\n");
+            }
+            if (!m.open)
+            {
+                g_saveRedirecting = false;
+                g.out = 0;
+                g_saveMenuWanted.store(true, std::memory_order_release);
+                std::fprintf(stderr, "[menu] old save page closed after %d frame(s)\n", g_saveRedirectFrames);
+                return true;
+            }
+            if (++g_saveRedirectFrames > 120) // safety: never trap the player if closing fails
+            {
+                g_saveRedirecting = false;
+                g.out = 0;
+                return false;
+            }
+            g.out = (g_saveRedirectFrames % 6 == 1) ? kStart : 0;
+            return true;
+        }
+
         void step(uint16_t user, bool sticks, bool blocked)
         {
             const Menu m = readMenu();
@@ -882,6 +942,12 @@ namespace vcs::frontend
                     g_drawn.clear();
             }
             if (errandStep(m))
+            {
+                publish(m);
+                g.publishedOpen = m.open;
+                return;
+            }
+            if (redirectSaveMenu(m, blocked))
             {
                 publish(m);
                 g.publishedOpen = m.open;
@@ -1341,7 +1407,6 @@ namespace vcs::frontend
         constexpr uint32_t kUserPause = 0x004CD2ACu, kCodePause = 0x004CD11Cu; // CTimer's (game-internals.md 4), bytes
         std::atomic<bool> g_pauseWanted{false};
         bool g_pauseHeld = false; // game thread
-        std::atomic<bool> g_newMenu{false}, g_startPressed{false};
 
         // the game runs and can be paused from here: not while it starts, over a pause of its own, or in a cutscene, whose
         // speech would go on without the picture
@@ -1384,6 +1449,7 @@ namespace vcs::frontend
 
     void setNewMenu(bool on) { g_newMenu.store(on, std::memory_order_relaxed); }
     bool newMenuWanted() { return g_startPressed.exchange(false, std::memory_order_relaxed); }
+    bool saveMenuWanted() { return g_saveMenuWanted.exchange(false, std::memory_order_relaxed); }
     void openTab(const char *tab) { g_openTab.store(tab, std::memory_order_release); }
 
     uint16_t takeStart(uint16_t buttons, bool blocked)

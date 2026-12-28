@@ -614,7 +614,40 @@ namespace vcs
                 if (request.lsn >= kVirtualLsn)
                     std::memset(r.rdram + dest, 0, bytes);
                 else if (!disc || !disc->readBytes(static_cast<uint64_t>(request.lsn) * 2048u, bytes, r.rdram + dest))
-                    std::fprintf(stderr, "[stream] read of %u bytes at LSN 0x%x failed\n", bytes, request.lsn);
+                {
+                    static uint64_t failCount = 0;
+                    static uint32_t lastLsn = 0xFFFFFFFFu, lastBytes = 0, lastChan = 0xFFFFFFFFu;
+                    ++failCount;
+                    const bool changed = request.lsn != lastLsn || bytes != lastBytes || request.channel != lastChan;
+                    if (changed || failCount <= 10 || (failCount % 1000) == 0)
+                    {
+                        lastLsn = request.lsn;
+                        lastBytes = bytes;
+                        lastChan = request.channel;
+                        const uint32_t discSectors = disc ? disc->totalSectors() : 0u;
+                        std::fprintf(stderr,
+                                     "[stream] read of %u bytes at LSN 0x%x failed (channel=%u dest=0x%x disc_sectors=0x%x count=%llu%s)\n",
+                                     bytes, request.lsn, request.channel, dest, discSectors,
+                                     static_cast<unsigned long long>(failCount), disc ? "" : " no_disc");
+                        if (changed || failCount <= 5)
+                        {
+                            for (uint32_t i = 0; i < kOpenFileCount; ++i)
+                            {
+                                const uint32_t entry = kOpenFiles + i * 0x14u;
+                                const uint32_t base = rd32(r.rdram, entry + 4u);
+                                const uint32_t size = rd32(r.rdram, entry + 8u);
+                                const uint32_t pos = rd32(r.rdram, entry + 12u);
+                                if (!base || !size)
+                                    continue;
+                                const uint32_t span = (size + 2047u) / 2048u;
+                                if (request.lsn >= base && request.lsn < base + span)
+                                    std::fprintf(stderr,
+                                                 "[stream]   open[%u] base=0x%x size=0x%x (%u sectors) pos=0x%x rel_lsn=0x%x\n",
+                                                 i, base, size, span, pos, request.lsn - base);
+                            }
+                        }
+                    }
+                }
                 resolveNow(r.rdram);
                 overlay(request.lsn, bytes, r.rdram + dest);
                 r.reads.fetch_add(1, std::memory_order_relaxed);

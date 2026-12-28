@@ -255,7 +255,13 @@ namespace ui
         }
         const bool startPressed = start && !startWas;
         startWas = start;
-        if (vcs::frontend::newMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
+        if (vcs::frontend::saveMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
+        {
+            request = true;
+            close = false;
+            page = "game:save";
+        }
+        else if (vcs::frontend::newMenuWanted() && !request && !vcs::menu::isOpen() && !settingsMenuOpen() && !trainerMenuOpen())
         {
             request = true;
             close = false;

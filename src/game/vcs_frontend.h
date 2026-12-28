@@ -42,7 +42,8 @@ namespace vcs::frontend
     // Everywhere the game ignores Start or has another use for it (starting, cutscenes, the save menu) it is left alone.
     uint16_t takeStart(uint16_t buttons, bool blocked);
     void setNewMenu(bool on);
-    bool newMenuWanted(); // main thread: such a press since the last call
+    bool newMenuWanted();  // main thread: such a press since the last call
+    bool saveMenuWanted(); // main thread: ACTIVATE_SAVE_MENU (safehouse) redirected to the global menu's Save page
 
     // Any thread: opens this menu on a tab ("Map_t", "Brief_t", "Game_t", "Stats_t") once the game runs and has its input
     // back - the pages the global menu does not have yet.
