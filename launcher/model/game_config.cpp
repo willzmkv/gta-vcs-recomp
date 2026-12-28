@@ -746,7 +746,9 @@ namespace launcher
             ModEntry entry = classifyModFolder(it->path());
             if (auto pit = priorities.find(toLowerAscii(name)); pit != priorities.end())
                 entry.priority = pit->second;
-            if (auto sit = modStates.find(entry.key); sit != modStates.end())
+            if (entry.key == "mods.pt_br__vcs_rec_" && gameLanguage != 0)
+                entry.enabled = (gameLanguage == 2);
+            else if (auto sit = modStates.find(entry.key); sit != modStates.end())
                 entry.enabled = sit->second != 0;
             else
                 entry.enabled = entry.compat != ModCompat::Incompatible && entry.key != "mods.pt_br__vcs_rec_";

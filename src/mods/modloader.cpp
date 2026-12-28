@@ -580,6 +580,7 @@ namespace vcs::mods
             if (m.key == vcs::textlanguage::kPortugueseMod)
             {
                 s.locked = [] { return vcs::textlanguage::decidesMod(); };
+                s.lockedValueFn = [] { return vcs::textlanguage::usesMod(false) ? 1 : 0; };
                 s.lockedText = [] { return std::string(vcs::textlanguage::usesMod(false) ? "On" : "Off"); };
                 s.lockedNote = "Display > Language decides it.";
             }
