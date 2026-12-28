@@ -255,7 +255,10 @@ namespace menuscreen
 
         bool locked(const settings::Spec &s) { return s.locked && s.locked(); }
         bool editable(const settings::Spec &s) { return !locked(s) && !settings::overridden(s.key); }
-        int shownValue(const settings::Spec &s) { return locked(s) ? s.lockedValue : settings::value(s.key); }
+        int shownValue(const settings::Spec &s)
+        {
+            return locked(s) ? (s.lockedValueFn ? s.lockedValueFn() : s.lockedValue) : settings::value(s.key);
+        }
 
         int choiceIndex(const settings::Spec &s, int value)
         {

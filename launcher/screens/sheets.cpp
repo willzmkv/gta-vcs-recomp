@@ -361,11 +361,13 @@ namespace screens
                                                   ? tr("  •  Parcial", "  •  Partial")
                                                   : tr("  •  Compatível", "  •  Compatible");
                 const std::string title = m.folderName + compatTag;
+                const bool wasEnabled = m.enabled;
                 if (ui::vcModRow("#mod-row-" + m.key, rowR, rowIdx++, m.enabled,
                                  title, m.priority, 1, 100, 1, "",
                                  &hov, cfg.modsEnabled != 0))
                 {
-                    cfg.modStates[m.key] = m.enabled ? 1 : 0;
+                    if (m.enabled != wasEnabled)
+                        cfg.setModEnabledByKey(m.key, m.enabled);
                     cfg.recalculateStreamingMemory();
                     app.saveGameConfig();
                 }

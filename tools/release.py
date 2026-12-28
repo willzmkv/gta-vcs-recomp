@@ -314,7 +314,7 @@ def app_dir(stage, launcher, version):
     return payload
 
 
-def self_test_appimage(appimage):
+def self_test_appimage(appimage, expect_mods=False):
     """The AppImage as a player starts it: it copies its files into a fresh install folder, then checks itself (the
     scripts there, the system's Python running them, doctor.py's answer, Vulkan or lavapipe offscreen)."""
     folder = os.path.join(DIST, "selftest-install")
@@ -327,6 +327,13 @@ def self_test_appimage(appimage):
         with open(out, encoding="utf-8", errors="replace") as f:
             report = f.read()
         os.remove(out)
+    if code == 0 and expect_mods:
+        missing = [m for m in BUNDLED_MODS if not os.path.isdir(os.path.join(folder, "modloader", m))]
+        if missing:
+            code = 1
+            report = report.rstrip() + "\n[FAIL] bundled mods missing from install: " + ", ".join(missing) + "\n"
+        else:
+            report = report.rstrip() + "\n[ok] bundled mods installed: " + ", ".join(BUNDLED_MODS) + "\n"
     for line in report.splitlines():
         print("[release]   " + line)
     shutil.rmtree(folder, ignore_errors=True)
@@ -350,6 +357,8 @@ def release_linux(a, ref, version):
     payload = app_dir(stage, launcher, version)
     print("[release] %s: source %s" % (name, "working tree" if a.worktree else ref))
     copy_source(payload, ref, a.worktree)
+    if a.mods:
+        copy_mods(payload, a.mods)
     with open(os.path.join(payload, "VERSION"), "w", encoding="utf-8") as f:
         f.write(version + "\n")
     print("[release] libraries (deps/, Linux: with the Vulkan backend's, FFmpeg from the system)")
@@ -383,7 +392,7 @@ def release_linux(a, ref, version):
                       cwd=DIST).returncode != 0 or not os.path.isfile(out):
         tc.fail("appimagetool failed (above)", "release_failed")
     os.chmod(out, 0o755)
-    self_test_appimage(out)
+    self_test_appimage(out, expect_mods=bool(a.mods))
     shutil.rmtree(stage)
     digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
     with open(out + ".sha256", "w", encoding="utf-8") as f:
@@ -404,7 +413,7 @@ def main():
     ap.add_argument("--out", default=DIST)
     ap.add_argument("--platform", choices=("windows", "linux"), default="windows" if tc.IS_WINDOWS else "linux")
     ap.add_argument("--allow-new-glibc", action="store_true", help="Linux: a launcher built on a newer system (tests)")
-    ap.add_argument("--mods", help="a folder holding modloader/HD Hands and HD Hud: the mods every release carries")
+    ap.add_argument("--mods", help="a folder holding modloader/<mod> for every mod in BUNDLED_MODS")
     ap.add_argument("--standalone-exe", action="store_true", help="Windows: also emit a single self-extracting VCSLauncher .exe with the project embedded")
     a = ap.parse_args()
     if (a.platform == "windows") != tc.IS_WINDOWS:

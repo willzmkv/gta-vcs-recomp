@@ -67,6 +67,7 @@ namespace settings
         // unlocked. Whatever applies it decides the locked effect itself (value() still returns the saved value).
         std::function<bool()> locked;
         int lockedValue = 0;
+        std::function<int()> lockedValueFn; // optional: dynamic value when locked (wins over lockedValue)
         std::string lockedNote;
         std::function<std::string()> lockedText; // optional: shown instead of lockedValue's (empty: lockedValue's)
 

@@ -481,7 +481,7 @@ namespace ui
             const bool byEnv = settings::overridden(s.key);
             const bool bySetting = !byEnv && s.locked && s.locked(); // another setting decides it for now
             const bool locked = byEnv || bySetting;
-            const int v = bySetting ? s.lockedValue : settings::value(s.key);
+            const int v = bySetting ? (s.lockedValueFn ? s.lockedValueFn() : s.lockedValue) : settings::value(s.key);
 
             const float frameH = ImGui::GetFrameHeight();
             const float padY = 5.5f * scale;

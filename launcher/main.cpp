@@ -362,6 +362,21 @@ namespace
                 scanCfg.scanMods(tmpDir, customBuild);
                 check(!scanCfg.modEnabledByKey(App::kPtBrModKey, true),
                       "GameConfig: PT-BR (VCS.rec) defaults off until chosen by user/launcher");
+                scanCfg.gameLanguage = 1;
+                scanCfg.modStates[App::kPtBrModKey] = 1;
+                scanCfg.scanMods(tmpDir, customBuild);
+                check(!scanCfg.modEnabledByKey(App::kPtBrModKey, true),
+                      "GameConfig: scanMods follows game.language=1 over stale PT-BR mod switch");
+                scanCfg.setModEnabledByKey(App::kPtBrModKey, true);
+                check(scanCfg.gameLanguage == 2 && scanCfg.modEnabledByKey(App::kPtBrModKey, false),
+                      "GameConfig: toggling PT-BR mod on sets game.language=2");
+                scanCfg.modStates[App::kPtBrModKey] = 0;
+                scanCfg.scanMods(tmpDir, customBuild);
+                check(scanCfg.modEnabledByKey(App::kPtBrModKey, false),
+                      "GameConfig: scanMods follows game.language=2 over stale PT-BR mod switch");
+                scanCfg.setModEnabledByKey(App::kPtBrModKey, false);
+                check(scanCfg.gameLanguage == 1 && !scanCfg.modEnabledByKey(App::kPtBrModKey, true),
+                      "GameConfig: toggling PT-BR mod off sets game.language=1");
 
                 const uint32_t appId = GameConfig::steamAppId("\"D:\\VCSLauncher.exe\"", "Grand Theft Auto: Vice City Stories");
                 const std::vector<uint8_t> vdf1 = GameConfig::upsertShortcutsVdf(
