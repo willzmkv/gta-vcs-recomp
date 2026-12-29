@@ -41,17 +41,24 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # DualShock 2 bits (pressed), as "padstate" reports them
 SELECT, L3, R3, START, UP, RIGHT, DOWN, LEFT = 0x0001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080
 L2, R2, L1, R1, TRIANGLE, CIRCLE, CROSS, SQUARE = 0x0100, 0x0200, 0x0400, 0x0800, 0x1000, 0x2000, 0x4000, 0x8000
-KEY_G, KEY_SHIFT, KEY_WHEEL_UP, KEY_F2 = 71, 340, 405, 291
+KEY_G, KEY_SHIFT, KEY_WHEEL_UP, KEY_F2, KEY_UP, KEY_ALT = 71, 340, 405, 291, 265, 342
 
 # control-channel key name -> what the default bindings make of it: a button bit, or (axis, byte)
 DEFAULTS = [
     ("w", ("ly", 0)), ("s", ("ly", 255)), ("a", ("lx", 0)), ("d", ("lx", 255)),
     ("i", ("ry", 0)), ("k", ("ry", 255)), ("j", ("rx", 0)), ("l", ("rx", 255)),
     ("shift", CROSS), ("rshift", CROSS), ("space", SQUARE), ("f", TRIANGLE), ("ctrl", CIRCLE), ("rctrl", CIRCLE),
-    ("mouseleft", CIRCLE), ("q", L1), ("e", R1), ("mouseright", R1), ("1", L2), ("z", L2), ("3", R2), ("x", R2),
-    ("c", L3), ("v", R3), ("backspace", SELECT),
+    ("mouseleft", CIRCLE), ("tab", L1), ("2", L1), ("mouseright", R1), ("q", L2), ("e", R2),
+    ("c", L3), ("mousemiddle", R3), ("b", R3), ("v", SELECT), ("backspace", SELECT),
     ("up", UP), ("down", DOWN), ("left", LEFT), ("right", RIGHT),
 ]
+# ... in a vehicle, where L1 - R3 have keys of their own, and the same with the "PS2 buttons" scheme on
+DRIVING = [
+    ("w", CROSS), ("s", SQUARE), ("shift", CROSS), ("space", R1), ("mouseright", 0), ("q", L2), ("e", R2), ("b", L2 | R2),
+    ("mousemiddle", L2 | R2), ("r", L1), ("h", L3), ("c", 0), ("tab", R3), ("2", R3), ("mouseleft", CIRCLE),
+    ("a", ("lx", 0)), ("d", ("lx", 255)), ("up", ("ly", 0)), ("down", ("ly", 255)),
+]
+DRIVING_PS2 = [("w", CROSS), ("space", R1), ("e", R1), ("mouseright", R1), ("q", L1), ("1", L2), ("x", R2), ("c", L3), ("v", R3), ("up", UP)]
 # Start (Escape) opens the game's pause menu: checked last. Enter is Cross in the pause menu only (tools/menu_check.py)
 NOT_START_KEYS = ["return", "kpenter"]
 
@@ -229,6 +236,16 @@ class Check:
             for k in keys:
                 self.g.cmd("key %s up" % k)
 
+    def bindings(self, name, table):
+        """Each key gives its button (and nothing else), or its stick direction."""
+        bad = []
+        for key, want in table:
+            p = self.held(key)
+            good = p["buttons"] == want if isinstance(want, int) else p[want[0]] == want[1] and p["buttons"] == 0
+            if not good:
+                bad.append("%s -> %s" % (key, p))
+        self.ok("%s (%d keys)" % (name, len(table)), not bad, "; ".join(bad))
+
     def setting(self, key, value=None):
         r = self.g.cmd("setting %s%s" % (key, "" if value is None else " %s" % value))
         return r.split(" ", 1)[1] if r.startswith("ok ") else r
@@ -371,14 +388,16 @@ class Check:
         car = g.u32(ped + 0x480)
         self.ok("in a car", car != 0 and g.u32(ped + 0x8C4) == 0x37 and self.cam()[0] == 18, "car 0x%x mode %d" % (car, self.cam()[0]))
         self.v_layout(car)
-        got = {k: self.held(k) for k in ("w", "s", "space", "a", "shift", "mouseright")}
-        want = {"w": CROSS, "s": SQUARE, "space": R1, "a": 0, "shift": CROSS, "mouseright": R1}
-        bad = ["%s -> %s" % (k, p) for k, p in got.items() if p["buttons"] != want[k] or p["ly"] != 128 or
-               p["lx"] != (0 if k == "a" else 128)]
-        self.ok("driving keys", not bad, "; ".join(bad))
+        self.bindings("driving keys", DRIVING)
+        p = self.held("left")
+        self.ok("the left arrow steers", p["lx"] == 0, str(p))
+        self.setting("keys.preset_ps2", 1)
+        self.bindings("driving keys, PS2 buttons", DRIVING_PS2)
+        self.setting("keys.preset_pc", 1)
+        self.bindings("the PC keys again", DRIVING[:8])
         self.setting("keys.drive_lean_forward", KEY_G)
         p = self.held("g")
-        self.setting("keys.drive_lean_forward", 0)
+        self.setting("keys.drive_lean_forward", KEY_UP)
         self.ok("lean forward rebound", p["ly"] == 0 and p["buttons"] == 0, str(p))
 
         def forward():
@@ -1374,17 +1393,16 @@ class Check:
             self.ok("idle report", idle.get("buttons") == 0 and all(idle.get(a) in (127, 128) for a in ("lx", "ly", "rx", "ry")), str(idle))
 
             # every default binding
-            bad = []
-            for key, want in DEFAULTS:
-                p = self.held(key)
-                if isinstance(want, int):
-                    good = p["buttons"] == want
-                else:
-                    good = p[want[0]] == want[1] and p["buttons"] == 0
-                if not good:
-                    bad.append("%s -> %s" % (key, p))
-            self.ok("default bindings (%d keys)" % len(DEFAULTS), not bad, "; ".join(bad))
-            p = self.held("w", "d", "shift", "e")
+            self.bindings("default bindings", DEFAULTS)
+            p = self.held("down")
+            self.ok("the arrows walk", p["ly"] == 255, str(p))
+            g.cmd("press m 150")
+            time.sleep(1.5)
+            page = g.cmd("gmenu state")
+            self.ok("M opens the map", "page=map" in page, page[:80])
+            g.cmd("gmenu close")
+            time.sleep(1.5)
+            p = self.held("w", "d", "shift", "mouseright")
             self.ok("keys together", p["ly"] == 0 and p["lx"] == 255 and p["buttons"] == CROSS | R1, str(p))
 
             # the game sees them: Vic runs forward
@@ -1532,7 +1550,7 @@ class Check:
             self.ok("Alt+Enter is not Start", not p["buttons"] & START, str(p))
             for key in NOT_START_KEYS:
                 p = self.held(key)
-                self.ok("%s presses nothing outside the pause menu" % key, p["buttons"] == 0, str(p))
+                self.ok("%s is Triangle outside the pause menu" % key, p["buttons"] == TRIANGLE, str(p))
                 time.sleep(0.5)
             # Escape is Start: held, the menu opens and has the key from then on (the report shows nothing after)
             self.held("escape")

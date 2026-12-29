@@ -237,6 +237,14 @@ namespace ui
                 page.clear();
             }
         }
+        if (const int map = settings::value("controls.map_key"); // (a letter: it only opens, a text field may be up)
+            map && !vcs::menu::isOpen() && !vcs::menu::capturing() && !vcs::menu::busy() && !settingsMenuOpen() && !trainerMenuOpen() &&
+            !vcs::frontend::open() && ((physical && platform::keyPressed(map)) || ps2control::keyPressed(map)))
+        {
+            request = true;
+            close = false;
+            page = "map";
+        }
         const bool start = startHeld();
         static bool startWas = false;
         if (vcs::menu::capturing() || vcs::menu::busy())

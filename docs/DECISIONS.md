@@ -2090,3 +2090,12 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The user asked for it back. The game's own code does it all; only the button's test answered no. L3 did nothing on foot, so nothing of the
   original is lost with it on: an exception to "authentic by default". Off, the original.
 - Locked on without free aim, L3 stays the game's way into its own free aim and does not crouch.
+
+## 2026-12-29 - The keyboard and mouse scheme of the Liberty City Stories port
+
+- The user finds that port's keys much better and asked for them here. They are the default now; keys a player had set stay. The scheme before
+  is one click away ("PS2 buttons").
+- L1, L2, R2, L3 and R3 mean different things on foot and in a vehicle, so they have keys of their own for driving. With none of those bound
+  (the PS2 scheme) the on-foot keys count in a vehicle too, as before.
+- Different from that port: C does not look behind in a vehicle (B and the middle button do); the arrows are the D-pad as well, which some
+  of this game's missions and the forklift use.

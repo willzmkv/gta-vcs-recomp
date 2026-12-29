@@ -169,7 +169,9 @@ namespace vcs::prompts
                     return keysSpec({KEY_ESCAPE});
                 if (ctx == Vehicle)
                 {
-                    const char *drive = ctl == Cross ? "drive_accelerate" : ctl == Square ? "drive_brake" : ctl == R1 ? "drive_handbrake" : nullptr;
+                    const char *drive = ctl == Cross ? "drive_accelerate" : ctl == Square ? "drive_brake" : ctl == R1 ? "drive_handbrake"
+                                        : ctl == L1 ? "drive_radio" : ctl == L2 ? "drive_look_left" : ctl == R2 ? "drive_look_right"
+                                        : ctl == L3 ? "drive_horn" : ctl == R3 ? "drive_submission" : nullptr;
                     if (drive)
                         if (const int k = boundKey(drive, false))
                             return keysSpec({k});

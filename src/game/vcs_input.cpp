@@ -75,23 +75,23 @@ namespace vcs::input
             {"move_down", "Move back", "Movement", Target::Stick, 0, 1, 1, KEY_S, 0, kPadNone},
             {"move_left", "Move left", "Movement", Target::Stick, 0, 0, -1, KEY_A, 0, kPadNone},
             {"move_right", "Move right", "Movement", Target::Stick, 0, 0, 1, KEY_D, 0, kPadNone},
-            {"walk", "Walk (hold)", "Movement", Target::Walk, 0, 0, 0, 0, 0, kPadNone},
+            {"walk", "Walk (hold)", "Movement", Target::Walk, 0, 0, 0, KEY_LEFT_ALT, 0, kPadNone},
             {"cam_up", "Camera up (right stick)", "Camera", Target::Stick, 0, 3, -1, KEY_I, 0, kPadNone},
             {"cam_down", "Camera down", "Camera", Target::Stick, 0, 3, 1, KEY_K, 0, kPadNone},
             {"cam_left", "Camera left", "Camera", Target::Stick, 0, 2, -1, KEY_J, 0, kPadNone},
             {"cam_right", "Camera right", "Camera", Target::Stick, 0, 2, 1, KEY_L, 0, kPadNone},
             {"cross", "Cross (sprint, accelerate)", "Buttons", Target::Button, kCross, 0, 0, KEY_LEFT_SHIFT, 0, GAMEPAD_SOUTH},
             {"square", "Square (jump, brake)", "Buttons", Target::Button, kSquare, 0, 0, KEY_SPACE, 0, GAMEPAD_WEST},
-            {"triangle", "Triangle (enter vehicle)", "Buttons", Target::Button, kTriangle, 0, 0, KEY_F, 0, GAMEPAD_NORTH},
+            {"triangle", "Triangle (enter vehicle)", "Buttons", Target::Button, kTriangle, 0, 0, KEY_F, KEY_ENTER, GAMEPAD_NORTH},
             {"circle", "Circle (attack)", "Buttons", Target::Button, kCircle, 0, 0, KEY_LEFT_CONTROL, KEY_MOUSE_LEFT, GAMEPAD_EAST},
-            {"l1", "L1", "Buttons", Target::Button, kL1, 0, 0, KEY_Q, 0, GAMEPAD_LEFT_SHOULDER},
-            {"r1", "R1 (target)", "Buttons", Target::Button, kR1, 0, 0, KEY_E, KEY_MOUSE_RIGHT, GAMEPAD_RIGHT_SHOULDER},
-            {"l2", "L2", "Buttons", Target::Button, kL2, 0, 0, KEY_ONE, KEY_Z, kPadLT},
-            {"r2", "R2", "Buttons", Target::Button, kR2, 0, 0, KEY_THREE, KEY_X, kPadRT},
+            {"l1", "L1", "Buttons", Target::Button, kL1, 0, 0, KEY_TAB, KEY_TWO, GAMEPAD_LEFT_SHOULDER},
+            {"r1", "R1 (target)", "Buttons", Target::Button, kR1, 0, 0, KEY_MOUSE_RIGHT, 0, GAMEPAD_RIGHT_SHOULDER},
+            {"l2", "L2", "Buttons", Target::Button, kL2, 0, 0, KEY_Q, 0, kPadLT},
+            {"r2", "R2", "Buttons", Target::Button, kR2, 0, 0, KEY_E, 0, kPadRT},
             {"l3", "L3 (left stick click)", "Buttons", Target::Button, kL3, 0, 0, KEY_C, 0, GAMEPAD_LEFT_STICK},
-            {"r3", "R3 (right stick click)", "Buttons", Target::Button, kR3, 0, 0, KEY_V, 0, GAMEPAD_RIGHT_STICK},
+            {"r3", "R3 (right stick click)", "Buttons", Target::Button, kR3, 0, 0, KEY_MOUSE_MIDDLE, KEY_B, GAMEPAD_RIGHT_STICK},
             {"start", "Start (pause menu)", "Buttons", Target::Button, kStart, 0, 0, KEY_ESCAPE, 0, GAMEPAD_START},
-            {"select", "Select", "Buttons", Target::Button, kSelect, 0, 0, KEY_BACKSPACE, 0, GAMEPAD_BACK},
+            {"select", "Select", "Buttons", Target::Button, kSelect, 0, 0, KEY_V, KEY_BACKSPACE, GAMEPAD_BACK},
             {"dpad_up", "D-pad up", "D-pad", Target::Button, kUp, 0, 0, KEY_UP, 0, GAMEPAD_DPAD_UP},
             {"dpad_down", "D-pad down", "D-pad", Target::Button, kDown, 0, 0, KEY_DOWN, 0, GAMEPAD_DPAD_DOWN},
             {"dpad_left", "D-pad left", "D-pad", Target::Button, kLeft, 0, 0, KEY_LEFT, 0, GAMEPAD_DPAD_LEFT},
@@ -101,10 +101,31 @@ namespace vcs::input
             {"drive_accelerate", "Accelerate (Cross)", "Driving", Target::Button, kCross, 0, 0, KEY_W, 0, kPadNone, true},
             {"drive_brake", "Brake / reverse (Square)", "Driving", Target::Button, kSquare, 0, 0, KEY_S, 0, kPadNone, true},
             {"drive_handbrake", "Handbrake (R1)", "Driving", Target::Button, kR1, 0, 0, KEY_SPACE, 0, kPadNone, true},
-            {"drive_lean_forward", "Lean forward / nose down", "Driving", Target::Stick, 0, 1, -1, KEY_KP_8, 0, kPadNone, true},
-            {"drive_lean_back", "Lean back / nose up", "Driving", Target::Stick, 0, 1, 1, KEY_KP_5, 0, kPadNone, true},
+            {"drive_lean_forward", "Lean forward / nose down", "Driving", Target::Stick, 0, 1, -1, KEY_UP, KEY_KP_8, kPadNone, true},
+            {"drive_lean_back", "Lean back / nose up", "Driving", Target::Stick, 0, 1, 1, KEY_DOWN, KEY_KP_5, kPadNone, true},
+            // the buttons that mean something else in a vehicle: with one of these bound, the keys above for L1 - R3 are the
+            // on-foot ones only (splitKeys)
+            {"drive_look_left", "Look left (L2)", "Driving", Target::Button, kL2, 0, 0, KEY_Q, 0, kPadNone, true},
+            {"drive_look_right", "Look right (R2)", "Driving", Target::Button, kR2, 0, 0, KEY_E, 0, kPadNone, true},
+            {"drive_look_behind", "Look behind (L2 + R2)", "Driving", Target::Button, kL2 | kR2, 0, 0, KEY_MOUSE_MIDDLE, KEY_B, kPadNone, true},
+            {"drive_radio", "Next radio station (L1)", "Driving", Target::Button, kL1, 0, 0, KEY_R, 0, kPadNone, true},
+            {"drive_horn", "Horn / siren (L3)", "Driving", Target::Button, kL3, 0, 0, KEY_H, KEY_CAPS_LOCK, kPadNone, true},
+            {"drive_submission", "Taxi, vigilante... missions (R3)", "Driving", Target::Button, kR3, 0, 0, KEY_TAB, KEY_TWO, kPadNone, true},
         };
         constexpr size_t kControlCount = sizeof(kControls) / sizeof(kControls[0]);
+        constexpr uint16_t kSplitButtons = kL1 | kR1 | kL2 | kR2 | kL3 | kR3;
+
+        // The keys before 2026-12-29, one per PS2 button ("PS2 buttons" on the Keyboard page); the others are the defaults.
+        struct ClassicKeys
+        {
+            const char *id;
+            int key1, key2;
+        };
+        const ClassicKeys kClassicKeys[] = {
+            {"walk", 0, 0}, {"triangle", KEY_F, 0}, {"l1", KEY_Q, 0}, {"r1", KEY_E, KEY_MOUSE_RIGHT}, {"l2", KEY_ONE, KEY_Z},
+            {"r2", KEY_THREE, KEY_X}, {"r3", KEY_V, 0}, {"select", KEY_BACKSPACE, 0}, {"drive_lean_forward", KEY_KP_8, 0},
+            {"drive_lean_back", KEY_KP_5, 0}, {"drive_look_left", 0, 0}, {"drive_look_right", 0, 0}, {"drive_look_behind", 0, 0},
+            {"drive_radio", 0, 0}, {"drive_horn", 0, 0}, {"drive_submission", 0, 0}};
 
         // ---- The game (game-internals.md 12, 12b) --------------------------------------------------------------------
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
@@ -134,6 +155,7 @@ namespace vcs::input
                                                        // the pitch limits up / down
         constexpr uint32_t kCamIndoors = 0x00489F7Cu;  // the table indoors when neither 0 nor 4 (FUN_0029dab0)
         constexpr uint32_t kFrameCounter = 0x004CD124u; // CTimer::m_FrameCounter
+        constexpr uint32_t kCutsceneMgr = 0x0048F820u; // -> the cutscene manager: +0x1C one runs
         constexpr uint32_t kUserPause = 0x004CD2ACu;   // CTimer::m_UserPause (the pause menu), m_CodePause: bytes
         constexpr uint32_t kCodePause = 0x004CD11Cu;
         uint8_t *g_rdram = nullptr;
@@ -210,6 +232,7 @@ namespace vcs::input
         {
             std::array<std::array<int, 2>, kControlCount> keys{};
             std::array<int, kControlCount> pad{};
+            bool splitKeys = false;  // L1 - R3 have keys of their own for vehicles
             bool mouseCamera = true;
             float mouseScale = 1.0f; // stick deflection per mouse count per second (the cameras the stick turns)
             float mouseLook = 0.0025f; // radians per mouse count (the on-foot camera, turned directly)
@@ -258,6 +281,8 @@ namespace vcs::input
                 m.keys[i][0] = settings::value(keyId(kControls[i], 0));
                 m.keys[i][1] = settings::value(keyId(kControls[i], 1));
                 m.pad[i] = kControls[i].target == Target::Button && !kControls[i].driving ? settings::value(padId(kControls[i])) : kPadNone;
+                m.splitKeys = m.splitKeys || (kControls[i].driving && kControls[i].target == Target::Button && kControls[i].mask != kR1 &&
+                                              (kControls[i].mask & kSplitButtons) && (m.keys[i][0] || m.keys[i][1]));
             }
             m.mouseCamera = settings::value("mouse.camera") != 0;
             // 100%: a mouse moving 1,500 counts a second (a steady turn at 800 DPI) is a full stick; on foot 400 counts
@@ -498,6 +523,8 @@ namespace vcs::input
                 const Control &c = kControls[i];
                 if (c.driving && !game.driving)
                     continue;
+                if (m.splitKeys && game.driving && !c.driving && c.target == Target::Button && (c.mask & kSplitButtons))
+                    continue;
                 auto active = [&](int key) { return bound(key, alt) && !(game.driving && !c.driving && drivingKey(key)); };
                 if (!active(m.keys[i][0]) && !active(m.keys[i][1]))
                     continue;
@@ -513,6 +540,23 @@ namespace vcs::input
                     (c.sign < 0 ? neg : pos)[c.axis] = 1;
                 else
                     walk = true;
+            }
+            if (m.splitKeys && gameplayPad)
+            {
+                // the arrows walk and steer as W A S D do; they stay the D-pad too
+                neg[0] |= (keyBits & kLeft) != 0;
+                pos[0] |= (keyBits & kRight) != 0;
+                if (!game.driving)
+                {
+                    neg[1] |= (keyBits & kUp) != 0;
+                    pos[1] |= (keyBits & kDown) != 0;
+                }
+                else if (game.forks) // the lean keys are the arrows: a forklift's forks
+                    keyBits |= (neg[1] ? kUp : 0) | (pos[1] ? kDown : 0);
+                // a cutscene is skipped with Space or Enter too
+                if (const uint32_t cutscene = g_rdram ? rd32(kCutsceneMgr) : 0u; cutscene && rd32(cutscene + 0x1Cu) && (bound(KEY_SPACE, alt) || bound(KEY_ENTER, alt)))
+                    keyBits |= kCross;
+                buttons |= keyBits;
             }
             const bool keyLeftX = neg[0] != pos[0], keyLeftY = neg[1] != pos[1];
             float *axes[4] = {&lx, &ly, &rx, &ry};
@@ -1157,6 +1201,35 @@ namespace vcs::input
         auto onChange = [](int) { rebuild(); };
         const std::string kKeys = "Keyboard", kPad = "Gamepad";
 
+        auto keyPreset = [](bool classic) {
+            for (const Control &c : kControls)
+            {
+                int key1 = c.key1, key2 = c.key2;
+                if (classic)
+                    for (const ClassicKeys &k : kClassicKeys)
+                        if (std::string(k.id) == c.id)
+                            key1 = k.key1, key2 = k.key2;
+                settings::set(keyId(c, 0), key1);
+                settings::set(keyId(c, 1), key2);
+            }
+        };
+        for (const bool classic : {false, true})
+        {
+            s = {};
+            s.key = classic ? "keys.preset_ps2" : "keys.preset_pc";
+            s.page = kKeys;
+            s.section = "Presets";
+            s.label = classic ? "PS2 buttons" : "PC (GTA III / VC / SA / IV)";
+            s.help = classic ? "One key for each PS2 button, the same on foot and in a vehicle: Q L1, E R1, 1 / 3 L2 / R2, C / V L3 / R3."
+                             : "The keys of a PC GTA (the default). On foot Q / E change weapon, C crouches, the middle button looks behind. In a "
+                               "vehicle Q / E look left / right, R changes the radio, H is the horn, Tab starts taxi and vigilante missions, the "
+                               "arrows lean.";
+            s.type = Type::Action;
+            s.button = "Use this scheme";
+            s.onChange = [keyPreset, classic](int) { keyPreset(classic); };
+            settings::add(s);
+        }
+
         for (const Control &c : kControls)
         {
             if (std::string(c.section) == "Buttons" && std::string(c.id) == "cross")
@@ -1237,7 +1310,7 @@ namespace vcs::input
                 s.page = kKeys;
                 s.section = "Mouse";
                 s.label = "Free aim";
-                s.help = "With a gun, the target button (right mouse button / E) aims where the mouse points, with the "
+                s.help = "With a gun, the target button (right mouse button) aims where the mouse points, with the "
                          "game's aiming circle, instead of locking on; shots go through the circle. You move while aiming "
                          "as you do locked on with that gun. Fists, melee and scoped weapons lock on as on the PS2.";
                 s.type = Type::Toggle;
@@ -1317,6 +1390,10 @@ namespace vcs::input
             s.page = kKeys;
             s.section = c.section;
             s.label = c.label;
+            for (const auto &[id, label] : {std::pair{"l2", "Previous weapon (L2)"}, {"r2", "Next weapon (R2)"}, {"l3", "Crouch (L3)"},
+                                            {"r3", "Look behind (R3)"}, {"select", "Camera (Select)"}})
+                if (std::string(id) == c.id)
+                    s.label = label; // what it does on foot
             s.help = c.driving ? (c.target == Target::Stick
                                       ? "While you drive: the left stick in this direction (bikes lean, aircraft pitch). "
                                         "While you drive this key does nothing else."
@@ -1392,6 +1469,17 @@ namespace vcs::input
         s.type = Type::Key;
         s.group = "keys";
         s.defaultValue = KEY_F1;
+        settings::add(s);
+
+        s = {};
+        s.key = "controls.map_key";
+        s.page = kKeys;
+        s.section = "Menus";
+        s.label = "Map";
+        s.help = "Opens the new pause menu at its map.";
+        s.type = Type::Key;
+        s.group = "keys";
+        s.defaultValue = KEY_M;
         settings::add(s);
 
         s = {};

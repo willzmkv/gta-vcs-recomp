@@ -6,36 +6,50 @@ menu (F2): the **Keyboard** and **Gamepad** pages (src/game/vcs_input.cpp).
 
 ## Default bindings
 
+The keys of a PC GTA (the player's wish, 2026-12-29: the scheme of the Liberty City Stories port). **On foot:**
+
 | PS2 | Keyboard / mouse | Gamepad |
 |---|---|---|
-| Left stick | W A S D | Left stick |
+| Left stick | W A S D, the arrows | Left stick |
 | Right stick (camera) | I J K L, the mouse | Right stick |
-| D-pad | Arrow keys | D-pad |
-| Cross | Shift | A / Cross |
-| Square | Space | X / Square |
-| Triangle | F | Y / Triangle |
-| Circle | Ctrl, left mouse button | B / Circle |
-| L1 | Q | LB |
-| R1 | E, right mouse button | RB |
-| L2 | 1, Z | LT |
-| R2 | 3, X | RT |
-| L3 / R3 | C / V | stick clicks |
+| D-pad | Arrow keys (they walk too) | D-pad |
+| Cross (sprint) | Shift | A / Cross |
+| Square (jump) | Space | X / Square |
+| Triangle (enter a vehicle) | F, Enter | Y / Triangle |
+| Circle (attack) | left mouse button, Ctrl | B / Circle |
+| R1 (aim) | right mouse button | RB |
+| L2 / R2 (previous / next weapon) | Q / E, the wheel | LT / RT |
+| L1 | Tab, 2 | LB |
+| L3 (crouch) | C | left stick click |
+| R3 (look behind) | middle mouse button, B | right stick click |
+| Select (camera) | V, Backspace | Back / View |
 | Start (pause menu) | Escape | Start / Menu |
-| Select | Backspace | Back / View |
-| Walk (hold) | - (unbound) | - (a small stick tilt) |
+| Walk (hold) | Alt | - (a small stick tilt) |
+| - (the pause menu's map) | M | - |
 
-**While driving** (Keyboard page, Driving) these keys do what a PC driving game does, and nothing else meanwhile; on
-foot they keep their bindings above (W walks, Space jumps):
+**While driving** (Keyboard page, Driving) these keys do what a PC driving game does, and nothing else meanwhile:
 
 | Driving | Keyboard | PS2 |
 |---|---|---|
 | Accelerate | W | Cross |
 | Brake / reverse | S | Square |
+| Steer | A / D, the left / right arrow | Left stick |
 | Handbrake | Space | R1 |
-| Lean forward / nose down (bikes, aircraft) | Keypad 8 | Left stick up |
-| Lean back / nose up | Keypad 5 | Left stick down |
+| Look left / right | Q / E | L2 / R2 |
+| Look behind | middle mouse button, B | L2 + R2 |
+| Next radio station | R, the wheel | L1 |
+| Horn / siren | H, Caps Lock | L3 |
+| Taxi, vigilante... missions | Tab, 2 | R3 |
+| Lean forward / nose down (bikes, aircraft); a forklift's forks up | up arrow, keypad 8 | Left stick up (D-pad up) |
+| Lean back / nose up; the forks down | down arrow, keypad 5 | Left stick down (D-pad down) |
 
-Steering stays on A / D (the left stick); Shift still accelerates and E / the right mouse button is still R1. The
+As soon as one of look, radio, horn and missions has a driving key, the on-foot keys of L1 - R3 do nothing in a vehicle (the right mouse
+button is no handbrake). Space and Enter skip a cutscene, as Shift (Cross).
+
+**Presets** (top of the Keyboard page): **PC (GTA III / VC / SA / IV)** is the above. **PS2 buttons** is the scheme before 2026-12-29, one key
+per PS2 button on foot and in a vehicle: Q L1, E R1, 1 / Z L2, 3 / X R2, C L3, V R3, Backspace Select. Either sets every key anew.
+
+Shift still accelerates. The
 game's own PS2 controls apply on top. Start or Cross (Escape / Shift) skips the intro movie; the Rockstar logos before
 it can't be skipped, as on the PS2 (Game > Skip intro movies skips both).
 
@@ -48,7 +62,7 @@ Keyboard > **Free aim** (on by default; `mouse.free_aim = 1`) and Gamepad > **Fr
 game-internals.md 12c):
 
 - With a gun in hand (pistols, shotguns, SMGs, rifles, the M249, minigun and flame-thrower), holding the target button
-  (R1's binding: the right mouse button / E; on the gamepad R1's button, RB unless changed) puts up the game's own
+  (R1's binding: the right mouse button; on the gamepad R1's button, RB unless changed) puts up the game's own
   white aiming circle in the middle of the screen instead of locking on to the nearest person. The mouse (or the right
   stick, 2 rad/s at full tilt, finer near the centre) turns the aim and the camera with it, 1:1 like the camera on foot
   (Mouse sensitivity, Invert mouse up / down apply; zoomed views turn slower).
