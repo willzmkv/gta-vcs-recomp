@@ -4,7 +4,8 @@ population raised, counted by pool handle before the camera turns round, and aft
 
     python tools/pedkeep_check.py
 
-It needs build/rig/saves/user (a copy of the player's card): in the fortbaxter save, the story's start, nobody walks the city."""
+It needs build/rig/saves/user (a copy of the player's card): with the fortbaxter save nobody was on foot at
+the police station, with the original population too (inside the base there are soldiers)."""
 import math
 import os
 import struct
