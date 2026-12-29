@@ -18,7 +18,7 @@ import toolchain as tc
 
 PED = 0x4E4910
 BARE = 'hud.with_game(true)\nevents.on("frame", function() hud.rect(20, 20, 40, 40, {r=255, g=0, b=255, anchor="left"}) ' \
-       'hud.circle(100, 40, 20, {r=0, g=255, b=255, anchor="left"}) hud.poly({140, 20, 180, 20, 160, 60}, {r=255, g=255, b=0, anchor="left"}) ' \
+       'hud.circle(100, 40, 20, {r=255, g=128, b=0, anchor="left"}) hud.poly({140, 20, 180, 20, 160, 60}, {r=255, g=255, b=0, anchor="left"}) ' \
        'hud.image("p.png", 200, 20, 40, 40, {anchor="left"}) end)\n'
 
 
@@ -108,7 +108,7 @@ def bare(a):
     try:
         r.ready()
         r.reads()
-        shapes = {"rect": (40, 40, (255, 0, 255)), "circle": (100, 40, (0, 255, 255)), "poly": (160, 32, (255, 255, 0)), "image": (220, 40, (0, 255, 0))}
+        shapes = {"rect": (40, 40, (255, 0, 255)), "circle": (100, 40, (255, 128, 0)), "poly": (160, 32, (255, 255, 0)), "image": (220, 40, (0, 255, 0))}
         im = pixels(r.shot("shapes"))
         for what, (x, y, colour) in shapes.items():
             got = at(im, x, y)
@@ -127,6 +127,14 @@ def bare(a):
             n = differs(only, none, (int(w * 0.6), 0, w, int(h * 0.35)))
             print("     %s: %d pixels" % (piece, n))
             r.check(piece + " put away", n > 60, n)
+        option = r.g.u32(0x48F3D0) + 0x28
+        r.g.cmd("poke 0x%x 00000000" % option)
+        time.sleep(0.6)
+        off = pixels(r.shot("hud_off"))
+        r.check("nothing with the HUD switched off", all(sum(abs(p - q) for p, q in zip(at(off, x, y), c)) > 60 for x, y, c in shapes.values()))
+        r.g.cmd("poke 0x%x 01000000" % option)
+        time.sleep(0.6)
+        r.check("back with the HUD", all(sum(abs(p - q) for p, q in zip(at(pixels(r.shot("hud_on")), x, y), c)) < 36 for x, y, c in shapes.values()))
         r.g.cmd("press Escape")
         time.sleep(2.5)
         paused = pixels(r.shot("paused"))
@@ -204,7 +212,7 @@ def plain(a):
         time.sleep(0.8)
         before = pixels(r.shot("on"))
         w, h = before.size
-        left, right = (0, 0, int(w * 0.12), int(h * 0.1)), (int(w * 0.6), 0, w, int(h * 0.35))
+        left, right = (0, 0, int(w * 0.18), int(h * 0.055)), (int(w * 0.6), 0, w, int(h * 0.35))
         for key, where in (("bars", left), ("stars", right), ("weapon", right), ("money", right), ("clock", right)):
             switch(key, "1" if key == "clock" else "0")
             after = pixels(r.shot("switch_" + key))

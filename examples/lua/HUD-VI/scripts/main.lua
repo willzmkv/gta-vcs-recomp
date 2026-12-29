@@ -98,7 +98,8 @@ local function follow(b, value, dt, now, keep)
     b.shown = b.shown + (value - b.shown) * (1 - math.exp(-dt / 0.06))
 end
 
-local function drawBar(b, row, length, now)
+-- Side by side, where the San Andreas mod stacks them: a second row would cover the game's help texts
+local function drawBar(b, column, length, now)
     if b.alpha <= 0.01 then return end
     local alpha = b.alpha
     if b.kind == "health" and b.seen <= 0.3 then
@@ -106,12 +107,13 @@ local function drawBar(b, row, length, now)
         alpha = alpha * (1 - (math.sin((low * 5 + 3.2) * now) * 0.5 + 0.5) * low * 0.45)
     end
     local r = UNIT * 1.17 / 2
-    local y = 0.0308 * 1080 + r + row * (UNIT * 1.17 + 0.016 * 1080)
-    local cx = MARGIN_LEFT + r
+    local y = 0.0308 * 1080 + r
+    local left = MARGIN_LEFT + column * (2 * r + UNIT * 0.285 + length + 0.016 * 1080)
+    local cx = left + r
     hud.circle(cx * KX, y * KY, r * KY, look({41, 32, 8}, alpha, "left"))
     hud.circle(cx * KX, y * KY, r * 0.93 * KY, look({49, 48, 49}, alpha, "left"))
     shape(b.points, cx * KX, y, r * 0.55, b.colour, alpha, "left")
-    local x, h = MARGIN_LEFT + 2 * r + UNIT * 0.285, UNIT * 0.626
+    local x, h = left + 2 * r + UNIT * 0.285, UNIT * 0.626
     local function slab(from, to, colour, a, grow)
         grow = grow or 0
         hud.rect((x + from - grow) * KX, (y - h / 2 - grow) * KY, (to - from + 2 * grow) * KX, (h + 2 * grow) * KY, look(colour, a, "left"))

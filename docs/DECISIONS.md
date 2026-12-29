@@ -2062,6 +2062,7 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   own HUD pieces put away.
 - The example is our own code. The mod it follows gives the measures only; its pictures and fonts stay out of the repository, and
   `tools/hud_vi_assets.py` takes them from the player's own copy.
+- Its two bars stand side by side, where the San Andreas mod stacks them: the second row covered the first line of VCS's help texts.
 - A script's drawings are shown when its step is over, all at once: before, the drawing thread could show half a frame.
 - `hud.rect` follows `anchor` now, as `hud.text` did. It was ignored.
 - Branch `exp/lua-hud`, not merged. Not made: help box, crosshair, weapon wheel, tilted minimap, hit marks, race HUD.
