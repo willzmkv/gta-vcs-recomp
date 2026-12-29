@@ -4626,6 +4626,25 @@ running game.
 - **Blood on the ground**: `FUN_003898E8` = AddPermanentShadow (type, texture `*0x489190`, position, intensity, r, g, b, ms;
   f12-f15 the two axes, f16 the depth, f17 the scale), 48 at most in the game. `FUN_001967F8` = the ground below (x, y, z).
 
+### 12l. Playing San Andreas animations on the game's peds: Enhancements > Combat > Executions (2026-12-29)
+
+`src/game/vcs_executions.cpp` (`VCS_EXECUTIONS`, off by default), `tools/exec_check.py`. Checked in the running game.
+
+- **The skeleton is San Andreas's**: 25 bones with its numbers and parents (0 > 1 > 2 > 3 > 4 > 5 > 6; 4 > 31-35 and 21-25; 2 > 41-43 and 51-53;
+  two 255 without a number at the feet; no 7, 8, 26, 36, 44, 54). Vic's idle against `idle_stance` of San Andreas's ped.ifp: most bones within 15
+  degrees. Not the same: 6 (the jaw, 116 degrees off) and 25 / 35 (the
+  fingers, 69 / 35); the mod's keys for them never change, and used here they twist mouth and fingers, so these keep the game's own pose. A key's quaternion (x, y, z, w) is used as it is: matrix rows = right, forward, up; world = key x parent.
+- **The root** (bone 0) is relative to the ped's matrix; its first row is the ped's forward. Its height is 0 at the ped's
+  origin, about 0.9 m over the ankles.
+- **The mod's files**: `.ifp` is ANP3; the root's keys in it hold only the height. The way over the ground is in the `.root` file: "MHR1", a
+  count, then name (24 bytes), places, rate (30.0), x y floats. Each ped's is in his own start frame; the attacker starts `Behind` metres
+  behind the victim, facing the same way, and `PlayerEnd` is in the attacker's frame. Without `.root` the two do not touch.
+- **Where the pose goes in**: over the world matrices at the start of PreRender `FUN_00200660` (which reads them, then works
+  the bones out anew: writing there alone shows nothing) and of CEntity::Render `FUN_003C3E58`; the weapon in the hand and the shadow follow. A ped's place: matrix +0, position +0x30, speed +0x140, rotation +0x8E0 / +0x8E4.
+- `FUN_001908C0` = CWorld::ProcessLineOfSight(from, to, colpoint, entity *, t0 buildings, t1 vehicles, t2 peds, t3 objects, the rest on
+  the stack from sp + 0, 8 bytes each); the hit's place is the colpoint's first vector.
+- The camera is written where the free camera writes it (12b), after the CCam's update.
+
 ### 12i. The road graph, and the GPS route over it (2026-12-24)
 
 `src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the

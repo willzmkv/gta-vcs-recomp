@@ -22,6 +22,7 @@
 // VCS_TRACE_IM2D=<n>: log n Im2D calls (caller, primitive, vertex count, the first vertices' raw words) and markers at
 // the 2D pass's calls (VCS_TRACE_IM2D_MARKERS=<1..6>), from 30 s on.
 #include "game/vcs_hud.h"
+#include "game/vcs_executions.h"
 #include "game/vcs_splash.h"
 #include "game/vcs_hook.h"
 
@@ -591,7 +592,7 @@ namespace vcs
 
         PS2_GUEST_CC void hudDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (vcs::trainer::toggle(vcs::trainer::HideHud)) // the trainer's Hide HUD: none of it this frame
+            if (vcs::trainer::toggle(vcs::trainer::HideHud) || vcs::executions::playing()) // the trainer's Hide HUD: none of it this frame
             {
                 ctx->pc = GPR_U32(ctx, 31);
                 return;

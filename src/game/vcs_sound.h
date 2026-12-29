@@ -1,6 +1,10 @@
 // VCS sound without the IOP (docs/NATIVE_PORT_ROADMAP.md milestone 6 step 2; docs/game-internals.md 9).
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 class PS2Runtime;
 
 namespace vcs
@@ -19,6 +23,9 @@ namespace vcs
     // banks, at the effects' level - also while the sound is held. Nothing with VCS_NATIVE_SOUND=0. Any thread.
     enum class MenuSound { Toggle, Move, Confirm, Back }; // Toggle: the menu opens or closes
     void playMenuSound(MenuSound sound);
+    // A sound of our own, 16-bit mono at `rate`, at the effects' level times `volume`; one at a time, and it stands still with the
+    // game's (holdSound). Null: ends it. Nothing with VCS_NATIVE_SOUND=0. Any thread.
+    void playGameSound(std::shared_ptr<const std::vector<int16_t>> pcm, uint32_t rate, float volume);
     void muteSound(bool muted); // any thread: nothing is heard, but its time goes on
 
     // The second output (the police radio on a DualSense's speaker, game/vcs_dualsense.cpp): the effect voices `pick`

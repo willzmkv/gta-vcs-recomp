@@ -10,6 +10,7 @@
 #include "game/vcs_carcam.h"
 #include "game/vcs_dualsense.h"
 #include "game/vcs_footcam.h"
+#include "game/vcs_executions.h"
 #include "game/vcs_freecam.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_mousecap.h"
@@ -1000,6 +1001,9 @@ namespace vcs::input
             g_mouse.moved = 0.0f;
             footcam::enable(m.mouseCamera && g_footKeyboard);
 
+            // (not in a menu: saving and loading from ours press the game's own buttons through here)
+            if (gameplayPad && executions::filterPad(buttons, kCircle, kR1, kStart))
+                lx = ly = rx = ry = 0.0f;
             const uint16_t word = static_cast<uint16_t>(~buttons);
             data[2] = static_cast<uint8_t>(word & 0xFF);
             data[3] = static_cast<uint8_t>(word >> 8);

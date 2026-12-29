@@ -14,4 +14,5 @@ namespace vcs::gore
 
     // Game thread: this ped has lost a part (never the model the distant crowd is drawn with).
     bool severed(uint32_t ped);
+    bool drawingPart(); // game thread: inside the draw of a part, the ped's bones are the part's
 }

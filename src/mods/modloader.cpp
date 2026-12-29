@@ -768,6 +768,8 @@ namespace vcs::mods
 
     void changed() { g_dirty = true; }
 
+    std::filesystem::path root() { return g_root; }
+
     void onHostFrame()
     {
         if (vcs_env::defaultOn("VCS_MOD_INSTALL") && mayWrite())

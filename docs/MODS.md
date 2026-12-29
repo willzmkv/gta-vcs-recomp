@@ -303,6 +303,19 @@ existing Exposure). The frame's structure (game-internals.md 6a / 6g) has a poin
 Its dismemberment is Enhancements > Combat > **Dismemberment** (`src/game/vcs_gore.cpp`), written anew from the game's own leftovers of
 GTA III's; what was taken over and what was left out: DECISIONS.md, 2026-12-29. None of its files are used.
 
+Its executions are Enhancements > Combat > **Executions** (`src/game/vcs_executions.cpp`), off by default. The code is ours; the
+animations, timings, cameras and sounds are the mod's, read while the game runs: put the mod's folder in `modloader/` (what counts
+is that `manhunt/` and `manhunt2/` are in it, up to three folders deep). Nothing of them is in this repository. Without them the
+option does nothing and says so.
+
+- From behind, close to somebody who has not noticed Vic, the attack button starts one. A blade or a club: hold the target button
+  first, two seconds for the violent one, five for the gruesome one (a menu sound tells each step). A gun: the time spent close
+  behind counts. People of a mission are left alone.
+- 24 weapons have one. San Andreas's are mapped as the mod maps them; the axe, the gaff hook, the machete, the Equalizer and the
+  M249 are our choice (fire axe, crowbar, cleaver, six-shooter, assault rifle).
+- Not taken over: the jump executions, the witnesses, Manhunt's own weapons, props and heads, the flashes of the guns, the static
+  between the cuts, the finger corrections (`.hands`), San Andreas's voices for women.
+
 ## History
 
 A first attempt took the mods for San Andreas ones, catalogued a pack that is not in `Mods/`, and drew fog as a

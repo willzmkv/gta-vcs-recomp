@@ -2069,3 +2069,18 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - Off by default (authentic by default). Axe and machete count as blades too; the mod's odds for a cut that does not kill are not used.
 - Guest calls under `CheckpointDefer`: RemoveBodyPart, InflictDamage (the check tool only), AddParticle, AddPermanentShadow, the ground's
   height, "in a vehicle", and CEntity::Render once more for each part. All are bounded and wait for nothing.
+
+## 2026-12-29 - Executions, with the mod's own files
+
+- The user missed the executions of Ultra Violence. They are data more than code (298 animations, their timings, cameras and sounds), and
+  that data is Manhunt's: it is read from the player's copy of the mod in `modloader/`, never kept here. The code that plays it is ours, an option
+  like the others, off by default.
+- The pose replaces the bones of the two peds right before PreRender and Render, and their place is set at the camera's update. The game's
+  own state of Vic stays "standing": no script, no flag to hand back when one is broken off. The pad gives nothing but Start meanwhile.
+- The kill is the game's own (InflictDamage by Vic with that weapon), so the police, the statistics and the money are too. A head
+  that comes off goes through RemoveBodyPart: with Dismemberment on it flies, else it vanishes as in the original.
+- The body keeps its last pose for as long as it lies there; the game's falling animation would jump.
+- One is broken off when: Vic or the victim is gone or dead, Vic gets moved more than 3 m by something else, the clock runs back (a load),
+  the option is switched off.
+- Guest calls under `CheckpointDefer`: InflictDamage, RemoveBodyPart, AddParticle, and CWorld::ProcessLineOfSight for the cameras' views (at most
+  a few dozen, once, at the start). All are bounded and wait for nothing.

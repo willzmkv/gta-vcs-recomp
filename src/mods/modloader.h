@@ -12,5 +12,6 @@ namespace vcs::mods
     void registerSettings(const std::filesystem::path &exeDir);
     // Main thread, every host frame: applies what changed since the last one (one re-index for any number of switches).
     void onHostFrame();
+    std::filesystem::path root(); // the modloader/ folder (which may not exist)
     void changed(); // any thread: the files are worked out again at the next host frame
 }

@@ -28,6 +28,7 @@
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_executions.h"
 #include "game/vcs_gore.h"
 #include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
@@ -1081,6 +1082,7 @@ namespace
         vcs::gps::registerSettings();     // Enhancements > Radar: GPS route (game/vcs_gps.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
         vcs::gore::registerSettings();    // Enhancements > Combat: dismemberment (game/vcs_gore.h)
+        vcs::executions::registerSettings(); // Enhancements > Combat: executions (game/vcs_executions.h)
         vcs::aim::registerSettings();     // Enhancements > Combat: the free-aim reticle (game/vcs_aim.h)
 
         s = {};

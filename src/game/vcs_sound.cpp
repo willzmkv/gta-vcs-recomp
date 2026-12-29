@@ -223,6 +223,14 @@ namespace vcs
             void setSink(Spu2::SampleSink sink) { m_spu.setSampleSink(std::move(sink)); }
             void hold(bool held) { m_held.store(held, std::memory_order_relaxed); }
             void playMenu(MenuSound sound) { m_menuAsked.fetch_or(1u << static_cast<uint32_t>(sound), std::memory_order_relaxed); }
+            void playOwn(std::shared_ptr<const std::vector<int16_t>> pcm, uint32_t rate, float volume)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                std::erase_if(m_menuPlaying, [](const MenuPlaying &p) { return p.own; });
+                const float level = volume * float(127 * m_sfxVolume) / 16384.0f; // as the loudest of the game's voices
+                if (pcm && !pcm->empty())
+                    m_menuPlaying.push_back({std::move(pcm), 0, rate / 48000.0, level, level, true});
+            }
             void mute(bool muted) { m_muted.store(muted, std::memory_order_relaxed); }
 
             // IOP time: the SPU2 mixes up to it in steps of 32 samples, so its IRQs reach the music stream on time
@@ -274,6 +282,7 @@ namespace vcs
                 std::shared_ptr<const std::vector<int16_t>> pcm;
                 double at = 0, step = 0;
                 float left = 0, right = 0;
+                bool own = false; // playOwn's: the game's, so it waits while that is held
             };
 
             bool menuSounding() const { return !m_menuPlaying.empty() || m_menuAsked.load(std::memory_order_relaxed); }
@@ -347,7 +356,7 @@ namespace vcs
                 }
                 const bool heard = !m_muted.load(std::memory_order_relaxed);
                 for (MenuPlaying &p : m_menuPlaying)
-                    for (uint32_t i = 0; i < frames; ++i, p.at += p.step)
+                    for (uint32_t i = p.own && m_held.load(std::memory_order_relaxed) ? frames : 0; i < frames; ++i, p.at += p.step)
                     {
                         const size_t k = static_cast<size_t>(p.at);
                         if (k + 1 >= p.pcm->size())
@@ -1713,6 +1722,12 @@ namespace vcs
     {
         if (g_engine)
             g_engine->playMenu(sound);
+    }
+
+    void playGameSound(std::shared_ptr<const std::vector<int16_t>> pcm, uint32_t rate, float volume)
+    {
+        if (g_engine)
+            g_engine->playOwn(std::move(pcm), rate, volume);
     }
 
     void muteSound(bool muted)

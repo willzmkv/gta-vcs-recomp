@@ -2,6 +2,7 @@
 #include "game/vcs_freecam.h"
 
 #include "game/vcs_aim.h"
+#include "game/vcs_executions.h"
 #include "game/vcs_input.h"
 #include "game/vcs_trainer.h"
 #include "ps2_runtime.h"
@@ -140,9 +141,24 @@ namespace vcs::freecam
             const uint32_t cam = GPR_U32(ctx, 4);
             if (!activeCam(rdram, cam))
                 return g_origHeight(rdram, ctx, runtime);
+            bool unwound = false;
+            const executions::Shot *shot = executions::update(rdram, ctx, runtime, unwound);
+            if (unwound)
+                return;
             if (!flying())
             {
                 end();
+                if (shot)
+                {
+                    const float *p = shot->from, *f = shot->front, *u = shot->up;
+                    wrVec(rdram, cam + kCamSource, p[0], p[1], p[2]);
+                    wrVec(rdram, cam + kCamFront, f[0], f[1], f[2]);
+                    wrVec(rdram, cam + kCamUp, u[0], u[1], u[2]);
+                    wrVec(rdram, cam + kCamTarget, p[0] + f[0], p[1] + f[1], p[2] + f[2]);
+                    wrf(rdram, cam + kCamFov, shot->fov);
+                    ctx->pc = GPR_U32(ctx, 31);
+                    return;
+                }
                 aim::cameraUpdated(cam); // free aim's hand-back to the follow camera (game/vcs_aim.h)
                 return g_origHeight(rdram, ctx, runtime);
             }
