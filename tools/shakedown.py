@@ -17,6 +17,7 @@ the mission audio monitor then dropped his line and the mission waited for it fo
 """
 import argparse
 import json
+import math
 import os
 import struct
 import sys
@@ -44,10 +45,25 @@ def car_to(g, x, y, z):
     car = g.u32(g.player()[0] + 0x450)
     if not car:
         raise RuntimeError("the player is not in a vehicle")
-    for _ in range(3):
-        g.cmd("pokef 0x%x 1 0 0 0 0 1 0 0 0 0 1 0 %f %f %f" % (car, x, y, z))
-        g.cmd("pokef 0x%x 0 0 0 0 0 0 0 0" % (car + 0x140))  # move and turn speed
-        time.sleep(0.05)
+    # The first time it may start inside something and be thrown metres up, spinning. Damaged by that it burnt and blew up
+    # with Marty in it, seconds later: nothing harms it here.
+    g.cmd("trainer toggle vehicle 1")
+    for attempt in range(5):
+        for _ in range(3):
+            g.cmd("pokef 0x%x 1 0 0 0 0 1 0 0 0 0 1 0 %f %f %f" % (car, x, y, z))
+            g.cmd("pokef 0x%x 0 0 0 0 0 0 0 0" % (car + 0x140))  # move and turn speed
+            time.sleep(0.05)
+        still = 0
+        for _ in range(50):
+            time.sleep(0.15)
+            up, speed = g.peekf(car + 0x28, 1)[0], math.hypot(*g.peekf(car + 0x140, 3))
+            still = still + 1 if speed < 0.01 else 0
+            if still == 3:
+                break
+        if up > 0.7:
+            g.cmd("trainer repair")
+            return
+        print("[shakedown] the car lies over (up %.2f), put down again" % up, flush=True)
 
 
 def live_peds(g, model):
