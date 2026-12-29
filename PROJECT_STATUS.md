@@ -1,5 +1,7 @@
 # HD world further - status (branch hd-world-impl)
 
+> The project as a whole, latest: `docs/HANDOFF_2026-12-29.md`. This file is about the HD world only.
+
 Handoff written 2026-11-11 (night). Read this, then docs/game-internals.md 9j (everything learnt about the world's
 streaming, with addresses), then `src/game/vcs_world_hd.cpp` (its comments say why each part exists).
 
