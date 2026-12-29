@@ -2767,6 +2767,13 @@ its lists; `pokef` of the scale below with screenshots).
   ground height from `FUN_001967F8` (more than 3 m off: no spot). So a farthest-in-view of 0 finds nothing out of view
   either: the port's in-view cap that closed the ring as (1e6, 0) starved the whole crowd (PERFORMANCE.md 46). A ring is
   closed by nearest = farthest, the farthest in view kept at least the out-of-view reach (vcs_distance.cpp `bandRings`).
+- **Who removes a ped on foot** (`FUN_002B0200`, ManagePopulation, every frame, decompiled 2026-12-29): past 65 x gen x the factor
+  from the player, or 51 x with +0x1D0 bit 2 clear; else past 20 x the factor when he is **not on screen** (`FUN_003C4318`) and the
+  timer +0x4EC (ms) has run out. Within 20 m the timer is set 4 s ahead (10 s for police); a new ped's has run out already. Out of view he is deleted at once
+  (`FUN_002B33A0`: CWorld::Remove, not seen by `VCS_TRACE_PED_REMOVE`), in view he fades. So every ped the port made out of view
+  at 25 - 155 m died the next frame (police station, density 100: 0 - 5 of 40 near), and turning the camera away emptied the
+  street (8 of 8, 5 of 5). `keepOutOfView` (vcs_distance.cpp) keeps the timer running within 200 m while the population distance is raised;
+  `VCS_PED_KEEP=0` the game's rule. `tools/pedkeep_check.py`.
 - **How AddToPopulation makes the ped** (decompiled 2026-11-13, `build/analysis/decomp/pedspot.c`, `wander.c`): the model
   from `FUN_002B35B0`(the zone's ped group) - or cops `FUN_002B3590`, gangs `FUN_002B3B90` / `FUN_002B3C80` - its ped
   type the model info's +0x34 (`CModelInfo::ms_modelInfoPtrs` at `*0x486518`, `0x4CD10C` entries); the spot from the

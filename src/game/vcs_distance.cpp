@@ -693,6 +693,33 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     wr32(pick[k] + 0x1CCu, rd32(pick[k] + 0x1CCu) | static_cast<int32_t>(0x80000000u));
         }
 
+        // ManagePopulation (FUN_002B0200) deletes a ped at once when he is out of view and more than 20 m away, unless his
+        // timer (+0x4EC, ms: 4 s ahead while he is within 20 m) still runs. The PS2 makes its peds out of view at 10-20 m; the
+        // crowd here is made at 25-155 m, so all of it made out of view died the next frame, and everybody down the
+        // street was gone when the camera turned away and back (the player's report, 2026-12-29). So with the population
+        // distance raised the timer runs on within the real crowd's reach; the caps and trimCrowd hold the numbers. Not for
+        // the dead and the police: the game's own rule. VCS_PED_KEEP=0: the game's for all.
+        constexpr uint32_t kManagePopulation = 0x002B0200u, kTimeMs = 0x004CD104u;
+        const bool g_pedKeep = envFloat("VCS_PED_KEEP", 1.0f) != 0.0f;
+        void keepOutOfView()
+        {
+            const uint32_t pool = static_cast<uint32_t>(rd32(kPedPool));
+            if (!g_pedKeep || pedDistance() <= 1.0f || !pool)
+                return;
+            const uint32_t entries = static_cast<uint32_t>(rd32(pool)), flags = static_cast<uint32_t>(rd32(pool + 4u));
+            const uint32_t size = std::min<uint32_t>(static_cast<uint32_t>(rd32(pool + 8u)), kLargePeds);
+            const float cx = rdf(kCameraPos), cy = rdf(kCameraPos + 4u);
+            const int32_t until = rd32(kTimeMs) + 1000;
+            for (uint32_t i = 0; i < size; ++i)
+            {
+                const uint32_t ped = entries + i * 0xD20u;
+                if ((g_rdram[(flags + i) & PS2_RAM_MASK] & 0x80u) || !crowdPed(ped) || rd32(ped + 0x550u) == 6)
+                    continue;
+                if (rd32(ped + 0x4ECu) < until && std::hypot(rdf(ped + 0x30u) - cx, rdf(ped + 0x34u) - cy) < kBandEdge)
+                    wr32(ped + 0x4ECu, until);
+            }
+        }
+
         // the numbers of cars and peds: the game's constants times the density and the population distance squared,
         // the caps within the pools
         void applyDensity()
@@ -990,6 +1017,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 static const int tries = std::getenv("VCS_CAR_TRIES") ? std::clamp(std::atoi(std::getenv("VCS_CAR_TRIES")), 0, 60) : 4;
                 wr32(kCarTries, tries);
             }
+            if (kGenReaders[I] == kManagePopulation && ctx->pc == kManagePopulation)
+                keepOutOfView();
             const float cars = carDistance();
             const float offscreen = chased() ? 1.0f : cars; // (the police's ring: chased() above)
             wrf(kOffscreenSlots, 60.0f * offscreen);

@@ -2099,3 +2099,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   (the PS2 scheme) the on-foot keys count in a vehicle too, as before.
 - Different from that port: C does not look behind in a vehicle (B and the middle button do); the arrows are the D-pad as well, which some
   of this game's missions and the forklift use.
+
+## 2026-12-29 - Peds stay when the camera looks away
+
+- The user saw the street's peds gone after looking back. It is the PS2's own rule (out of view past 20 m: deleted), which also killed almost
+  every extra ped the raised population made. With the population distance raised they stay within 200 m; the bands and the caps still hold the
+  numbers, taking the farthest. At distance 0 nothing changes. The dead and the police keep the game's rule.
