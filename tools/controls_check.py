@@ -547,7 +547,7 @@ class Check:
             him (L1 is the game's "camera behind him")."""
             g.teleport(x, y, -100.0, 0.0)
             time.sleep(3.0)
-            g.cmd("press q 1000")
+            g.cmd("press tab 1000")
             time.sleep(2.0)
 
         # the game's far view (Select steps through three; the near one, 2 m, does not reach this wall), taken on
@@ -623,7 +623,7 @@ class Check:
 
         g.teleport(575.0, 175.0, -100.0, 0.0)
         time.sleep(1.5)
-        g.cmd("press q 150")
+        g.cmd("press tab 150")
         time.sleep(0.5)
         # Idle 360 orbit: camera turns freely while Vic stays in place
         _, p_idle0, _ = g.player()
@@ -657,7 +657,7 @@ class Check:
                 (idle_dist, angle(ch_idle0, ch_idle1), angle(h0, h1), dir0, dir_orbit))
 
         # A and D walk cleanly sideways without PS2 auto-swing turning the camera
-        g.cmd("press q 150")
+        g.cmd("press tab 150")
         time.sleep(0.5)
         _, _, h_a0 = self.cam()
         g.cmd("key a down")
@@ -784,7 +784,7 @@ class Check:
                 for _ in range(10):  # R2 (3) until the fists are in his hand
                     if g.peek(g.player()[0] + self.PED_SLOT, 1)[0] == 0:
                         break
-                    g.cmd("press 3 120")
+                    g.cmd("press e 120")
                     time.sleep(0.6)
             self.ped_ahead(2.5)
             time.sleep(1.5)
