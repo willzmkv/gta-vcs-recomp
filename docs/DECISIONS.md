@@ -2054,3 +2054,18 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The user's choice: the GPS changes and the speaker's name go into 2.0.1, published hours earlier, instead of a 2.0.2. The tag moved from
   `ece3b0a` to the merge into `main`, and the release's files were replaced.
 - The updater compares numbers, so whoever installed the first 2.0.1 is not offered the second; the notes say to download it again.
+
+## 2026-12-29 - Dismemberment, after the San Andreas mod Ultra Violence
+
+- The user asked to try the mod `GoreMod.asi` in this game, on a branch of its own (`exp/ultraviolence`). An `.asi` cannot be loaded (x86
+  code for `gta_sa.exe`), so its rules are written anew on what this game already has. Nothing of the mod is in the repository: it carries
+  Manhunt's and Manhunt 2's models, sounds, animations and particles.
+- Taken over: the odds (GTA III's, which the game has itself), a killing shot always takes the limb it hits, blades cut on the killing hit,
+  explosions, heads that burst from bullets and fly off from blades, stumps that bleed, stains. A revived body is meant to be whole again; that was not seen in the game.
+- Left out: the executions with their cameras and weapons, the Manhunt heads, sounds and particles, the flesh on the cut surfaces, stains on
+  walls and on people, and shooting limbs off a body that is already dead.
+- Seen with real blows in the game: chainsaw, axe, a rifle at the legs. The rest was checked with `gore hit`. Vic did not swing the katana or the
+  machete in the rig (the katana with the setting off too; the machete was not tried off), so their real blows are not checked.
+- Off by default (authentic by default). Axe and machete count as blades too; the mod's odds for a cut that does not kill are not used.
+- Guest calls under `CheckpointDefer`: RemoveBodyPart, InflictDamage (the check tool only), AddParticle, AddPermanentShadow, the ground's
+  height, "in a vehicle", and CEntity::Render once more for each part. All are bounded and wait for nothing.

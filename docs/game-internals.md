@@ -4596,6 +4596,32 @@ measured with `tools/melee_check.py`.
     - **State fields left untouched:** `+0x3368` (`m_CurrentStoredValue`), `+0x336C`, `+0x3370`, `+0x3374`, `+0x3378` (`m_ExtraColourInter`).
   - Handled by `src/game/vcs_timecyc.{h,cpp}` (`VCS_TIMECYC_HYST=0` disables; control command `timecyc [0|1|reset]`) using two strictly Rule 2 before-only hooks (`0x001CCF20` sets per-frame recalc flag; `0x0040CE30` gated on `$ra == 0x003BAC20` applies `TimeCycleHysteresis`).
 
+### 12k. Dismemberment: what the game kept, and Enhancements > Combat > Dismemberment (2026-12-29)
+
+`src/game/vcs_gore.cpp` (`VCS_GORE`, off by default), `tools/gore_check.py`. Read from the recompiled code and checked in the
+running game.
+
+- **The game still has GTA III's dismemberment, switched on**: the flag `0x489F80` (nastyGame) is 1 (set by `FUN_0021C980`).
+  `FUN_001D8C20` = CPed::RemoveBodyPart(ped, node, direction): 16 x particles 0x51 and 7 at the node's bone, ped +0x786 (s8) =
+  the node that bleeds, and for the head (node 2) the headless flag, bit 0x400000 of +0x1C8. CPed::PreRender `FUN_00200660`
+  scales a headless ped's head bones to nothing; limbs only bleed, they never come off.
+- **Who calls it**: CPed::InflictDamage `FUN_001D7940` (ped, attacker, weapon, piece, direction 0-3, ?, f12 damage). The jump
+  table by weapon is at `0x4A9BB0` (48 entries). Guns: rifles 28-31 and the M249 34 always, the shotgun 21 1 in 8, the rest 1 in
+  16, never with +0x1D0 bit 9; the hit is then deadly whatever its damage. Explosions (12, 15, 18, 32, 44) that kill: each of
+  nodes 3, 8, 2, 4, 7 on a coin's toss.
+- **Pieces to nodes** (table `0x4A9C70`): 0 chest, 1 belly, 2 left arm (node 3), 3 right arm (4), 4 left leg (7), 5 right leg
+  (8), 6 head (2). Nodes to bones: `FUN_003A8270`: 2 -> 5, 3 -> 32, 4 -> 22, 7 -> 41, 8 -> 51.
+- **A ped's bones**: clump +0x50, its first atomic (link - 0x1C), the hierarchy at atomic +0x2C: +4 the count, +0x28 the world
+  matrices (64 bytes each), +0x30 the bones {id, index, flags 2 push / 1 pop}. Each draw copies them (times the inverse bind
+  matrices) into its packet, so changing them between two CEntity::Render calls draws the same ped in two poses.
+- **How parts come off**: the body is drawn with the part's bones shrunk into the joint; before it, the same ped once more for
+  each part, all the other bones shrunk into the joint and the part's own at its place. Shrinking each bone into its own place
+  instead would stretch the skin between them. The part's way (thrown, one bounce, level at rest) is worked out from the game's
+  clock, so it is the same at any frame rate. It is drawn with its ped: it leaves when the body does,
+  and when the game leaves the body out of the picture. The cut shows the skin or the clothes, no flesh.
+- **Blood on the ground**: `FUN_003898E8` = AddPermanentShadow (type, texture `*0x489190`, position, intensity, r, g, b, ms;
+  f12-f15 the two axes, f16 the depth, f17 the scale), 48 at most in the game. `FUN_001967F8` = the ground below (x, y, z).
+
 ### 12i. The road graph, and the GPS route over it (2026-12-24)
 
 `src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the

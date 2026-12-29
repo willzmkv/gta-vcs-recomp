@@ -298,6 +298,11 @@ existing Exposure). The frame's structure (game-internals.md 6a / 6g) has a poin
 (`vcs_hud.cpp` sees the 2D at the RenderWare level); a pass inserted there with the frame (target 140) and Z buffer
 (target 280) bound is what volumetric fog, SMAA, tone mapping and sun rays build on.
 
+## Ultra Violence (San Andreas, `GoreMod.asi`)
+
+Its dismemberment is Enhancements > Combat > **Dismemberment** (`src/game/vcs_gore.cpp`), written anew from the game's own leftovers of
+GTA III's; what was taken over and what was left out: DECISIONS.md, 2026-12-29. None of its files are used.
+
 ## History
 
 A first attempt took the mods for San Andreas ones, catalogued a pack that is not in `Mods/`, and drew fog as a

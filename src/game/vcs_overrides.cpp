@@ -14,6 +14,7 @@
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_gore.h"
 #include "game/vcs_gps.h"
 #include "game/vcs_framerate.h"
 #include "game/vcs_loading.h"
@@ -3208,6 +3209,7 @@ namespace
         vcs::distance::install(runtime);   // the draw distance settings, around aim's CCamera::Process (game/vcs_distance.h)
         vcs::rslrender::install(runtime);  // native RSL/RW submission pipeline (before distant / rslnative / rslworld)
         vcs::distant::install(runtime);    // decorative distant traffic's simulation (game/vcs_distant.h)
+        vcs::gore::install(runtime);       // dismemberment (game/vcs_gore.h; after distant)
         vcs::carcam::install(runtime);     // the mouse on the camera behind a vehicle (game/vcs_carcam.h)
         vcs::footcam::install(runtime);    // on-foot mouse camera stabilisation (game/vcs_footcam.h)
         vcs::world::install(runtime);      // density and draw distance (game/vcs_world_detail.h)

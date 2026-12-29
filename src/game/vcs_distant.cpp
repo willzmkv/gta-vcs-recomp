@@ -10,6 +10,7 @@
 // u16, the neighbour & 0x3FFF. The car nodes are the first `count` (checked: the spot finder's list holds only those).
 #include "game/vcs_distant.h"
 #include "game/vcs_distance.h"
+#include "game/vcs_gore.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -505,7 +506,7 @@ namespace vcs::distant
                 // gave the standing walkers of its model a sitting pose (#34; at Little Havana 14 of 15 pool peds were
                 // drivers)
                 const uint32_t state = rd32(entity + 0x8C4u);
-                if (state == 0x37u || (rd32(entity + 0x480u) != 0 && state != 1u))
+                if (state == 0x37u || (rd32(entity + 0x480u) != 0 && state != 1u) || gore::severed(entity))
                     return;
                 ped = true;
             }
@@ -564,7 +565,7 @@ namespace vcs::distant
         }
         bool decideProxy(uint32_t entity)
         {
-            if (!realPedProxies() || !isRandomPed(entity))
+            if (!realPedProxies() || !isRandomPed(entity) || gore::severed(entity))
                 return false;
             const int32_t frame = static_cast<int32_t>(rd32(kFrameCounter));
             if (frame != g_proxyFrame)
