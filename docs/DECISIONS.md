@@ -2054,3 +2054,14 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The user's choice: the GPS changes and the speaker's name go into 2.0.1, published hours earlier, instead of a 2.0.2. The tag moved from
   `ece3b0a` to the merge into `main`, and the release's files were replaced.
 - The updater compares numbers, so whoever installed the first 2.0.1 is not offered the second; the notes say to download it again.
+
+## 2026-12-29 - `.asi` HUD mods are written again in Lua, not loaded
+
+- An `.asi` is 32-bit Windows code bound to `gta_sa.exe`'s addresses. Loading one would need an x86 emulator and a San Andreas in
+  memory, so the sandboxed Lua runtime got what a HUD mod needs instead: pictures, fonts, shapes, the weapon and stars, and the game's
+  own HUD pieces put away.
+- The example is our own code. The mod it follows gives the measures only; its pictures and fonts stay out of the repository, and
+  `tools/hud_vi_assets.py` takes them from the player's own copy.
+- A script's drawings are shown when its step is over, all at once: before, the drawing thread could show half a frame.
+- `hud.rect` follows `anchor` now, as `hud.text` did. It was ignored.
+- Branch `exp/lua-hud`, not merged. Not made: help box, crosshair, weapon wheel, tilted minimap, hit marks, race HUD.

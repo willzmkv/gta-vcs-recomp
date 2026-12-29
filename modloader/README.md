@@ -31,5 +31,9 @@ HD Textures=60      ; 1-100, 50 by default; 0 ignores the mod
 _old*               ; wildcards: mods not loaded at all
 ```
 
+A mod can also carry a **script**, `scripts/main.lua` (Lua 5.4, kept inside the mod's folder): it reads the game, draws on the
+HUD and can have settings of its own. `examples/lua/HUD-VI` in the repository is one; the calls for drawing are in docs/MODS.md
+"HUD mods in Lua". `.asi` and CLEO mods of PC GTA do not work here.
+
 A folder whose name starts with `.` is not a mod. A new mod folder appears in F2 > Mods after a restart; changed
 files are read again with F2 > Mods > Rescan. More: docs/MODS.md and docs/TEXTURE_PACKS.md.

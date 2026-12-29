@@ -18,6 +18,7 @@
 #include "util/env.h"
 
 #include <lua.hpp>
+#include "../../third_party/stb/stb_image.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +53,9 @@ namespace vcs::lua
         constexpr uint32_t kPedVehicle = 0x480u;
         constexpr uint32_t kPedHealth = 0x4E4u;
         constexpr uint32_t kPedArmour = 0x4E8u;
+        constexpr uint32_t kPedWanted = 0x920u;
+        constexpr uint32_t kPedWeapons = 0x578u, kPedWeaponSize = 0x1Cu, kPedWeaponSlots = 10u; // {type, state, clip, total ...}
+        constexpr uint32_t kPedWeaponSlot = 0x789u;                                             // s8: the slot in use
         constexpr uint32_t kCarHealth = 0x278u;
         constexpr uint32_t kGameTimeMs = 0x004CD104u;
         constexpr uint32_t kTimeStep = 0x004CD110u;
@@ -422,6 +426,42 @@ namespace vcs::lua
             return 0;
         }
 
+        int l_player_wanted(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            uint32_t ped = 0;
+            int32_t level = 0;
+            const auto layout = vcs_guest::defaultLayout();
+            if (vm && vm->exec && vm->exec->rdram && vcs_guest::readIn(vm->exec->rdram, kPlayerPed, ped, layout) && ped)
+                vcs_guest::readIn(vm->exec->rdram, ped + kPedWanted, level, layout);
+            lua_pushinteger(L, level);
+            return 1;
+        }
+
+        // type, slot, in the clip, in all (the clip included); nil without a player
+        int l_player_weapon(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            uint32_t ped = 0;
+            int8_t slot = -1;
+            const auto layout = vcs_guest::defaultLayout();
+            if (!vm || !vm->exec || !vm->exec->rdram || !vcs_guest::readIn(vm->exec->rdram, kPlayerPed, ped, layout) || !ped ||
+                !vcs_guest::readIn(vm->exec->rdram, ped + kPedWeaponSlot, slot, layout) || slot < 0 ||
+                static_cast<uint32_t>(slot) >= kPedWeaponSlots)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+            const uint32_t at = ped + kPedWeapons + static_cast<uint32_t>(slot) * kPedWeaponSize;
+            int32_t type = 0, clip = 0, total = 0;
+            vcs_guest::readIn(vm->exec->rdram, at, type, layout);
+            vcs_guest::readIn(vm->exec->rdram, at + 8u, clip, layout);
+            vcs_guest::readIn(vm->exec->rdram, at + 12u, total, layout);
+            for (const int32_t v : {type, static_cast<int32_t>(slot), clip, total})
+                lua_pushinteger(L, v);
+            return 4;
+        }
+
         int l_player_set_wanted(lua_State *L)
         {
             ModVm *vm = vmOf(L);
@@ -681,6 +721,159 @@ namespace vcs::lua
             return 0;
         }
 
+        bool resolveModPath(const fs::path &baseDir, const std::string &rel, bool forWrite, fs::path &out);
+
+        // A file of the mod's own, as a whole path
+        std::string modFile(lua_State *L, ModVm &vm, const char *rel)
+        {
+            fs::path p;
+            if (!resolveModPath(vm.dir, rel, false, p))
+                luaL_error(L, "hud: path outside mod folder");
+            const std::u8string whole = p.generic_u8string();
+            return {reinterpret_cast<const char *>(whole.data()), whole.size()};
+        }
+
+        // r, g, b, a, anchor and outline of the options table at `at`
+        void itemOptions(lua_State *L, int at, vcs::luahud::Item &it)
+        {
+            it.size = 0.0f;
+            if (!lua_istable(L, at))
+                return;
+            const std::pair<const char *, uint8_t *> bytes[] = {{"r", &it.r}, {"g", &it.g}, {"b", &it.b}, {"a", &it.a}};
+            for (const auto &[key, value] : bytes)
+            {
+                lua_getfield(L, at, key);
+                if (lua_isnumber(L, -1))
+                    *value = static_cast<uint8_t>(std::clamp(lua_tonumber(L, -1), 0.0, 255.0));
+                lua_pop(L, 1);
+            }
+            lua_getfield(L, at, "outline");
+            if (lua_isnumber(L, -1))
+                it.size = static_cast<float>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            lua_getfield(L, at, "anchor");
+            if (const char *an = lua_tostring(L, -1))
+                it.anchor = std::strcmp(an, "left") == 0    ? vcs::luahud::AnchorLeft
+                            : std::strcmp(an, "right") == 0 ? vcs::luahud::AnchorRight
+                                                            : vcs::luahud::AnchorCentre;
+            lua_pop(L, 1);
+        }
+
+        int submitItem(lua_State *L, ModVm &vm, vcs::luahud::Item &&it)
+        {
+            lua_pushboolean(L, vcs::luahud::sharedModel().submit(vm.name, vm.exec->frame, std::move(it)) ? 1 : 0);
+            return 1;
+        }
+
+        // hud.circle(x, y, radius, {r, g, b, a, outline, anchor})
+        int l_hud_circle(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            if (!vm || !vm->exec)
+                return 0;
+            vcs::luahud::Item it{};
+            it.kind = vcs::luahud::Item::Circle;
+            it.x = static_cast<float>(luaL_checknumber(L, 1));
+            it.y = static_cast<float>(luaL_checknumber(L, 2));
+            it.w = static_cast<float>(luaL_checknumber(L, 3));
+            itemOptions(L, 4, it);
+            return submitItem(L, *vm, std::move(it));
+        }
+
+        // hud.poly({x, y, x, y, ...}, {r, g, b, a, outline, anchor}): filled, any simple shape
+        int l_hud_poly(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            if (!vm || !vm->exec)
+                return 0;
+            luaL_checktype(L, 1, LUA_TTABLE);
+            const lua_Integer n = luaL_len(L, 1);
+            if (n < 6 || n % 2 != 0 || n > static_cast<lua_Integer>(vcs::luahud::kMaxPoints * 2u))
+                return luaL_error(L, "hud.poly: 3 to %d points", static_cast<int>(vcs::luahud::kMaxPoints));
+            float at[vcs::luahud::kMaxPoints * 2u];
+            for (lua_Integer i = 1; i <= n; ++i)
+            {
+                lua_geti(L, 1, i);
+                at[i - 1] = static_cast<float>(luaL_checknumber(L, -1));
+                if (!std::isfinite(at[i - 1]))
+                    return luaL_error(L, "hud.poly: not a number");
+                lua_pop(L, 1);
+            }
+            vcs::luahud::Item it{};
+            it.kind = vcs::luahud::Item::Poly;
+            it.points.assign(at, at + n);
+            itemOptions(L, 2, it);
+            return submitItem(L, *vm, std::move(it));
+        }
+
+        // hud.image("pictures/heart.png", x, y, w, h, {r, g, b, a, anchor}): the colours multiply the picture's
+        int l_hud_image(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            if (!vm || !vm->exec)
+                return 0;
+            const char *rel = luaL_checkstring(L, 1);
+            const float x = static_cast<float>(luaL_checknumber(L, 2)), y = static_cast<float>(luaL_checknumber(L, 3));
+            const float w = static_cast<float>(luaL_checknumber(L, 4)), h = static_cast<float>(luaL_checknumber(L, 5));
+            vcs::luahud::Item it{};
+            it.kind = vcs::luahud::Item::Image;
+            it.x = x, it.y = y, it.w = w, it.h = h;
+            itemOptions(L, 6, it);
+            it.file = modFile(L, *vm, rel);
+            return submitItem(L, *vm, std::move(it));
+        }
+
+        // hud.image_size("pictures/heart.png") -> width, height; nil when it is no usable picture. Reads the file: ask once.
+        int l_hud_image_size(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            if (!vm)
+                return 0;
+            fs::path p;
+            if (!resolveModPath(vm->dir, luaL_checkstring(L, 1), false, p))
+                return luaL_error(L, "hud: path outside mod folder");
+            std::error_code ec;
+            const auto size = fs::file_size(p, ec);
+            int w = 0, h = 0, channels = 0;
+            if (!ec && size <= static_cast<uintmax_t>(vcs::luahud::kMaxImageBytes))
+            {
+                std::ifstream in(p, std::ios::binary);
+                const std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+                if (!stbi_info_from_memory(reinterpret_cast<const stbi_uc *>(bytes.data()), static_cast<int>(bytes.size()), &w, &h, &channels))
+                    w = h = 0;
+            }
+            if (w <= 0 || h <= 0 || w > vcs::luahud::kMaxImageSide || h > vcs::luahud::kMaxImageSide)
+            {
+                lua_pushnil(L);
+                return 1;
+            }
+            lua_pushinteger(L, w);
+            lua_pushinteger(L, h);
+            return 2;
+        }
+
+        // hud.hide("money" [, false]): the game's own piece put away, or back; all come back when the mod goes
+        int l_hud_hide(lua_State *L)
+        {
+            static constexpr const char *names[] = {"health", "armour", "wanted", "money", "weapon", "clock", nullptr};
+            ModVm *vm = vmOf(L);
+            if (!vm)
+                return 0;
+            const int part = luaL_checkoption(L, 1, nullptr, names);
+            const bool on = lua_isnoneornil(L, 2) || lua_toboolean(L, 2);
+            lua_pushboolean(L, vcs::luahud::sharedModel().hide(vm->name, 1u << part, on) ? 1 : 0);
+            return 1;
+        }
+
+        // hud.with_game(true): this mod's items show only while the game draws its own HUD
+        int l_hud_with_game(lua_State *L)
+        {
+            ModVm *vm = vmOf(L);
+            const bool on = lua_isnone(L, 1) || lua_toboolean(L, 1);
+            lua_pushboolean(L, vm && vcs::luahud::sharedModel().withGame(vm->name, on) ? 1 : 0);
+            return 1;
+        }
+
         int l_hud_text(lua_State *L)
         {
             ModVm *vm = vmOf(L);
@@ -707,6 +900,14 @@ namespace vcs::lua
                 };
                 optNum("size", it.size);
                 optNum("wrap", it.w);
+                lua_getfield(L, 4, "font");
+                if (const char *rel = lua_tostring(L, -1))
+                    it.file = modFile(L, *vm, rel);
+                lua_pop(L, 1);
+                lua_getfield(L, 4, "shadow");
+                if (lua_isboolean(L, -1))
+                    it.shadow = lua_toboolean(L, -1) != 0;
+                lua_pop(L, 1);
                 optByte("r", it.r);
                 optByte("g", it.g);
                 optByte("b", it.b);
@@ -741,30 +942,15 @@ namespace vcs::lua
             it.y = static_cast<float>(luaL_checknumber(L, 2));
             it.w = static_cast<float>(luaL_checknumber(L, 3));
             it.h = static_cast<float>(luaL_checknumber(L, 4));
-            it.size = 0.0f;
+            itemOptions(L, 5, it);
             if (lua_istable(L, 5))
             {
-                auto optByte = [&](const char *k, uint8_t &dst) {
-                    lua_getfield(L, 5, k);
-                    if (lua_isnumber(L, -1))
-                        dst = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(lua_tointeger(L, -1)), 0, 255));
-                    lua_pop(L, 1);
-                };
-                optByte("r", it.r);
-                optByte("g", it.g);
-                optByte("b", it.b);
-                optByte("a", it.a);
                 lua_getfield(L, 5, "round");
                 if (lua_isnumber(L, -1))
                     it.round = static_cast<float>(lua_tonumber(L, -1));
                 lua_pop(L, 1);
-                lua_getfield(L, 5, "outline");
-                if (lua_isnumber(L, -1))
-                    it.size = static_cast<float>(lua_tonumber(L, -1));
-                lua_pop(L, 1);
             }
-            lua_pushboolean(L, vcs::luahud::sharedModel().submit(vm->name, vm->exec->frame, std::move(it)) ? 1 : 0);
-            return 1;
+            return submitItem(L, *vm, std::move(it));
         }
 
         int l_hud_say(lua_State *L, vcs::luahud::Message::Kind kind)
@@ -1058,7 +1244,8 @@ end
                 {"pos", l_player_pos}, {"set_pos", l_player_set_pos}, {"health", l_player_health},
                 {"set_health", l_player_set_health}, {"armour", l_player_armour}, {"set_armour", l_player_set_armour},
                 {"in_vehicle", l_player_in_vehicle}, {"vehicle", l_player_vehicle}, {"money", l_player_money},
-                {"add_money", l_player_add_money}, {"set_wanted", l_player_set_wanted}, {nullptr, nullptr}};
+                {"add_money", l_player_add_money}, {"set_wanted", l_player_set_wanted},
+                {"wanted", l_player_wanted}, {"weapon", l_player_weapon}, {nullptr, nullptr}};
             static const luaL_Reg kWorld[] = {
                 {"time", l_world_time}, {"set_time", l_world_set_time}, {"weather", l_weather_get},
                 {"set_weather", l_weather_set}, {nullptr, nullptr}};
@@ -1072,7 +1259,9 @@ end
             static const luaL_Reg kPad[] = {{"down", l_pad_down}, {"axis", l_pad_axis}, {nullptr, nullptr}};
             static const luaL_Reg kHud[] = {
                 {"toast", l_hud_toast}, {"text", l_hud_text}, {"rect", l_hud_rect},
-                {"print", l_hud_print}, {"big", l_hud_big}, {"help", l_hud_help}, {nullptr, nullptr}};
+                {"print", l_hud_print}, {"big", l_hud_big}, {"help", l_hud_help},
+                {"circle", l_hud_circle}, {"poly", l_hud_poly}, {"image", l_hud_image}, {"image_size", l_hud_image_size},
+                {"hide", l_hud_hide}, {"with_game", l_hud_with_game}, {nullptr, nullptr}};
             static const luaL_Reg kUi[] = {{"menu", l_ui_menu}, {nullptr, nullptr}};
             static const luaL_Reg kFs[] = {{"exists", l_fs_exists}, {"read", l_fs_read}, {"write", l_fs_write}, {nullptr, nullptr}};
             static const luaL_Reg kSettings[] = {
@@ -1215,6 +1404,7 @@ end
                 }
                 lua_pop(vm.L, 1);
             }
+            vcs::luahud::sharedModel().commit(vm.name);
             vm.exec = nullptr;
         }
 
@@ -1537,8 +1727,29 @@ assert(settings.set("speed", "99") == true)
 assert(settings.get("speed") == "10")
 assert(hud.text(100, 100, "hi") == true)
 assert(hud.rect(10, 10, 50, 20, {r=255, g=0, b=0, a=180}) == true)
+assert(hud.circle(10, 10, 5, {outline=1, anchor="left"}) == true)
+assert(hud.poly({0, 0, 10, 0, 5, 10}, {a=300}) == true)
+assert(hud.image("none.png", 0, 0, 10, 10) == true)
+assert(hud.image_size("save/data.txt") == nil)
+assert(hud.hide("money") == true and hud.hide("clock") == true and hud.hide("clock", false) == true)
+assert(hud.with_game(true) == true)
+assert(player.weapon() == nil and player.wanted() == 0)
+for _, bad in ipairs({
+    function() hud.image("../escape.png", 0, 0, 1, 1) end,
+    function() hud.image_size("../escape.png") end,
+    function() hud.text(0, 0, "x", {font="../escape.ttf"}) end,
+    function() hud.poly({0, 0, 1, 1}) end,
+    function() hud.poly({0, 0, 1, 1, 0/0, 2}) end,
+    function() hud.hide("nothing") end }) do
+    assert(not pcall(bad))
+end
 )LUA";
-            apiOk = luaL_dostring(vm.L, script) == LUA_OK && vcs::luahud::sharedModel().itemCount("selftest_mod") == 2u;
+            vcs::luahud::Model &model = vcs::luahud::sharedModel();
+            const uint32_t before = model.hiddenParts();
+            apiOk = luaL_dostring(vm.L, script) == LUA_OK && model.itemCount("selftest_mod") == 0u &&
+                    model.hiddenParts() == (before | vcs::luahud::PartMoney);
+            model.commit("selftest_mod");
+            apiOk = apiOk && model.itemCount("selftest_mod") == 5u;
             if (!apiOk && lua_gettop(vm.L) > 0)
                 detail = lua_tostring(vm.L, -1) ? lua_tostring(vm.L, -1) : "api test failed";
         }

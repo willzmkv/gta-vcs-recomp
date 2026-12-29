@@ -48,6 +48,7 @@
 #include "game/vcs_freecam.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_hud.h"
+#include "game/vcs_hud_parts.h"
 #include "game/vcs_memory.h"
 #include "game/vcs_physics_timing.h"
 #include "game/vcs_prompts.h"
@@ -3199,6 +3200,7 @@ namespace
         runtime.replaceFunction(0x002723E8u, &markFrameKick);
         vcs::installDisplayHooks(runtime); // widescreen (settings menu)
         vcs::installHudHooks(runtime);     // 2D at the RenderWare level
+        vcs::hudparts::install(runtime);   // the HUD pieces a mod's script puts away (before the effects' timing hooks)
         vcs::frontend::install(runtime);   // the pause menu with Enter / Escape and the mouse (game/vcs_frontend.h)
         vcs::prompts::install(runtime);    // button prompts by device (game/vcs_prompts.h; chains onto the 2D hooks above)
         vcs::freecam::install(runtime);    // the trainer's free camera (game/vcs_freecam.h)

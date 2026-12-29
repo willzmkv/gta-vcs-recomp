@@ -4502,13 +4502,22 @@ namespace vcs
             item.kind = vcs::luahud::Item::Text;
             item.text = "hello";
             hudModel.submit("m1", 10u, std::move(item));
-            int seenLive = 0, seenStale = 0;
+            hudModel.commit("m1");
+            hudModel.withGame("m1", true);
+            hudModel.hide("m1", vcs::luahud::PartClock, true);
+            hudModel.hide("m2", vcs::luahud::PartMoney | vcs::luahud::PartClock, true);
+            const bool partsBoth = hudModel.hiddenParts() == (vcs::luahud::PartMoney | vcs::luahud::PartClock);
+            hudModel.drop("m2");
+            const bool partsBack = hudModel.hiddenParts() == vcs::luahud::PartClock;
+            int seenLive = 0, seenStale = 0, seenNoHud = 0;
+            hudModel.forEach(12u, 1000u, [&](const vcs::luahud::Item &) { ++seenNoHud; },
+                             [&](const vcs::luahud::Message &, uint64_t) {}, [&](const vcs::luahud::MenuOverlay &) {}, false);
             hudModel.forEach(12u, 1000u, [&](const vcs::luahud::Item &) { ++seenLive; },
                              [&](const vcs::luahud::Message &, uint64_t) {}, [&](const vcs::luahud::MenuOverlay &) {});
             hudModel.forEach(20u, 1000u, [&](const vcs::luahud::Item &) { ++seenStale; },
                              [&](const vcs::luahud::Message &, uint64_t) {}, [&](const vcs::luahud::MenuOverlay &) {});
             const bool hudOk = std::fabs(box.w - 1440.0f) < 1e-2f && std::fabs(box.x - 480.0f) < 1e-2f &&
-                               seenLive == 1 && seenStale == 0;
+                               seenLive == 1 && seenStale == 0 && seenNoHud == 0 && partsBoth && partsBack;
 
             // Reject blocking/flow-control opcodes in synchronous execOnGameThread (Rule 2 precondition (a)).
             vcs::script::Result blockRes{};

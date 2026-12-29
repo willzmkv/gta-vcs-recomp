@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -15,6 +16,10 @@ namespace vcs::luahud
     constexpr size_t kMaxItems = 256u;
     constexpr size_t kMaxText = 240u;
     constexpr size_t kMaxMods = 16u;
+    constexpr size_t kMaxPoints = 128u;
+
+    // The game's own HUD pieces a mod can put away (hud.hide), one bit each; vcs_hud_parts.cpp skips them.
+    enum Part : uint32_t { PartHealth = 1, PartArmour = 2, PartWanted = 4, PartMoney = 8, PartWeapon = 16, PartClock = 32 };
 
     enum Anchor : uint8_t { AnchorCentre = 0, AnchorLeft = 1, AnchorRight = 2 };
     enum Align : uint8_t { AlignLeft = 0, AlignCentre = 1, AlignRight = 2 };
@@ -22,7 +27,7 @@ namespace vcs::luahud
 
     struct Item
     {
-        enum Kind : uint8_t { Text, Rect } kind = Text;
+        enum Kind : uint8_t { Text, Rect, Circle, Poly, Image } kind = Text;
         float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
         float size = 18.0f;
         float round = 0.0f;
@@ -30,6 +35,8 @@ namespace vcs::luahud
         uint8_t align = AlignLeft, anchor = AnchorCentre;
         bool shadow = true;
         std::string text;
+        std::string file;          // Image: the picture; Text: the font ("" the default one). Whole paths
+        std::vector<float> points; // Poly: x, y, x, y ...
     };
 
     struct Message
@@ -91,16 +98,51 @@ namespace vcs::luahud
             Bucket *b = bucket(mod);
             if (!b)
                 return false;
-            if (frame != b->tag)
+            if (frame != b->nextTag)
             {
-                b->tag = frame;
-                b->items.clear();
+                b->nextTag = frame;
+                b->next.clear();
             }
-            if (b->items.size() >= kMaxItems)
+            if (b->next.size() >= kMaxItems)
                 return false;
-            b->items.push_back(std::move(item));
+            b->next.push_back(std::move(item));
             return true;
         }
+
+        // The mod's step is over: what it submitted is shown, all at once (the drawing thread never sees half a frame).
+        void commit(const std::string &mod)
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            Bucket *b = find(mod);
+            if (!b || b->next.empty())
+                return;
+            b->items.swap(b->next);
+            b->tag = b->nextTag;
+            b->next.clear();
+        }
+
+        bool hide(const std::string &mod, uint32_t part, bool on)
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            Bucket *b = bucket(mod);
+            if (!b)
+                return false;
+            b->hidden = on ? b->hidden | part : b->hidden & ~part;
+            updateHidden();
+            return true;
+        }
+
+        // The mod's items show only while the game draws its own HUD (not in menus, cutscenes, with the HUD off).
+        bool withGame(const std::string &mod, bool on)
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            Bucket *b = bucket(mod);
+            if (b)
+                b->withGame = on;
+            return b != nullptr;
+        }
+
+        uint32_t hiddenParts() const { return hidden_.load(std::memory_order_relaxed); } // any thread
 
         void say(const std::string &mod, Message::Kind kind, std::string text, uint64_t nowMs, uint64_t ms)
         {
@@ -140,15 +182,16 @@ namespace vcs::luahud
             std::lock_guard<std::mutex> lock(m_);
             buckets_.erase(std::remove_if(buckets_.begin(), buckets_.end(), [&](const Bucket &b) { return b.mod == mod; }),
                            buckets_.end());
+            updateHidden();
         }
 
         template <class FI, class FM, class FMenu>
-        void forEach(uint32_t now, uint64_t nowMs, FI &&fi, FM &&fm, FMenu &&fmenu)
+        void forEach(uint32_t now, uint64_t nowMs, FI &&fi, FM &&fm, FMenu &&fmenu, bool gameHud = true)
         {
             std::lock_guard<std::mutex> lock(m_);
             for (Bucket &b : buckets_)
             {
-                if (now - b.tag <= kStaleFrames)
+                if (now - b.tag <= kStaleFrames && (gameHud || !b.withGame))
                     for (const Item &it : b.items)
                         fi(it);
                 b.msgs.erase(std::remove_if(b.msgs.begin(), b.msgs.end(),
@@ -179,12 +222,21 @@ namespace vcs::luahud
         struct Bucket
         {
             std::string mod;
-            uint32_t tag = 0;
-            std::vector<Item> items;
+            uint32_t tag = 0, nextTag = 0;
+            std::vector<Item> items, next; // shown; being submitted
             std::vector<Message> msgs;
             bool hasMenu = false;
             MenuOverlay menu;
+            uint32_t hidden = 0;
+            bool withGame = false;
         };
+        void updateHidden()
+        {
+            uint32_t all = 0;
+            for (const Bucket &b : buckets_)
+                all |= b.hidden;
+            hidden_.store(all, std::memory_order_relaxed);
+        }
         Bucket *find(const std::string &mod)
         {
             for (Bucket &b : buckets_)
@@ -198,10 +250,12 @@ namespace vcs::luahud
                 return b;
             if (buckets_.size() >= kMaxMods)
                 return nullptr;
-            buckets_.push_back({mod, 0, {}, {}, false, {}});
+            buckets_.emplace_back();
+            buckets_.back().mod = mod;
             return &buckets_.back();
         }
         std::mutex m_;
         std::vector<Bucket> buckets_;
+        std::atomic<uint32_t> hidden_{0};
     };
 } // namespace vcs::luahud

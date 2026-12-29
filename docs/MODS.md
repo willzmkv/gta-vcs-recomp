@@ -298,6 +298,40 @@ existing Exposure). The frame's structure (game-internals.md 6a / 6g) has a poin
 (`vcs_hud.cpp` sees the 2D at the RenderWare level); a pass inserted there with the frame (target 140) and Z buffer
 (target 280) bound is what volumetric fog, SMAA, tone mapping and sun rays build on.
 
+## HUD mods in Lua
+
+An `.asi` mod is a 32-bit Windows library that patches one `gta_sa.exe` at fixed addresses: this port cannot load it. What such a
+HUD mod draws can be written again as a script of the sandboxed Lua runtime, `<mod>/scripts/main.lua` in `modloader/`
+(`src/game/vcs_lua.cpp`). `examples/lua/HUD-VI` is one: health, armour, stars, ammo, weapon and money after the GTA6 HUD mod for
+San Andreas, each with its switch in the mod's settings. To use it, copy the folder into `modloader/`.
+
+It works without pictures (the game's own weapon icon stays) and with the default font. With your own copy of the GTA6 HUD mod,
+`python -I tools/hud_vi_assets.py "GTA6 HUD" modloader/HUD-VI` adds that mod's weapon pictures and fonts to your folder. They are
+their author's: never commit them.
+
+Everything is in the HUD's 640x448 units and drawn again each frame, in the order of the calls. Options go in a last table:
+`r, g, b, a` (0-255) and `anchor` (`"left"`, `"centre"`, `"right"`: the edge it keeps to in widescreen).
+
+| Call | What it does |
+| --- | --- |
+| `hud.text(x, y, text, {size, align, wrap, font, shadow})` | `font`: a `.ttf` / `.otf` in the mod's folder |
+| `hud.rect(x, y, w, h, {round, outline})` | `outline`: only the border, that thick |
+| `hud.circle(x, y, radius, {outline})` | |
+| `hud.poly({x, y, x, y, ...}, {outline})` | 3 to 128 points; filled, also when it is not convex |
+| `hud.image(file, x, y, w, h)` | PNG in the mod's folder; `r, g, b, a` multiply its colours |
+| `hud.image_size(file)` | width, height, or `nil`; reads the file, so ask once |
+| `hud.hide(piece [, false])` | the game's own `"health"`, `"armour"`, `"wanted"`, `"money"`, `"weapon"` or `"clock"` put away, or back |
+| `hud.with_game(true)` | the mod's drawings show only while the game draws its HUD: not in menus, not with the HUD switched off |
+| `player.wanted()` | the stars |
+| `player.weapon()` | type, slot, rounds in the clip, rounds in all (the clip's included); `nil` without a player |
+
+- Limits: 256 items a mod and frame; a picture of 2048x2048 and 8 MB, 128 of them; a font of 4 MB, 16 of them. Pictures and fonts stay
+  loaded until the game closes, so a changed one needs a restart.
+- Pieces a mod put away come back when it is switched off, reloaded or stopped by a fault. `VCS_LUA=0` turns the runtime off.
+- A font is checked only for tables that lie inside its file; the library that draws it (stb_truetype) is not made for hostile
+  files. Take fonts from sources you trust.
+- Check: `tools/luahud_check.py`.
+
 ## History
 
 A first attempt took the mods for San Andreas ones, catalogued a pack that is not in `Mods/`, and drew fog as a

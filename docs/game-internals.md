@@ -1211,6 +1211,25 @@ never saw `g_inHud = true` on those frames; `recordPrimitive` in `gs_hw.cpp` fel
 shifting `[362..616]` inward to `[708..1077]` instead of `[867..1237]` at 1280x720. Hooking `0x0031ca80` in `src/game/vcs_hud.cpp`
 sets `g_inHud = true` and `g_inRadar = false` when `!g_inMenu && !g_inLoading` (`VCS_HUD_AFTER_FADE=0` = before).
 
+**The HUD's pieces** (2026-12-29, `src/game/vcs_hud_parts.cpp`, `tools/luahud_check.py`): `CHud::Draw` (`0x31C628`) calls one
+function a piece. Leaving one out has no effect on the others.
+
+| Function | Piece | Flag in CHud | Reads |
+| --- | --- | --- | --- |
+| `0x31EB18` | money | +0x2444 | CPlayerInfo +0xC0 (the amount shown), +0xBC (the real one) |
+| `0x31F478` | weapon icon and ammo | +0x243C | the slot in use, below |
+| `0x31FCE8` | health | +0x244C | through `0x31DB20` |
+| `0x31E3F8` | armour | +0x2448 | also counts its flash at `0x488640`; not called when `0x31E168` (breath, in the water) returns 1 |
+| `0x31FDF0` | wanted stars | +0x2450 | ped +0x920 (level), +0x924; called whenever the HUD is up, with or without stars |
+| `0x31ED10` | clock | +0x2440 | |
+| `0x321500` | radar | | |
+
+- The slot in use is the signed byte ped +0x789; its weapon is at ped +0x578 + slot * 0x1C: type +0, state +4, clip +8, total +0xC (the
+  clip included). Slots: 0 unarmed, 1 melee, 2 thrown, 3 pistols, 4 shotguns, 5 SMGs, 6 rifles, 7 heavy, 8 snipers, 9 special. The game
+  hides the count when total - clip >= 10000 and takes total >= 25000 as unlimited.
+- The HUD option of the pause menu is at `*(0x48F3D0)` +0x28 (+0x30: the widescreen one).
+- `vcs_effects_timing.cpp` hooks `0x31E3F8` and `0x31FDF0` as a pair, so the hooks that leave a piece out are installed before it.
+
 ### 6g. How a frame is put together (draw-list dumps, 2026-10-23)
 
 From `PS2X_HW_DUMP` / F12 with `PS2X_HW_DUMP_BATCHES=4` at the hospital (-884, -470), noon and 20:00; the draw
