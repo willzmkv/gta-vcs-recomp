@@ -14,6 +14,7 @@
 #include "game/vcs_display.h"
 #include "game/vcs_droplets.h"
 #include "game/vcs_driveby.h"
+#include "game/vcs_crouch.h"
 #include "game/vcs_executions.h"
 #include "game/vcs_gore.h"
 #include "game/vcs_gps.h"
@@ -3211,6 +3212,7 @@ namespace
         vcs::rslrender::install(runtime);  // native RSL/RW submission pipeline (before distant / rslnative / rslworld)
         vcs::distant::install(runtime);    // decorative distant traffic's simulation (game/vcs_distant.h)
         vcs::gore::install(runtime);       // dismemberment (game/vcs_gore.h; after distant)
+        vcs::crouch::install(runtime);     // crouching (game/vcs_crouch.h)
         vcs::executions::install(runtime); // executions (game/vcs_executions.h; after gore)
         vcs::carcam::install(runtime);     // the mouse on the camera behind a vehicle (game/vcs_carcam.h)
         vcs::footcam::install(runtime);    // on-foot mouse camera stabilisation (game/vcs_footcam.h)

@@ -2084,3 +2084,9 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   the option is switched off.
 - Guest calls under `CheckpointDefer`: InflictDamage, RemoveBodyPart, AddParticle, and CWorld::ProcessLineOfSight for the cameras' views (at most
   a few dozen, once, at the start). All are bounded and wait for nothing.
+
+## 2026-12-29 - Crouching is on by default
+
+- The user asked for it back. The game's own code does it all; only the button's test answered no. L3 did nothing on foot, so nothing of the
+  original is lost with it on: an exception to "authentic by default". Off, the original.
+- Locked on without free aim, L3 stays the game's way into its own free aim and does not crouch.

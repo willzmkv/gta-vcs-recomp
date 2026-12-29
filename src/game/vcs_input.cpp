@@ -8,6 +8,7 @@
 
 #include "game/vcs_aim.h"
 #include "game/vcs_carcam.h"
+#include "game/vcs_crouch.h"
 #include "game/vcs_dualsense.h"
 #include "game/vcs_footcam.h"
 #include "game/vcs_executions.h"
@@ -863,6 +864,8 @@ namespace vcs::input
             rx += g_mouse.x;
             ry += g_mouse.y;
             buttons |= g_mouse.wheelButton;
+            // crouching (game/vcs_crouch.h); locked on, L3 stays the game's own way into its free aim
+            crouch::setHeld(gameplayPad && game.onFoot && (buttons & kL3) && (g_mouse.aim.own || !(buttons & kR1)));
             if (g_mouse.aim.own)
             {
                 // free aim has the target button (R1 + L3 to enter the game's free aim, then R1 held; R1 up while the

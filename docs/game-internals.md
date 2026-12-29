@@ -4645,6 +4645,25 @@ running game.
   the stack from sp + 0, 8 bytes each); the hit's place is the colpoint's first vector.
 - The camera is written where the free camera writes it (12b), after the CCam's update.
 
+### 12m. Crouching: all of Vice City's is still there (2026-12-29)
+
+`src/game/vcs_crouch.cpp` (`VCS_CROUCH`, on by default), `tools/crouch_check.py`. From the decompiles against reVC's CPed, then
+checked in the running game.
+
+- **`FUN_00286578` = CPad::DuckJustDown, compiled to `return 0`.** That is all the PS2 lacks. The player's control calls it twice a frame in
+  `FUN_00233C80`, `FUN_00233FF0` and `FUN_00235D30`, as Vice City does: to crouch, else to stand up.
+- Ped flags (u64 at +0x1C8): bit 45 bIsDucking, bit 44 bCrouchWhenShooting. +0x6E0 the crouch's timer (60 s). +0x8D4 the move
+  state (5 sprinting).
+- `FUN_0030A150(ped, ms, force)` SetDuck, `FUN_0030A318` Duck, `FUN_0030A468(ped, clear timer)` ClearDuck. Animations: 0x99 duck down,
+  0x9A duck low, 0x9B duck with a weapon; in a weapon's group 0xD6 fire, 0xD7 crouched fire, 0xD9 crouched reload.
+- Weapon info +0 flags: 0x20000 crouched fire (all guns 19 - 31), 0x8000 reload; +0x50 / +0x54 / +0x58 the crouched loop start, end and fire point.
+  `FUN_00476098(info, flag)` tests one. `FUN_00215868(blend, ped, clump, group, id)` BlendAnimation, `FUN_002159A8(ped, clump, id)` finds one.
+- **A bug nobody met on the PS2**: after a crouched shot the game puts 0x9B straight at its end (`FUN_0018EB70`, SetCurrentTime). The keys' times
+  are half floats and add up to less than the animation's length, so `FUN_00280F98` runs past the last key and leaves every bone at the first
+  one: Vic half stands while the game has him crouched. The hook asks for 2 ms before the end.
+- CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
+  R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.
+
 ### 12i. The road graph, and the GPS route over it (2026-12-24)
 
 `src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the

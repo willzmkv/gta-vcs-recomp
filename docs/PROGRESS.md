@@ -1421,6 +1421,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_TRACE_RADAR=n` | log n of the radar's map tiles and blips: the whole pixels Im2D was given and the game's floats (`tools/radar_check.py`) |
 | `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; with it on, the destination is taken off on arrival; the command says the ways as last worked out (closed: metres on alleys and yards) |
 | `VCS_GORE=0\|1`, `gore` | Dismemberment (game-internals.md 12k): off (default), on; `gore hit <ped> <weapon> <piece> <direction>` deals a deadly hit, `gore where <ped>` says where its parts lie (`tools/gore_check.py`) |
+| `VCS_CROUCH=0\|1` | Crouching with L3 (game-internals.md 12m): on (default), off = the PS2's |
 | `VCS_EXECUTIONS=0\|1`, `VCS_EXECUTIONS_DIR=<dir>`, `execute` | Executions (game-internals.md 12l): off (default), on; the folder looked through for the mod's `manhunt/` and `manhunt2/` instead of `modloader/`; `execute <ped> <weapon, 0: in hand> <level 1-3>` starts one, `execute` alone says how many started, playing, ready, level (`tools/exec_check.py`) |
 | `VCS_MENU_MOUSE=0` | the game's pause menu without the mouse (Enter / Escape as Cross / Triangle stay; game/vcs_frontend.h) |
 | `VCS_PROMPTS=0..4` | Enhancements > Button prompts for this run: 0 Original, 1 Automatic, 2 PlayStation, 3 Xbox, 4 Keyboard & mouse (the menu shows it read-only) |
