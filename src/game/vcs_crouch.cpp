@@ -38,7 +38,7 @@ namespace vcs::crouch
                 frame = now;
                 // Standing up by itself (a jump, a stab) the game forgets the "shoot crouched" half: a pistol would then no
                 // longer be held out in one hand.
-                const uint32_t ped = vcs_guest::rd32(rdram, kPlayerPed);
+                const uint32_t ped = g_on.load(std::memory_order_relaxed) ? vcs_guest::rd32(rdram, kPlayerPed) : 0u;
                 if (const uint32_t flags = ped ? vcs_guest::rd32(rdram, ped + kPedFlags) : 0u; (flags & (kDucking | kShootDucked)) == kShootDucked)
                     vcs_guest::wr32(rdram, ped + kPedFlags, flags & ~kShootDucked);
             }
