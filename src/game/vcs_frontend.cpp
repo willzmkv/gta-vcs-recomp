@@ -858,6 +858,8 @@ namespace vcs::frontend
             g.rest = g.out != 0;
             if (g.out == kCross && item)
             {
+                // the slot the game's action works on: the focused slot's draw writes it, and an errand's pages are not drawn
+                wr8(0x004818ACu, static_cast<uint8_t>(r.slot));
                 r.pressedOn = itemName(m.active);
                 r.sincePress = 0;
                 r.confirmed = r.confirmed || (itemName(item) == "Yes" && r.pressedOn != "SURE_SAVE_GAME_PAGE");
