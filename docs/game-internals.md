@@ -1899,6 +1899,10 @@ YESNO_LOAD_ / YESNO_DELETE_GAME_PAGE or SURE_NEW_GAME_PAGE (`Yes`, `No`) -> DELE
 ACTIVATE_SAVE_MENU -> SURE_SAVE_GAME_PAGE -> SAVE_GAME_SLOT_PAGE -> YESNO_SAVE_GAME_PAGE -> SAVE_RESULT (`OK`, for success and
 failure alike). Failures: DELETE_FAILED, SAVE_ / DELETE_ / LOAD_NOCARD (`OK`), FAIL_LOAD_GAME_PAGE (`Ok`); also
 YESNO_FORMAT_GAME_PAGE and SAVE_CHEAT_WARN (`OK`); the ..._PROCESS pages have no items to press.
+**The slot these actions work on is the byte `0x4818AC` (0..7), and the focused slot's draw writes it** (`FUN_00107810`, item +0xDC - 1;
+2026-12-29): a slot page that is not drawn leaves it at 0xFF. Load then opens a file without a name (FAIL_LOAD_GAME_PAGE) and
+Save writes "256 <mission>". 2.0.3 hides these pages while an errand runs, so `errandStep` writes the byte itself. The slots' names
+are UTF-16 at `0x70F0B8` + slot * 0x3C, the path a load opens at `0x70F298`; `tools/gmenu_check.py --only saves` is the check.
 
 **What Brief and Stats list (2026-12-23, `src/game/vcs_records.cpp`; `eedecomp.py` of each).** Both are the scroll list class: +0xE0 what
 it lists (1 the statistics' names, 2 their values, 3 the previous briefs), +0xF4 how many lines, `FUN_001574e0(item, line)` one line's text.
