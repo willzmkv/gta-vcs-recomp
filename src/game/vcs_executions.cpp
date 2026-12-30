@@ -815,8 +815,8 @@ namespace vcs::executions
             uint32_t ped = 0;
             if (!rd32(ram, player + 0x480u) && !dying(ram, player) && state != 0x3Fu && state != 0x3Du && classOf(weapon))
                 ped = unaware(ram, player, kChargeReach);
-            const bool gun = weapon >= 19u, held = g_held.load(std::memory_order_relaxed);
-            if (!ped || ped != g_aim.ped || (!held && !gun))
+            const bool held = g_held.load(std::memory_order_relaxed);
+            if (!ped || ped != g_aim.ped || !held)
                 g_aim = {ped, now(ram), 1};
             const Set *set = ped ? g_sets[classOf(weapon)->set].get() : nullptr;
             if (set)
@@ -833,9 +833,9 @@ namespace vcs::executions
                 g_aim.level = level;
             }
             const Vec d = ped ? vecAt(ram, ped + 0x30u) - vecAt(ram, player + 0x30u) : Vec{};
-            const bool ready = ped && d.x * d.x + d.y * d.y <= kReach * kReach;
+            const bool ready = ped && held && d.x * d.x + d.y * d.y <= kReach * kReach;
             g_ready.store(ready, std::memory_order_relaxed);
-            g_level.store(ped ? g_aim.level : 0, std::memory_order_relaxed);
+            g_level.store(ped && held ? g_aim.level : 0, std::memory_order_relaxed);
             if (ready && strike)
                 begin(call, ram, ped, weapon, g_aim.level);
         }
@@ -879,7 +879,7 @@ namespace vcs::executions
         g_held.store((buttons & target) != 0, std::memory_order_relaxed);
         const bool pressed = (buttons & attack) != 0, fresh = pressed && !down.exchange(pressed, std::memory_order_relaxed);
         down.store(pressed, std::memory_order_relaxed);
-        if (fresh && g_ready.load(std::memory_order_relaxed) && !playing())
+        if (fresh && g_held.load(std::memory_order_relaxed) && g_ready.load(std::memory_order_relaxed) && !playing())
         {
             taken.store(true, std::memory_order_relaxed);
             g_strike.store(true, std::memory_order_relaxed);
@@ -935,9 +935,9 @@ namespace vcs::executions
         s.page = "Enhancements";
         s.section = "Combat";
         s.label = "Executions";
-        s.help = "Attack somebody from behind who has not noticed you, with a blade, a club or a gun, for one of Manhunt's "
-                 "executions. Hold the target button first for a crueller one: two seconds, five seconds. Needs the San "
-                 "Andreas mod SA Ultra Violence in modloader/.";
+        s.help = "Aim at somebody from behind who has not noticed you, with a blade, a club or a gun, and attack: one of Manhunt's "
+                 "executions. The longer you aim, the crueller: two seconds, five seconds. Without aiming, an ordinary attack. "
+                 "Needs the San Andreas mod SA Ultra Violence in modloader/.";
         s.type = settings::Type::Toggle;
         s.defaultValue = 0;
         s.env = "VCS_EXECUTIONS";

@@ -2143,3 +2143,8 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - One more bounded guest call under `CheckpointDefer` (`ped::Caller`): the line test in the aim's point, for the crouched player, as the game's own does.
 - The game's crouched times of the three shotguns are wrong for its own animation. They are changed only while the player is crouched with
   one. 22 and 23 so fire faster crouched than before (0.62 s a shot, was 1.06): the pace the game's table asks for is 0.7 s.
+
+## 2026-12-30 - Executions only start while aiming
+
+- The user's rule: aim and fire close by, or aim with a blade or club and attack. Before, the time close behind counted for a gun, and the attack button was kept from the
+  game even when no scene started: Vic stood still. Without aiming the attack is always the game's own.

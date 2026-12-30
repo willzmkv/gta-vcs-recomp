@@ -308,9 +308,8 @@ animations, timings, cameras and sounds are the mod's, read while the game runs:
 is that `manhunt/` and `manhunt2/` are in it, up to three folders deep). Nothing of them is in this repository. Without them the
 option does nothing and says so.
 
-- From behind, close to somebody who has not noticed Vic, the attack button starts one. A blade or a club: hold the target button
-  first, two seconds for the violent one, five for the gruesome one (a menu sound tells each step). A gun: the time spent close
-  behind counts. People of a mission are left alone.
+- From behind, close to somebody who has not noticed Vic, hold the target button and attack. Two seconds of aiming give the violent
+  one, five the gruesome one (a menu sound tells each step). Without aiming it is an ordinary attack. People of a mission are left alone.
 - 24 weapons have one. San Andreas's are mapped as the mod maps them; the axe, the gaff hook, the machete, the Equalizer and the
   M249 are our choice (fire axe, crowbar, cleaver, six-shooter, assault rifle).
 - Not taken over: the jump executions, the witnesses, Manhunt's own weapons, props and heads, the flashes of the guns, the static

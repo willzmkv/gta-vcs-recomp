@@ -169,7 +169,23 @@ def by_hand(out, mod, port):
 
         g.cmd("trainer weapon 19")
         time.sleep(1.5)
-        tidy(attempt("gun", 1, 0.4, aim=False)[0])
+        tidy(attempt("gun", 1, 0.4)[0])
+        # Not aiming, the attack is the game's own: the gun fires, the blade cuts.
+        slot = g.peek(ped + 0x789, 1)[0]
+        rounds = lambda: g.u32(ped + 0x574 + slot * 0x1C + 0x10)
+        had = rounds()
+        handle, v = attempt("gun, not aiming", 0, 0.4, aim=False)
+        time.sleep(0.6)
+        if rounds() >= had:
+            failed.append("the gun does not fire at somebody near without aiming (%d rounds)" % rounds())
+        tidy(handle)
+        g.cmd("trainer weapon 7")  # the axe: the knife's own slash goes past somebody who stands still
+        time.sleep(1.5)
+        handle, v = attempt("blade, not aiming", 0, 0.4, aim=False)
+        time.sleep(0.6)
+        if g.peekf(v + 0x4E4, 1)[0] >= 100:
+            failed.append("the blade does nothing to somebody near without aiming")
+        tidy(handle)
 
         g.cmd("trainer weapon 11")
         time.sleep(1.5)
@@ -243,9 +259,9 @@ def main():
     os.makedirs(out, exist_ok=True)
     os.environ.setdefault("VCS_GAME_SLOTS", "4")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        games = [] if args.only == "pad" else [pool.submit(weapons, out, args.mod, 47975 + k, WEAPONS[k::3]) for k in range(3)]
+        games = [] if args.only == "pad" else [pool.submit(weapons, out, args.mod, 47990 + k, WEAPONS[k::3]) for k in range(3)]
         if args.only != "weapons":
-            games.append(pool.submit(by_hand, out, args.mod, 47979))
+            games.append(pool.submit(by_hand, out, args.mod, 47994))
         results = [f.result() for f in games]
     failed, seen = [f for r in results for f in r[0]], {k: v for r in results for k, v in r[1].items()}
     with open(os.path.join(out, "exec.json"), "w") as f:
