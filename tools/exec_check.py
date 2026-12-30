@@ -136,8 +136,8 @@ def by_hand(out, mod, port):
         ped, home, _ = g.player()
         S = rig.Scm
 
-        def attempt(name, want, hold, turned=0.0, aim=True, tries=4):
-            handle, v = victim(g, 1.3, turned)
+        def attempt(name, want, hold, turned=0.0, aim=True, tries=4, near=1.3):
+            handle, v = victim(g, near, turned)
             before = status(g)[0]
             g.cmd("gamepad on")
             g.cmd("gamepad rb %d" % aim)
@@ -151,7 +151,7 @@ def by_hand(out, mod, port):
                 remove(g, handle)
                 g.teleport(*home)
                 time.sleep(2.0)
-                return attempt(name, want, hold, turned, aim, tries - 1)
+                return attempt(name, want, hold, turned, aim, tries - 1, near)
             g.cmd("gamepad b 1")
             time.sleep(0.25)
             now = status(g)
@@ -182,7 +182,7 @@ def by_hand(out, mod, port):
         slot = g.peek(ped + 0x789, 1)[0]
         rounds = lambda: g.u32(ped + 0x574 + slot * 0x1C + 0x10)
         had = rounds()
-        handle, v = attempt("gun, not aiming", 0, 0.4, aim=False)
+        handle, v = attempt("gun, not aiming", 0, 0.4, aim=False, near=0.9)
         time.sleep(0.6)
         if rounds() >= had:
             failed.append("the gun does not fire at somebody near without aiming (%d rounds)" % rounds())

@@ -2157,3 +2157,8 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   replaces the San Andreas numbers of the entry above for the aim; the follow camera keeps them.
 - The weapon goes from one crouched pose to the other by a fade, never through the animation's own raise and tail, where it points at the sky. The first
   shot of a crouched press comes 0.2 s after it for that. `SetCurrentTime` is called for it under `CheckpointDefer` (it only sets the time).
+
+## 2026-12-30 - A gun close to somebody fires
+
+- The user's report: the attack button near a ped sometimes did nothing. It is the game's own (game-internals.md 12h), in free aim as well, so it is
+  fixed for everybody rather than made an option; `VCS_CLOSE_SHOT=0` brings the original back. Locked on, the game's blow stays.

@@ -106,6 +106,7 @@ namespace vcs::aim
         constexpr float kFootPitchDown = -0.3490659f, kFootPitchUp = 0.6981317f, kFootYawLimit = 1.9198622f;
         constexpr uint32_t kWeaponInfo = 0x00712770u; // *(*(this) + 4) + type * 0x70: the weapon's info, +8 its range
 
+        constexpr uint32_t kSomebodyClose = 0x001D23C8u; // for a blow in place of a shot: (attacker, target or 0, is the player)
         constexpr uint32_t kRainStreaks = 0x003E52C8u; // CWeather::RenderRainStreaks, of the effects drawn after the world (FUN_0021EFB8)
         constexpr uint32_t kRenderStateSet = 0x00175198u, kIm3DTransform = 0x002FBFA8u, kIm3DRenderIndexed = 0x002FC2E8u, kIm3DEnd = 0x002FC1F0u;
         constexpr uint32_t kWideScreenOn = 0x006F4D14u; // the bars of a cutscene
@@ -736,7 +737,47 @@ namespace vcs::aim
                     g_shots.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            // The line starts at the muzzle, which is past whoever stands right before Vic: from just before his own body
+            // instead (inside it, it hits him).
+            static const bool s_close = vcs_env::defaultOn("VCS_CLOSE_SHOT");
+            if (s_close && ped && GPR_U32(ctx, 9) == ped && !rd32(ped + kPedVehicle))
+            {
+                const uint32_t from = GPR_U32(ctx, 4), to = GPR_U32(ctx, 5);
+                const int8_t slot = static_cast<int8_t>(g_rdram[(ped + kPedSlot) & kRamMask]);
+                const uint32_t type = slot >= 0 && slot < 10 ? rd32(ped + kPedWeapons + slot * 0x1Cu) : 0;
+                float dir[3], back = -0.2f, len = 0;
+                for (uint32_t i = 0; i < 3; ++i)
+                    dir[i] = rdf(to + i * 4u) - rdf(from + i * 4u), len += dir[i] * dir[i];
+                len = std::sqrt(len);
+                for (uint32_t i = 0; i < 3 && len > 0.01f; ++i)
+                    dir[i] /= len, back += (rdf(from + i * 4u) - rdf(ped + kPedPos + i * 4u)) * dir[i];
+                if (type >= 19 && type <= 29 && back > 0.0f && back < 2.0f)
+                {
+                    const float start[3] = {rdf(from) - dir[0] * back, rdf(from + 4) - dir[1] * back, rdf(from + 8) - dir[2] * back};
+                    wrVec(kScratch, start);
+                    wr32(kScratch + 12, 0);
+                    SET_GPR_U32(ctx, 4, kScratch);
+                }
+            }
             g_origShotLine(rdram, ctx, runtime);
+        }
+    }
+
+    namespace
+    {
+        PS2Runtime::RecompiledFunction g_origSomebodyClose = nullptr;
+
+        // Somebody within 1.1 m (1.6 m with a long gun) of an attacker with a gun: the game strikes a blow instead of firing. With nobody
+        // locked on to - free aim's dummy is nobody either - the player's blow never came: he stood still, and the shot was lost
+        // (game-internals.md 12h). He fires then.
+        void PS2_GUEST_CC somebodyClose(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t ped = GPR_U32(ctx, 4);
+            if (ctx->pc != kSomebodyClose || GPR_U32(ctx, 5) || !ped || ped != rd32(kPlayerPed))
+                return g_origSomebodyClose(ram, ctx, runtime);
+            wr32(ped + 0x1DCu, rd32(ped + 0x1DCu) & ~2u); // as the game does when nobody is near
+            SET_GPR_U32(ctx, 2, 0u);
+            ctx->pc = GPR_U32(ctx, 31);
         }
     }
 
@@ -758,6 +799,8 @@ namespace vcs::aim
         runtime.replaceFunction(kCameraProcess, &cameraProcess);
         runtime.replaceFunction(kShotLine, &shotLine);
         runtime.replaceFunction(kMovesAiming, &movesAiming);
+        if (vcs_env::defaultOn("VCS_CLOSE_SHOT"))
+            vcs_hook::replace(runtime, kSomebodyClose, &somebodyClose, g_origSomebodyClose, "aim");
         vcs_hook::replace(runtime, kRainStreaks, &rainStreaks, g_origRainStreaks, "aim");
         // aimstate -> ok active=<0|1> shots=<u32> reacts=<u32> sees=<0|1> reactped=0x<hex> arrowped=0x<hex> arrows=<u32> (tools/controls_check.py)
         ps2control::addCommand("aimstate", [](const std::string &, ps2control::Reply reply) {

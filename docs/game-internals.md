@@ -4489,6 +4489,14 @@ measured with `tools/melee_check.py`.
   measured had it). That attempt hooked ScanForEntities and FireMelee, wrote CTimer::m_FrameCounter around the call,
   set bit 9 on any ped near the player and moved the strike onto the nearest ped - and edited `generated/` by hand
   and edited `generated/` by hand (never do: the reverts of its commits left those files changed until restored).
+- **A gun close to somebody neither fired nor struck** (2026-12-30): SetAttack `FUN_001D0970`(ped, target or 0) asks `FUN_001D23C8`(ped,
+  target or 0, player) whether anybody is within 1.1 m (1.6 m with a two-handed gun; `FUN_001D25C0`), within 60 degrees of his front, and if so
+  starts a blow (`FUN_001D4320`, state 0x11) in place of the shot. Locked on, the blow hits (18 health). With nobody locked on to it never came:
+  the state lasts as long as the button, no animation, no damage, no round used, in every try, with every option of ours off. Why the blow
+  is not chosen was not followed further (the move's choice: `FUN_0032A288`, `FUN_00124C20`). Free aim's target is an object, so it is that
+  case too. `vcs_aim.cpp` answers "nobody" for the player without a locked ped: he fires. The shot's line (`FUN_002D0870`) starts at the
+  muzzle, past somebody 0.8 - 1 m away, so it starts 0.2 m before his centre (from the centre
+  itself nothing was hit: his own body, it seems). `VCS_CLOSE_SHOT=0`: the game's, both.
 
 ## 12b. Expanded vehicle pool validation & RC driving input (#207)
 

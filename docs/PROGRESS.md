@@ -1422,6 +1422,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; with it on, the destination is taken off on arrival; the command says the ways as last worked out (closed: metres on alleys and yards) |
 | `VCS_GORE=0\|1`, `gore` | Dismemberment (game-internals.md 12k): off (default), on; `gore hit <ped> <weapon> <piece> <direction>` deals a deadly hit, `gore where <ped>` says where its parts lie (`tools/gore_check.py`) |
 | `VCS_PED_KEEP=0` | peds out of view past 20 m are deleted at once, as on the PS2, with the population distance raised too (game-internals.md 9h) |
+| `VCS_CLOSE_SHOT=0` | With a gun and nobody locked on to, close to somebody the player's attack is the game's blow that never comes, instead of a shot (game-internals.md 12h) |
 | `VCS_AIM_HEALTH=0\|1` | The health arrow over whoever free aim points at (game-internals.md 12o): on (default), off |
 | `VCS_CROUCH=0\|1` | Crouching with L3 (game-internals.md 12m): on (default), off = the PS2's |
 | `VCS_CROUCH_CAMERA=0` | The camera stays at the standing height while the player crouches (game-internals.md 12m) |
