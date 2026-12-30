@@ -32,4 +32,8 @@ namespace vcs::freecam
     // Any thread (the rig's `campose`, for pictures from a chosen place): the free camera put at (x, y, z) looking along
     // yaw / pitch (radians, as Pose) at its next update. The Free camera toggle turns it on.
     void place(float x, float y, float z, float yaw, float pitch);
+
+    // Any thread (the rig's `orbit`): the picture taken from around the player, `side` radians from behind him, `distance` and
+    // `height` metres off. The controls stay the game's.
+    void orbit(bool on, float side = 0, float distance = 3, float height = 0);
 }

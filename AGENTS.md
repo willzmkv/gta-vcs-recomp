@@ -103,7 +103,8 @@ python tools/gamectl.py press F2|screenshot f.png|perf|quit
 python tools/gamectl.py gameinfo           # player position / heading / state, vehicle, camera, clock, pauses, scripts (F3's panel)
 python tools/rig.py start --save build/rig/saves/fortbaxter   # straight into gameplay from a card copy
 python tools/rig.py player|scripts|peekf 0x4e4910 1|scm <hex>  # inspect / drive the running game
-                                                              # (control channel: `campose x y z yaw pitch|off` = free camera there)
+                                                              # (control channel: `campose x y z yaw pitch|off` = free camera there;
+                                                              # `orbit degrees distance height|off` = around the player, who still plays)
 python tools/tour.py OUT [--every 9 --limit 18]               # world tour (quick subset with --every/--limit)
 import spots; spots.put(g, "police"|"havana")                  # (tools/spots.py) the reference spots for pictures and measurements
                                                               # of the city: pavement facing the street, camera behind the player
@@ -151,6 +152,7 @@ python tools/radar_check.py [OUT]                             # the radar's map 
 python tools/gps_check.py [OUT] [--rhi vulkan]                # the GPS route: to a destination, to a mission's mark, off the way
 python tools/exec_check.py [OUT] [--mod DIR]                 # executions: every weapon's, by the gamepad, broken off, off (needs the mod)
 python tools/crouch_check.py [OUT]                           # crouching: down, shots, up, sprint, jump, a car, off = original
+python tools/crouch_shots.py [OUT] [--weapons 19,28] [--moves walk,roll]   # pictures of the crouch: every weapon, movement and side
 python tools/pedkeep_check.py                                # the street's peds stay while the camera looks away (population raised)
 python tools/gore_check.py [OUT]                             # dismemberment: which hits take a part off, where it lies, off = original
 python tools/subnames_check.py [OUT] [--rhi vulkan]             # the speaker's name in the subtitles: named and unnamed lines, colours, the intro's own

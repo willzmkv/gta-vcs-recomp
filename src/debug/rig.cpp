@@ -197,6 +197,14 @@ namespace vcs::rig
                 trainer::setToggle(trainer::FreeCamera, true);
                 reply("ok");
             });
+            // orbit <degrees> <distance> <height> | off -> ok: the picture from around the player (0: from behind), who is
+            // still played with (tools/crouch_shots.py)
+            ps2control::addCommand("orbit", [](const std::string &args, ps2control::Reply reply) {
+                float side = 0, distance = 3, height = 0;
+                const bool on = std::sscanf(args.c_str(), "%f %f %f", &side, &distance, &height) == 3;
+                freecam::orbit(on, side * 3.14159265f / 180.0f, std::max(distance, 0.5f), height);
+                reply("ok");
+            });
             // findvec <x> <y> <z> <tolerance> [lo hi] -> ok addr addr ... (three consecutive floats near the point)
             ps2control::addCommand("findvec", [](const std::string &args, ps2control::Reply reply) {
                 const auto w = words(args);

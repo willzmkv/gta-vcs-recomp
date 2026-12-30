@@ -47,6 +47,8 @@ namespace vcs::freecam
         Pose g_pose;
         bool g_placed = false; // place(): a pose waiting for the next update (under g_poseMutex)
         float g_place[5] = {};
+        bool g_orbiting = false; // orbit() (under g_poseMutex)
+        float g_orbit[3] = {};
 
         float rdf(const uint8_t *ram, uint32_t a)
         {
@@ -132,6 +134,30 @@ namespace vcs::freecam
             g_pose = {true, g_x, g_y, g_z, g_yaw, g_pitch, g_fov};
         }
 
+        // orbit()'s picture of the player, looking at his middle.
+        const executions::Shot *orbiting(const uint8_t *ram)
+        {
+            static executions::Shot shot;
+            float side, far, high;
+            {
+                std::lock_guard<std::mutex> lock(g_poseMutex);
+                side = g_orbit[0], far = g_orbit[1], high = g_orbit[2];
+                if (!g_orbiting)
+                    return nullptr;
+            }
+            uint32_t ped = 0;
+            std::memcpy(&ped, ram + 0x004E4910u, 4); // CWorld::Players[0].m_pPed
+            if (!ped)
+                return nullptr;
+            const float a = rdf(ram, ped + 0x8E0u) + side, x = -std::sin(a), y = std::cos(a), n = std::hypot(far, high);
+            const float level = far / n, down = -high / n;
+            const float from[3] = {rdf(ram, ped + 0x30u) - x * far, rdf(ram, ped + 0x34u) - y * far, rdf(ram, ped + 0x38u) - 0.25f + high};
+            const float front[3] = {x * level, y * level, down}, up[3] = {-x * down, -y * down, level};
+            std::copy(from, from + 3, shot.from), std::copy(front, front + 3, shot.front), std::copy(up, up + 3, shot.up);
+            shot.fov = 60;
+            return &shot;
+        }
+
         // CCam::ProcessSpecialHeightRoutines(cam a0), which CCamera::Process calls right after the active CCam's update:
         // while flying, the free camera takes the CCam's place here (the game's update has run - a cutscene finishes
         // only when its camera has played its path) and the height routine, which lifts the follow camera over peds
@@ -148,6 +174,8 @@ namespace vcs::freecam
             if (!flying())
             {
                 end();
+                if (!shot)
+                    shot = orbiting(rdram);
                 if (shot)
                 {
                     const float *p = shot->from, *f = shot->front, *u = shot->up;
@@ -187,6 +215,12 @@ namespace vcs::freecam
         std::lock_guard<std::mutex> lock(g_poseMutex);
         g_place[0] = x, g_place[1] = y, g_place[2] = z, g_place[3] = yaw, g_place[4] = pitch;
         g_placed = true;
+    }
+
+    void orbit(bool on, float side, float distance, float height)
+    {
+        std::lock_guard<std::mutex> lock(g_poseMutex);
+        g_orbiting = on, g_orbit[0] = side, g_orbit[1] = distance, g_orbit[2] = height;
     }
 
     Pose pose()
