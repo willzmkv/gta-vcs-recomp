@@ -4716,7 +4716,7 @@ checked in the running game.
 - Vic's thighs hang from the spine (2), not the pelvis (1), and his clavicles from the neck (4). Along the bones, in metres: spine 0.1, 0.181, neck 0.24,
   head 0.139; upper arm 0.171 from the clavicle, forearm 0.278, hand 0.265; shin 0.44, foot 0.48.
 - San Andreas's crouched walk: 2.74 m in 0.733 s forwards, 1.85 m in 1 s backwards, the roll 2.8 m in 0.933 s.
-- Crouched the game holds a pistol (19, 20) out on straight arms: both hands come back 13 cm and 11 cm to the right, out from before the face, the elbows down and out (24 too); the hands keep their turn, so the aim.
+- Crouched the game holds a pistol (19, 20) out on straight arms: both hands come back 13 cm and 11 cm to the right, out from before the face, the elbows down and out (24 too); the hands keep their turn, so the aim. The pistol (19) has a pose of its own, `crouch::pistol`: one hand, as Liberty City Stories aims it, the left arm loose as in San Andreas (Liberty City Stories' turns the bone a quarter round itself on this skeleton); the game's only while he reloads (0xD9). It keeps the aim up and down (the game turns him from the chest, tag 3, up) and the kick. 20 and 24 stay in both hands.
 - **Raising and lowering the weapon** (2026-12-30, the barrel's rise measured in every frame): 0xD7's first 0.37 s swing it up from the ground past the
   vertical, and after the last shot's kick (weapon info +0x54) its tail lifts the barrel to the sky, then drops it to the ground, and takes no
   other shot for half a second. The hook holds 0xD7 at the loop's start for 0.2 s while the pose fades there from the one shown last, ends it when

@@ -602,6 +602,54 @@ namespace vcs::crouch
                 mix(move.level, 0.5f, at, m, s);
         }
 
+        // The pistol in one hand (vcs_crouch_motion.h, pistol) instead of the game's pose, which holds it in both; while he reloads
+        // the game's. The game turns him from the chest up with the aim: the lean of the chest, 18 degrees level, tells how far.
+        void aimPistol(const uint8_t *ram, uint32_t ped, const Place &at, float *m, const Skeleton &s)
+        {
+            const int pelvis = s.index(1), chest = s.index(3), hand = s.index(24);
+            float games = 0;
+            animations(ram, ped, [&](uint32_t a, uint32_t id) { if (id == 0xD9u) games = std::clamp(rdf(ram, a + 0x10u), 0.0f, 1.0f); });
+            if (pelvis < 0 || chest < 0 || hand < 0 || games >= 1)
+                return;
+            Bones was;
+            const size_t size = static_cast<size_t>(s.count) * 16;
+            std::memcpy(was.data(), m, size * sizeof(float));
+            const auto old = [&](int i) { return basisAt(was.data() + i * 16); };
+            const Vec back = at.axes.in(old(chest).right), gun = at.axes.in(old(hand).right);
+            const float pitch = std::clamp(0.31f - std::atan2(back.y, back.z), -0.9f, 0.9f);
+            const float kick = std::clamp(std::atan2(gun.z, std::hypot(gun.x, gun.y)) - pitch, -1.2f, 1.2f);
+            const Pose pose = crouch::pistol(pitch, kick);
+            const Vec from = placeAt(was.data() + pelvis * 16), to = at.origin - Vec{0, 0, 1.0f} + at.axes.out(pose.hips);
+            float low = 1e9f, lowWas = 1e9f;
+            for (int i = 0; i < static_cast<int>(s.count); ++i)
+            {
+                const int up = s.parent[i];
+                Basis b = old(i);
+                Vec p = i == pelvis ? to : to + placeAt(was.data() + i * 16) - from;
+                if (i && i != pelvis)
+                {
+                    const Basis parent = basisAt(m + up * 16), before = old(up);
+                    p = placeAt(m + up * 16) + parent.out(before.in(placeAt(was.data() + i * 16) - placeAt(was.data() + up * 16)));
+                    b = {parent.out(before.in(b.right)), parent.out(before.in(b.up)), parent.out(before.in(b.at))};
+                }
+                if (const Basis *want = pose.of(s.id[i]))
+                    b = {at.axes.out(want->right), at.axes.out(want->up), at.axes.out(want->at)};
+                putBone(m + i * 16, b, p);
+                if (s.id[i] == 54u || s.id[i] == 55u)
+                    low = std::min(low, p.z), lowWas = std::min(lowWas, was[static_cast<size_t>(i) * 16 + 14]);
+            }
+            if (low < 1e8f) // his legs are not as long as those the pose is from: the feet on the ground
+                for (size_t i = 0; i < size; i += 16)
+                    m[i + 14] += lowWas - low;
+            if (games > 0)
+            {
+                Bones own{};
+                keep(own, at, m, size);
+                std::memcpy(m, was.data(), size * sizeof(float));
+                mix(own, games, at, m, s);
+            }
+        }
+
         void show(uint8_t *ram, uint32_t ped)
         {
             Motion &move = g_move;
@@ -621,7 +669,10 @@ namespace vcs::crouch
             const float base = m[std::max(0, s.index(1)) * 16 + 14];
             move.breath = std::sin(static_cast<float>(rd32(ram, kTimeMs) % 3200u) * (2 * kPi / 3200.0f));
             holdLevel(ram, ped, at, m, s);
-            const bool pistol = move.ducking && move.aimed && move.pistol;
+            const bool oneHand = move.ducking && move.aimed && rd32(ram, weaponOf(ram, ped)) == 19u;
+            const bool pistol = move.ducking && move.aimed && move.pistol && !oneHand;
+            if (oneHand)
+                aimPistol(ram, ped, at, m, s);
             if (pistol && move.roll) // before the roll goes over it, else the arms are straight for a moment as he comes up
                 bendArms(at.axes, m, s);
             if (move.moving() || (move.ducking && !move.aimed))

@@ -175,6 +175,27 @@ inline Pose rest(float breath) {
     p.set(53, along({-0.35f, -0.93f, -0.05f}, {0.9f, -0.35f, 0.24f})), p.set(55, along({-0.2f, -0.3f, -0.93f}, {0.9f, -0.35f, 0.0f}));
     return p;
 }
+// The pistol aimed: low on both feet, the left one in front, the back upright, the right arm nearly straight at the height of the
+// shoulder, as Liberty City Stories has it; the left one loose by his side, the elbow bent, as San Andreas has it. The chest and what hangs from it turn with
+// `pitch`, up; the gun's arm with its kick too. Radians.
+inline Pose pistol(float pitch, float kick) {
+    Pose p;
+    p.hips = {-0.03f, -0.09f, 0.545f};
+    const auto up = [](Vec right, Vec at, float by) { return along(ped::turned(right, {1, 0, 0}, by), ped::turned(at, {1, 0, 0}, by)); };
+    p.set(1, along({-0.2f, 0.05f, 1.0f}, {-0.95f, 0.25f, -0.2f})), p.set(2, along({-0.1f, 0.15f, 1.0f}, {-1.0f, -0.05f, -0.1f}));
+    p.set(3, up({-0.05f, 0.2f, 1.0f}, {-0.9f, -0.45f, 0.05f}, pitch)), p.set(4, up({-0.2f, 0.75f, 0.65f}, {-0.85f, -0.45f, 0.25f}, pitch));
+    p.set(5, up({0.1f, 0.15f, 1.0f}, {-1.0f, 0.0f, 0.1f}, pitch));
+    p.set(21, up({0.95f, 0.3f, 0.2f}, {0.25f, -0.1f, -0.95f}, pitch)), p.set(31, along({-0.95f, -0.3f, -0.05f}, {-0.1f, 0.2f, 0.95f}));
+    p.set(22, up({0.6f, 0.6f, -0.5f}, {-0.65f, 0.0f, -0.75f}, pitch + kick * 0.3f)), p.set(23, up({-0.35f, 0.9f, 0.3f}, {-0.65f, 0.0f, -0.75f}, pitch + kick * 0.7f));
+    p.set(24, up({0.0f, 1.0f, 0.0f}, {-0.05f, 0.0f, 1.0f}, pitch + kick));
+    p.set(32, along({-0.5f, -0.2f, -0.85f}, {-0.85f, 0.3f, 0.45f})), p.set(33, along({-0.1f, 0.75f, -0.7f}, {-0.85f, 0.3f, 0.45f}));
+    p.set(34, along({-0.25f, 0.55f, -0.8f}, {-0.45f, -0.8f, -0.4f}));
+    p.set(41, along({-0.35f, 0.9f, -0.35f}, {0.9f, 0.4f, 0.05f})), p.set(42, along({0.3f, -0.7f, -0.6f}, {0.9f, 0.4f, 0.05f}));
+    p.set(43, along({0.0f, 0.0f, -1.0f}, {1.0f, 0.05f, 0.0f})), p.set(54, along({0.0f, 0.0f, -1.0f}, {1.0f, 0.05f, 0.0f}));
+    p.set(51, along({0.8f, 0.45f, -0.4f}, {0.5f, -0.85f, 0.1f})), p.set(52, along({-0.65f, -0.45f, -0.6f}, {0.5f, -0.85f, 0.1f}));
+    p.set(53, along({0.0f, 0.05f, -1.0f}, {0.45f, -0.9f, 0.0f})), p.set(55, along({0.0f, 0.05f, -1.0f}, {0.45f, -0.9f, 0.0f}));
+    return p;
+}
 // A roll to the right, at `t` seconds: down over the shoulder, on the back with the legs open, and up again on the free arm. Seven
 // moments between the pose he had and the one he comes back to; to the left it is mirrored.
 struct RollMoment {

@@ -2121,7 +2121,7 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   animations were studied in a copy of the game's file; the file is not in the repository, not in a release and not needed to play.
 - `vcs_crouch_motion.h` holds directions rounded to a tenth and curves of our own: the walk, the still crouch, and the roll as seven moments. The roll's
   are read off San Andreas's roll at even times, so they are close to it; whoever redistributes this should know that.
-- One hand carries pistols and small weapons, both carry long guns. Aiming keeps the game's arms, but a pistol's are bent (the user: too stretched).
+- One hand carries pistols and small weapons, both carry long guns. Aiming keeps the game's arms, but a pistol's are bent (the user: too stretched), and the pistol is aimed with one hand, the revolver and the Micro SMG with both (the user, 2026-12-30).
 - `tools/crouch_check.py` fails when a leg comes within 0.15 m of the other, the waist is wrung or the back changes length. How it looks is judged
   from `tools/crouch_shots.py`, every weapon from eight sides, and by the user.
 

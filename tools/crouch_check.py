@@ -270,6 +270,7 @@ def main():
         g.set_time(12)
         g.invincible()
         g.cmd("trainer toggle police 1")  # the shots would bring them, and an arrest ends the test
+        g.scm(rig.Scm.op(0x01EB, rig.Scm.f(0.0)))  # SET_CAR_DENSITY_MULTIPLIER: he sprints down the road
         ped = g.u32(0x4E4910)
 
         def head():

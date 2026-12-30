@@ -88,6 +88,22 @@ int main() {
     const Basis a = back(10, 20), b = back(80, -50, 30), half = between(a, b, 0.5f);
     CHECK(square(half) && ped::length(between(a, b, 1).right - b.right) < 1e-3f && ped::length(between(a, b, 0).at - a.at) < 1e-3f);
 
+    // The pistol aimed: level at the height of the shoulder, up with the aim and the kick; every bone's axes square, the legs apart.
+    for (const float pitch : {-0.6f, 0.0f, 0.6f}) {
+        const Pose p = pistol(pitch, 0);
+        CHECK(std::fabs(std::asin(p.of(24)->right.z) - pitch) < 0.02f && std::asin(pistol(pitch, 0.3f).of(24)->right.z) > pitch + 0.25f);
+        for (const Basis& bone : p.bone) CHECK(!p.of(static_cast<int>(&bone - p.bone.data())) || square(bone));
+        std::array<Vec, 4> leg[2];
+        for (const int side : {0, 1}) {
+            const int tag = side ? 51 : 41;
+            Vec at = p.hips + Vec{side ? 0.1f : -0.1f, 0, 0};
+            const float bones[] = {0.44f, 0.48f, 0.13f};
+            leg[side][0] = at;
+            for (int i = 0; i < 3; ++i) leg[side][i + 1] = at = at + (i < 2 ? p.of(tag + i)->right : Vec{side ? 0.8f : 0.0f, side ? 0.4f : 1.0f, 0}) * bones[i];
+        }
+        CHECK(legsApart(leg[0], leg[1]) > 0.15f);
+    }
+
     // A roll starts and ends as the pose around it, and goes one way all the time.
     CHECK(rollAt(0).part == 0 && rollAt(kRollTime).part == 0 && rollAt(kRollTime / 2).part == 1 && rollAt(0).way == 0 && std::fabs(rollAt(kRollTime).way - 1) < 1e-5f);
     for (int i = 0; i < 100; ++i) CHECK(rollAt(kRollTime * (i + 1) / 100).way > rollAt(kRollTime * i / 100).way);
