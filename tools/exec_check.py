@@ -43,6 +43,7 @@ def start(name, port, mod):
     g.weather(0)
     g.set_time(12)
     g.invincible()
+    g.cmd("trainer toggle police 1")  # shots bring them: an arrest or a fight in the middle is not what is checked
     g.cmd("setting enhance.dismemberment 1")
     g.cmd("setting enhance.executions 1")  # (not VCS_EXECUTIONS: that one cannot be switched off again)
     return g
@@ -104,6 +105,8 @@ def weapons(out, mod, port, mine):
             length = (g.u32(CLOCK) - clock) / 1000.0
             state, his = g.u32(v + STATE), g.u32(ped + STATE)
             at, body = g.peekf(ped + 0x30, 3), g.peekf(v + 0x30, 3)
+            if 0.0 in at:  # CPed::UpdatePosition sets the place to 0 and back: read in between
+                at = g.peekf(ped + 0x30, 3)
             seen[name] = {"seconds": length, "state": state, "vic": his, "at": at, "body": body}
             if state not in (0x39, 0x3A):
                 failed.append("%s: the victim is not dead (0x%x)" % (name, state))
