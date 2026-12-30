@@ -143,7 +143,7 @@ def aims(job):
     name = "aims_%d" % weapon
     table = os.path.join(out, name + ".csv")
     bad = []
-    g = rig.Game.start(save=rig.default_save(), name=name, port=47975 + n, seconds=110,
+    g = rig.Game.start(save=rig.default_save(), name=name, port=47970 + n, seconds=110,
                        env={"VCS_PERF_OVERLAY": "0", "PS2X_HIDDEN_WINDOW": "960x720", "VCS_CROUCH_LOG": table, "VCS_FPS": "60"})
     try:
         g.wait_ingame()
@@ -163,6 +163,9 @@ def aims(job):
             return g.peekf(0x6F4500, 3)[2] - g.peekf(ped + 0x30, 3)[2]
 
         def camera(what, wanted):
+            until = time.time() + 2  # it may still be on its way
+            while abs(height() - wanted) > 0.06 and time.time() < until:
+                time.sleep(0.1)
             if abs(height() - wanted) > 0.06:
                 bad.append("%s the camera is %.2f m over him, not %.2f" % (what, height(), wanted))
 
@@ -231,13 +234,14 @@ def aims(job):
     with open(table, newline="") as f:
         rows = [(int(r["ms"]), float(r["gun"].split(";")[0]), float(r["rounds"]), r["animations"]) for r in csv.DictReader(f)]
     held, shot = [r for r in rows if start <= r[0] < shoot], [r for r in rows if shoot <= r[0] < end]
+    thrown = max(r[1] for r in shot if " d9:" not in " " + r[3])  # but reloading
     if max(abs(r[1]) for r in held) > 0.3:  # the hand's axis, along the barrel: its rise
         bad.append("the barrel is not level (%.2f)" % max((r[1] for r in held), key=abs))
     clicks = [r[1] for r in rows if hip <= r[0] < hipped and " d9:" not in " " + r[3]]  # but reloading
     if max(clicks) > 0.8 or min(clicks) < -0.8:
         bad.append("shooting from the hip the weapon goes vertical (%.2f to %.2f)" % (min(clicks), max(clicks)))
-    if max(r[1] for r in shot) > 0.9 and weapon == 20:
-        bad.append("the revolver is thrown straight up")
+    if thrown > (0.9 if weapon == 20 else 0.6):
+        bad.append("the shot throws the weapon up (%.2f)" % thrown)
     if weapon in (21, 22, 23):
         if min(r[1] for r in shot) < -0.5:
             bad.append("he lowers the shotgun between shots")
@@ -340,7 +344,7 @@ def main():
         g.quit()
     jobs = [(n, m, out) for n, m in enumerate(MOVES)]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        work = [pool.submit(aims, (n, weapon, out)) for n, weapon in enumerate((20, 21, 22, 23, 28))] + [pool.submit(moves, job) for job in jobs]
+        work = [pool.submit(aims, (n, weapon, out)) for n, weapon in enumerate((19, 20, 21, 22, 23, 28))] + [pool.submit(moves, job) for job in jobs]
         for one in work:
             failed += one.result()
     print("[crouch] %d failed; %s" % (len(failed), out))

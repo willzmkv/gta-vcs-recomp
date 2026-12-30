@@ -583,8 +583,8 @@ namespace vcs::crouch
             }
         }
 
-        // The weapon held to aim, for when he keeps it up; and the revolver's crouched shot, which throws it straight up, both arms
-        // before his face (standing, half as far): half of that.
+        // The weapon held to aim, for when he keeps it up; and the pistols' crouched shots: the revolver's throws it straight up, both
+        // arms before his face (standing, half as far), the other's nearly. Half of that.
         void holdLevel(uint8_t *ram, uint32_t ped, const Place &at, float *m, const Skeleton &s)
         {
             Motion &move = g_move;
@@ -598,7 +598,7 @@ namespace vcs::crouch
             animations(ram, ped, [&](uint32_t a, uint32_t id) { if (id == 0xD7u && rdf(ram, a + 0x10u) > 0.99f) time = rdf(ram, a + 0x28u); });
             if (time > hold - 0.001f && time < hold + 0.04f)
                 keep(move.level, at, m, static_cast<size_t>(s.count) * 16), move.levelWeapon = weapon;
-            else if (weapon == 20u && move.levelWeapon == weapon && time > hold)
+            else if ((weapon == 19u || weapon == 20u) && move.levelWeapon == weapon && time > hold)
                 mix(move.level, 0.5f, at, m, s);
         }
 

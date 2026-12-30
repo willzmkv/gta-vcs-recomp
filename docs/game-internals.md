@@ -4684,7 +4684,7 @@ checked in the running game.
   and 23 the loop ends at 1.0 s, after the animation (0.97 s): no second shot in it, he lowered the gun and brought it up for each one, 1.06 s
   apart; now 0.62 s. The hook writes 0.367 for the start and 0.92 for the end while he is crouched with one, and puts the game's back.
 - The crouched reload 0xD9 is an animation of its own: `keepCrouched` had pushed it out after a frame. The revolver's crouched shot throws it
-  straight up (standing, 45 degrees); half of that is shown.
+  straight up (standing, 45 degrees), the pistol's nearly; half of that is shown.
 - **The camera, as San Andreas does it** (read in the PC executable: `FUN_005198A0`, called by the aim's camera at 0x530417, and
   `FUN_005197B0`, by the follow camera's at 0x532038 / 0x52E514): the camera and the point it looks at both go down, by 0.35 m aiming; else
   0.7 m standing still and 0.2 m on the move. The way there: 0.13 / 0.1 of what is left each 1/50 s. The aim's point
