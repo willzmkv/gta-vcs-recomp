@@ -4682,7 +4682,7 @@ checked in the running game.
 - **The shotguns' crouched times do not fit their animation** (weapon info +0x50 / +0x54, never seen on the PS2). Aiming holds the shot's
   animation 0xD7 at the loop's start, 0.3 s: the barrel is still 45 degrees up on its way down (the others hold at 0.367 s and later). For 22
   and 23 the loop ends at 1.0 s, after the animation (0.97 s): no second shot in it, he lowered the gun and brought it up for each one, 1.06 s
-  apart; now 0.62 s. The hook writes 0.367 while he aims and 0.92 for the end while he is crouched with one, and puts the game's back.
+  apart; now 0.62 s. The hook writes 0.367 for the start and 0.92 for the end while he is crouched with one, and puts the game's back.
 - The crouched reload 0xD9 is an animation of its own: `keepCrouched` had pushed it out after a frame. The revolver's crouched shot throws it
   straight up (standing, 45 degrees); half of that is shown.
 - **The camera, as San Andreas does it** (read in the PC executable: `FUN_005198A0`, called by the aim's camera at 0x530417, and
@@ -4694,8 +4694,9 @@ checked in the running game.
 - **Vice City Stories' own is the same code with other numbers**: `FUN_0029C280` (the aim) takes its point from `FUN_002962D8` - the place + 0.6 +
   row +0x10 of the table 0x487AD8 (rows of 0x1C: distance, its cosine's share, ..., the pitch's limits; 0 on foot, 1 in a car, 2 melee), and
   0.55 m, a constant in the code, to the right - and never lowers it: 0.73 m over Vic while he aimed, standing or crouched. For the crouched
-  player `aimPoint` stands in for `FUN_002962D8` (the shots ask it too, so they agree): 0.6 - 0.45 m up (San Andreas' 0.5 - 0.35), 0.2 m to the
-  right. The game lets the point trail the player (CCam +0x30, by a fifth of the distance squared): moved along, else the way down took over a
+  player `aimPoint` stands in for `FUN_002962D8` (the shots ask it too, so they agree): 0.6 - 0.33 m up (0.6 walking), 0.45 m to the right; row 0's
+  distance is written for the crouched aim (1.65 m behind, 2.6 else) and CCam +0x134 narrowed to 50 degrees, so that the legs are under the picture.
+  The game brings that field of view back to its own by a degree each 1/50 s, so the hook goes that much further. The game lets the point trail the player (CCam +0x30, by a fifth of the distance squared): moved along, else the way down took over a
   second. `crouch::lowerCamera` lowers the follow camera's point (`FUN_0029DAB0`, a1) with its source points, else it only looks down.
   Free aim's dummy turns about a point as much lower. `VCS_CROUCH_CAMERA=0`: as before.
 - Aiming, the game leaves the body where it was (up to 74 degrees off in free aim) and twists the chest to the target (+0x820). Crouched, the hook
@@ -4707,7 +4708,11 @@ checked in the running game.
 - Vic's thighs hang from the spine (2), not the pelvis (1), and his clavicles from the neck (4). Along the bones, in metres: spine 0.1, 0.181, neck 0.24,
   head 0.139; upper arm 0.171 from the clavicle, forearm 0.278, hand 0.265; shin 0.44, foot 0.48.
 - San Andreas's crouched walk: 2.74 m in 0.733 s forwards, 1.85 m in 1 s backwards, the roll 2.8 m in 0.933 s.
-- Crouched the game holds a pistol (19, 20) out on straight arms: both hands come back 13 cm, the elbows down and out; the hands keep their turn, so the aim.
+- Crouched the game holds a pistol (19, 20) out on straight arms: both hands come back 13 cm and 11 cm to the right, out from before the face, the elbows down and out (24 too); the hands keep their turn, so the aim.
+- **Raising and lowering the weapon** (2026-12-30, the barrel's rise measured in every frame): 0xD7's first 0.37 s swing it up from the ground past the
+  vertical, and after the last shot's kick (weapon info +0x54) its tail lifts the barrel to the sky, then drops it to the ground, and takes no
+  other shot for half a second. The hook holds 0xD7 at the loop's start for 0.2 s while the pose fades there from the one shown last, ends it when
+  the kick is over, and keeps the weapon up for 0.8 s after a shot without aiming, so clicks one after another do not lower it between them.
 - `VCS_CROUCH_LOG=FILE`: a line for every frame shown.
 - CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
   R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.

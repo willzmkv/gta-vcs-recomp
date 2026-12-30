@@ -2148,3 +2148,11 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 
 - The user's rule: aim and fire close by, or aim with a blade or club and attack. Before, the time close behind counted for a gun, and the attack button was kept from the
   game even when no scene started: Vic stood still. Without aiming the attack is always the game's own.
+
+## 2026-12-30 - The crouched aim comes over the shoulder
+
+- The user wanted the crouched aim closer, over the shoulder and without the legs, but not as close as San Andreas's Advanced Aiming Mod (about
+  1.1 m behind). It is 1.65 m behind (the game's is 2.6), 0.45 m to the right (0.2 put Vic under the reticle), 50 degrees wide. This
+  replaces the San Andreas numbers of the entry above for the aim; the follow camera keeps them.
+- The weapon goes from one crouched pose to the other by a fade, never through the animation's own raise and tail, where it points at the sky. The first
+  shot of a crouched press comes 0.2 s after it for that. `SetCurrentTime` is called for it under `CheckpointDefer` (it only sets the time).

@@ -157,6 +157,7 @@ def aims(job):
         ped = g.u32(0x4E4910)
         info = g.u32(g.u32(0x712770) + 4) + weapon * 0x70
         times = g.peek(info + 0x44, 24)
+        row = g.peek(0x487AD8, 8)
 
         def height():  # the camera's over his place
             return g.peekf(0x6F4500, 3)[2] - g.peekf(ped + 0x30, 3)[2]
@@ -178,7 +179,10 @@ def aims(job):
         camera("crouched", stands - 0.7)
         g.cmd("gamepad rb 1")
         time.sleep(1.4)
-        camera("aiming crouched", aiming - 0.45)
+        camera("aiming crouched", aiming - 0.31)
+        behind = math.dist(g.peekf(0x6F4500, 2), g.peekf(ped + 0x30, 2))
+        if not 1.4 < behind < 2.0:  # over the shoulder, the legs out of the picture
+            bad.append("aiming crouched the camera is %.2f m from him" % behind)
         start = g.u32(0x4CD104)
         time.sleep(0.3)
         g.cmd("screenshot " + os.path.join(out, name + ".png"))
@@ -188,12 +192,38 @@ def aims(job):
         end = g.u32(0x4CD104)
         g.cmd("gamepad b 0")
         g.cmd("gamepad rb 0")
-        time.sleep(2.0 if weapon == 28 else 0.5)
+        time.sleep(2.0 if weapon == 28 else 1.5)
+        hip = g.u32(0x4CD104)
+        for _ in range(3):  # not aiming, one click after another
+            g.cmd("gamepad b 1")
+            time.sleep(0.1)
+            g.cmd("gamepad b 0")
+            time.sleep(0.6)
+        time.sleep(1.2)
+        hipped = g.u32(0x4CD104)
+        late = 0
+        for _ in range(4):  # free aim comes at once, every time
+            g.cmd("gamepad rb 1")
+            began = time.time()
+            while "active=1" not in str(g.cmd("aimstate")) and time.time() - began < 1.0:
+                time.sleep(0.01)
+            late = max(late, time.time() - began)
+            time.sleep(0.3)
+            g.cmd("gamepad rb 0")
+            time.sleep(0.3)
+        if late > 0.5:
+            bad.append("free aim took %.1f s" % late)
         g.cmd("gamepad ls 1")
         time.sleep(0.1)
         g.cmd("gamepad ls 0")
         time.sleep(1.5)
         camera("up again", stands)
+        g.cmd("gamepad rb 1")  # standing, the aim is the game's own again
+        time.sleep(1.2)
+        camera("aiming standing", aiming)
+        g.cmd("gamepad rb 0")
+        if g.peek(0x487AD8, 8) != row:
+            bad.append("the camera's distance is not the game's again")
         if g.peek(info + 0x44, 24) != times:
             bad.append("the weapon's times are not the game's again")
     finally:
@@ -203,6 +233,9 @@ def aims(job):
     held, shot = [r for r in rows if start <= r[0] < shoot], [r for r in rows if shoot <= r[0] < end]
     if max(abs(r[1]) for r in held) > 0.3:  # the hand's axis, along the barrel: its rise
         bad.append("the barrel is not level (%.2f)" % max((r[1] for r in held), key=abs))
+    clicks = [r[1] for r in rows if hip <= r[0] < hipped and " d9:" not in " " + r[3]]  # but reloading
+    if max(clicks) > 0.8 or min(clicks) < -0.8:
+        bad.append("shooting from the hip the weapon goes vertical (%.2f to %.2f)" % (min(clicks), max(clicks)))
     if max(r[1] for r in shot) > 0.9 and weapon == 20:
         bad.append("the revolver is thrown straight up")
     if weapon in (21, 22, 23):
