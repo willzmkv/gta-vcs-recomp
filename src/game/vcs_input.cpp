@@ -1051,6 +1051,8 @@ namespace vcs::input
             // (not in a menu: saving and loading from ours press the game's own buttons through here)
             if (gameplayPad && executions::filterPad(buttons, kCircle, kR1, kStart))
                 lx = ly = rx = ry = 0.0f;
+            if (gameplayPad && game.onFoot && crouch::rolling())
+                buttons &= static_cast<uint16_t>(~kCircle);
             const uint16_t word = static_cast<uint16_t>(~buttons);
             data[2] = static_cast<uint8_t>(word & 0xFF);
             data[3] = static_cast<uint8_t>(word >> 8);

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Crouching (src/game/vcs_crouch.cpp, docs/game-internals.md 12m): the button crouches and stands up, a shot keeps Vic down,
-sprinting, jumping and getting into a car end it, off = the PS2's.
+sprinting, jumping and getting into a car end it, off = the PS2's. Then, for several weapons side by side, he walks, backs off,
+rolls, aims and shoots crouched, and every frame shown is looked at (VCS_CROUCH_LOG): no shrinking, standing up or jumping.
 
     python tools/crouch_check.py [OUT]
 
-Vic's height is his head bone's over his own place: about 0.7 m standing, 0.1 m crouched."""
+Vic's height is his head bone's over his own place: about 0.7 m standing, 0.1 m crouched. The numbers do not see an ugly
+pose: look at the pictures too."""
+import concurrent.futures
+import csv
+import math
 import os
 import sys
 import time
@@ -14,6 +19,110 @@ import spots
 import toolchain as tc
 
 DUCKING, STATE, FLAGS, HEAD = 0x2000, 0x8C4, 0x1CC, 5
+
+
+MOVES = [(0, "30"), (19, "30"), (19, "60"), (21, "30"), (28, "30"), (28, "60"), (10, "30"), (34, "30")]  # weapon, fps
+
+
+def moves(job):
+    """One weapon's walk, roll, aim and shots; the defects found."""
+    n, (weapon, fps), out = job
+    name = "moves_%d_%s" % (weapon, fps)
+    table = os.path.join(out, name + ".csv")
+    marks, bad = {}, []
+    g = rig.Game.start(save=rig.default_save(), name=name, port=47961 + n, seconds=110,
+                       env={"VCS_PERF_OVERLAY": "0", "PS2X_HIDDEN_WINDOW": "960x720", "PS2X_CAPTURE_SIZE": "960x720",
+                            "VCS_CROUCH_LOG": table, "VCS_FPS": fps})
+    try:
+        g.wait_ingame()
+        g.prime()
+        spots.put(g, "havana")
+        g.cmd("campose off")
+        g.invincible()
+        g.cmd("trainer toggle police 1")
+        g.cmd("gamepad on")
+        ped = g.u32(0x4E4910)
+
+        def phase(part, seconds, *commands):
+            marks[part] = g.u32(0x4CD104)
+            for c in commands:
+                g.cmd("gamepad " + c)
+            time.sleep(seconds)
+            g.cmd("screenshot " + os.path.join(out, "%s_%s.png" % (name, part)))
+
+        if weapon:
+            g.cmd("trainer weapon %d" % weapon)
+        time.sleep(1.2)
+        phase("down", 0.12, "ls 1")
+        phase("crouched", 0.8, "ls 0")
+        if g.u32(ped + 0x6E0) != 0xFFFFFFFF:
+            bad.append("the crouch would end by itself")
+        phase("walk", 1.0, "ly -1")
+        phase("turn", 0.5, "ly 0", "lx 1")
+        phase("rest", 0.8, "lx 0")
+        if weapon >= 19:
+            phase("aim", 0.8, "rb 1")
+        if 19 <= weapon <= 31:
+            phase("aimwalk", 0.8, "ly -1")
+            phase("back", 0.8, "ly 1")
+            phase("aimrest", 0.5, "ly 0")
+            phase("roll", 0.15, "lx 1")
+            phase("rolling", 1.3, "lx 0", "b 1")
+            phase("shoot", 0.8)
+            phase("lower", 1.0, "b 0", "rb 0")
+            phase("shoot2", 0.8, "b 1")
+            phase("after", 1.2, "b 0")
+        marks["end"] = g.u32(0x4CD104)
+    finally:
+        g.quit()
+
+    with open(table, newline="") as f:
+        rows = [{k: (v if k == "animations" else float(v)) for k, v in r.items()} for r in csv.DictReader(f)]
+    names = list(marks)
+
+    def part(first, last=None):
+        end = marks[names[names.index(last or first) + 1]]
+        return [r for r in rows if marks[first] <= r["ms"] < end]
+
+    def way(rs):
+        return math.hypot(rs[-1]["x"] - rs[0]["x"], rs[-1]["y"] - rs[0]["y"]) if rs else 0
+
+    def fail(rs, text):
+        bad.append("%s at %d ms" % (text, rs["ms"]) if isinstance(rs, dict) else text)
+
+    if weapon == 34:  # no crouched shot: he gets up to aim
+        if part("aim")[-1]["ducking"] or part("aim")[-1]["pelvis"] < 0.8:
+            bad.append("aims the M60 crouched")
+        last = "rest"
+    else:
+        last = names[-2]
+    rs = part("crouched", last)
+    settled = [r for r in rs if r["ms"] > marks["crouched"] + 500]
+    for test, text in ((lambda r: r["size"] < 0.9, "the body shrinks"), (lambda r: not r["ducking"], "no longer crouched"),
+                       (lambda r: r["pelvis"] > 0.9, "stands up")):
+        hit = next((r for r in settled if test(r)), None)
+        if hit:
+            fail(hit, text)
+    for a, b in zip(settled, settled[1:]):  # a kerb is a step of the ground, not of the pose
+        if abs(b["pelvis"] - a["pelvis"]) > 0.03 + 4.2 * (b["ms"] - a["ms"]) / 1000 and abs(b["z"] - a["z"]) < 0.02:
+            fail(b, "the hips jump %.2f m" % abs(b["pelvis"] - a["pelvis"]))
+            break
+    if way(part("walk")) < 1.8:
+        bad.append("walks only %.1f m in a second" % way(part("walk")))
+    if weapon >= 19 and weapon != 34:
+        if way(part("roll", "rolling")) < 1.8 or not any(r["roll"] for r in part("roll")):
+            bad.append("no roll (%.1f m)" % way(part("roll", "rolling")))
+        rolled = [r["rounds"] for r in part("roll", "rolling") if r["roll"]]
+        if rolled and rolled[0] != rolled[-1]:
+            bad.append("shoots while he rolls")
+        for p, last in (("rolling", "shoot"), ("shoot2", "after")):  # crouched, a shotgun fires once a press: the game's
+            if part(p)[0]["rounds"] <= part(p, last)[-1]["rounds"]:
+                bad.append("no shot (%s)" % p)
+        aimed = [r["arm_ahead"] for r in part("aim") if r["ms"] > marks["aim"] + 500 and r["state"] == 22]
+        if aimed and min(aimed) < 0.5:
+            bad.append("the weapon does not point ahead (%.2f)" % min(aimed))
+    print("%-4s %s: %d frames%s" % ("FAIL" if bad else "ok", name, len(rs), "".join("; " + b for b in bad)), flush=True)
+    return ["%s: %s" % (name, b) for b in bad]
 
 
 def main():
@@ -103,6 +212,10 @@ def main():
             failed.append("into the car")
     finally:
         g.quit()
+    jobs = [(n, m, out) for n, m in enumerate(MOVES)]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for found in pool.map(moves, jobs):
+            failed += found
     print("[crouch] %d failed; %s" % (len(failed), out))
     return 1 if failed else 0
 

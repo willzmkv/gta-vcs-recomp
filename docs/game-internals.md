@@ -4652,7 +4652,7 @@ running game.
   the stack from sp + 0, 8 bytes each); the hit's place is the colpoint's first vector.
 - The camera is written where the free camera writes it (12b), after the CCam's update.
 
-### 12m. Crouching: all of Vice City's is still there (2026-12-29)
+### 12m. Crouching: all of Vice City's is still there, walking and rolling are ours (2026-12-29)
 
 `src/game/vcs_crouch.cpp` (`VCS_CROUCH`, on by default), `tools/crouch_check.py`. From the decompiles against reVC's CPed, then
 checked in the running game.
@@ -4668,6 +4668,19 @@ checked in the running game.
 - **A bug nobody met on the PS2**: after a crouched shot the game puts 0x9B straight at its end (`FUN_0018EB70`, SetCurrentTime). The keys' times
   are half floats and add up to less than the animation's length, so `FUN_00280F98` runs past the last key and leaves every bone at the first
   one: Vic half stands while the game has him crouched. The hook asks for 2 ms before the end.
+- **Walking and rolling crouched** (2026-12-29) are not the game's: `src/game/vcs_crouch_motion.h`, from the Liberty City Stories port, worked out from
+  where the feet stand; no animation file. `FUN_001F25F0` = CPed::UpdatePosition (found by its store to the speed +0x140; called at
+  0x1F87E0 in CPed::ProcessControl `FUN_001F4BF0`): +0x794 / +0x798, metres in 1/50 s, become the speed, so walls and slopes stay the game's.
+  `FUN_001F1D38` before it fills them from the animation. The hook writes them, and the heading (+0x8E0, +0x8E4), before it runs.
+- The pose goes in at CEntity::Render, where the bones are the game's own, worked out anew (the pelvis's height there never was the one written
+  the frame before); at PreRender the last pose shown is put back for the weapon and the shadow. Bone axes: row 0 along the bone, row 2 the hinge.
+- Animations of a ped: `*(*(clump +0x50) + 0x18)`, each +0 next, +8 flags, +0x10 weight, +0x20 the animation (+0x20 its length), +0x24 the weight's
+  change a second, +0x28 time, +0x30 number. From 0x9B to the crouched shot 0xD7 their weights add up to more than 1 for some frames: the body sank
+  17 cm into the ground; the hook does the passage at once and fades over 0.16 s from the pose shown last.
+- +0x6E0 = 0xFFFFFFFF: the crouch never ends by itself (else after a minute). Ped states here: 1 on foot, 0x16 aiming, 0x10 shooting, 0x11 fists up.
+- Stick: `FUN_00285690` / `FUN_002857E8` (left-right, up-down, -127 - 127), `FUN_002864A8` target, `FUN_00286148` attack; the camera's angle `0x6F4CB8`.
+- Crouched, a shotgun fires once a press, standing again and again (1 and 6 shots in 4 s held): the game's own, with or without the walk.
+- `VCS_CROUCH_LOG=FILE`: a line for every frame shown.
 - CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
   R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.
 

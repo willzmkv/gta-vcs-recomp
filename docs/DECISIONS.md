@@ -2105,3 +2105,12 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - The user saw the street's peds gone after looking back. It is the PS2's own rule (out of view past 20 m: deleted), which also killed almost
   every extra ped the raised population made. With the population distance raised they stay within 200 m; the bands and the caps still hold the
   numbers, taking the farthest. At distance 0 nothing changes. The dead and the police keep the game's rule.
+
+## 2026-12-29 - Walking and rolling crouched, from the Liberty City Stories port
+
+- The user found the crouch poor and asked for that port's. Its walk and roll are worked out in code (`vcs_crouch_motion.h`), so nothing of
+  another game is in it; the constants were tuned with the user there and stay as they are. Still, aiming and shooting keep the game's poses.
+- The game moves him: the hook only sets the step before CPed::UpdatePosition. While he rolls the pad's attack button is taken out.
+- Weapons without a crouched shot (launcher, flamethrower, M60, minigun: flag 0x20000) make him stand up to aim.
+- Guest calls under `CheckpointDefer`, for the player once a frame while crouched: the two stick reads, target, attack; and at a change ClearDuck,
+  BlendAnimation and SetCurrentTime. All are bounded and wait for nothing.

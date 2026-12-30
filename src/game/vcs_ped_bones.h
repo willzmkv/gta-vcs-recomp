@@ -4,6 +4,7 @@
 
 #include "game/vcs_guest.h"
 #include "game/vcs_hook.h"
+#include "game/vcs_vec.h"
 
 #include <algorithm>
 #include <array>
@@ -23,25 +24,6 @@ namespace vcs::ped
     constexpr uint32_t kMaxBones = 64u;
     constexpr uint32_t kAddParticle = 0x001E9040u;    // (type, position, direction, entity, ..., f12 size)
 
-    struct Vec
-    {
-        float x = 0, y = 0, z = 0;
-    };
-    inline Vec operator+(Vec a, Vec b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-    inline Vec operator-(Vec a, Vec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-    inline Vec operator*(Vec a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-    inline float dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-    inline Vec cross(Vec a, Vec b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-    inline Vec unit(Vec a, Vec otherwise)
-    {
-        const float n = std::sqrt(dot(a, a));
-        return n > 1e-4f ? a * (1.0f / n) : otherwise;
-    }
-    inline Vec turned(Vec v, Vec axis, float angle) // Rodrigues
-    {
-        const float c = std::cos(angle), s = std::sin(angle);
-        return v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0f - c));
-    }
     inline Vec vecAt(const uint8_t *ram, uint32_t a) { return {rdf(ram, a), rdf(ram, a + 4u), rdf(ram, a + 8u)}; }
     inline void putVec(uint8_t *ram, uint32_t a, Vec v)
     {

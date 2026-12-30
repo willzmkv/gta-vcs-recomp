@@ -20,7 +20,7 @@ The keys of a PC GTA (the player's wish, 2026-12-29: the scheme of the Liberty C
 | R1 (aim) | right mouse button | RB |
 | L2 / R2 (previous / next weapon) | Q / E, the wheel | LT / RT |
 | L1 | Tab, 2 | LB |
-| L3 (crouch) | C | left stick click |
+| L3 (crouch; aiming, a full push to the side rolls) | C | left stick click |
 | R3 (look behind) | middle mouse button, B | right stick click |
 | Select (camera) | V, Backspace | Back / View |
 | Start (pause menu) | Escape | Start / Menu |
