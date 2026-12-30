@@ -136,7 +136,7 @@ def by_hand(out, mod, port):
         ped, home, _ = g.player()
         S = rig.Scm
 
-        def attempt(name, want, hold, turned=0.0, aim=True):
+        def attempt(name, want, hold, turned=0.0, aim=True, tries=4):
             handle, v = victim(g, 1.3, turned)
             before = status(g)[0]
             g.cmd("gamepad on")
@@ -144,6 +144,14 @@ def by_hand(out, mod, port):
             clock = g.u32(CLOCK)
             wait(hold + 2, lambda: g.u32(CLOCK) - clock > hold * 1000)
             told = status(g)
+            away = math.dist(g.peekf(ped + 0x30, 3), g.peekf(v + 0x30, 3))
+            if tries > 1 and (away > 1.8 or g.u32(v + STATE) not in (*range(1, 8), 0xB)):
+                g.cmd("gamepad rb 0")  # fled before the blow (the street's own trouble), or the save still moved Vic: again
+                g.cmd("gamepad off")
+                remove(g, handle)
+                g.teleport(*home)
+                time.sleep(2.0)
+                return attempt(name, want, hold, turned, aim, tries - 1)
             g.cmd("gamepad b 1")
             time.sleep(0.25)
             now = status(g)

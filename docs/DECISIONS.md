@@ -2148,6 +2148,7 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 
 - The user's rule: aim and fire close by, or aim with a blade or club and attack. Before, the time close behind counted for a gun, and the attack button was kept from the
   game even when no scene started: Vic stood still. Without aiming the attack is always the game's own.
+- "In front" is where he aims, not where his body faces: in free aim it may be turned well away from the aim.
 
 ## 2026-12-30 - The crouched aim comes over the shoulder
 

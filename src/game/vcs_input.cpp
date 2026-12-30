@@ -1049,7 +1049,7 @@ namespace vcs::input
             footcam::enable(m.mouseCamera && g_footKeyboard);
 
             // (not in a menu: saving and loading from ours press the game's own buttons through here)
-            if (gameplayPad && executions::filterPad(buttons, kCircle, kR1, kStart))
+            if (gameplayPad && executions::filterPad(buttons, kCircle, g_mouse.aim.own || (buttons & kR1), kStart))
                 lx = ly = rx = ry = 0.0f;
             if (gameplayPad && game.onFoot && crouch::rolling())
                 buttons &= static_cast<uint16_t>(~kCircle);

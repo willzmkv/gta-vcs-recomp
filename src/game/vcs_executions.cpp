@@ -783,7 +783,10 @@ namespace vcs::executions
         // Somebody in front of him, seen from behind, who has not noticed: walking, standing, going somewhere.
         uint32_t unaware(const uint8_t *ram, uint32_t player, float reach)
         {
-            const Vec at = vecAt(ram, player + 0x30u), front = vecAt(ram, player + 0x10u);
+            const Vec at = vecAt(ram, player + 0x30u);
+            Vec front = vecAt(ram, player + 0x10u);
+            if (const uint32_t target = rd32(ram, player + 0x820u)) // aiming, his body may be turned well away from it
+                front = vecAt(ram, target + 0x30u) - at, front.z = 0, front = unit(front, {0, 1, 0});
             uint32_t best = 0;
             float nearest = reach;
             const uint32_t count = std::min<uint32_t>(rd16(ram, player + 0x77Au), 10u);
@@ -833,7 +836,7 @@ namespace vcs::executions
                 g_aim.level = level;
             }
             const Vec d = ped ? vecAt(ram, ped + 0x30u) - vecAt(ram, player + 0x30u) : Vec{};
-            const bool ready = ped && held && d.x * d.x + d.y * d.y <= kReach * kReach;
+            const bool ready = set && held && d.x * d.x + d.y * d.y <= kReach * kReach;
             g_ready.store(ready, std::memory_order_relaxed);
             g_level.store(ped && held ? g_aim.level : 0, std::memory_order_relaxed);
             if (ready && strike)
@@ -871,12 +874,12 @@ namespace vcs::executions
 
     bool playing() { return g_playing.load(std::memory_order_relaxed); }
 
-    bool filterPad(uint16_t &buttons, uint16_t attack, uint16_t target, uint16_t kept)
+    bool filterPad(uint16_t &buttons, uint16_t attack, bool aiming, uint16_t kept)
     {
         static std::atomic<bool> taken{false}, down{false};
         if (!g_on.load(std::memory_order_relaxed))
             return false;
-        g_held.store((buttons & target) != 0, std::memory_order_relaxed);
+        g_held.store(aiming, std::memory_order_relaxed);
         const bool pressed = (buttons & attack) != 0, fresh = pressed && !down.exchange(pressed, std::memory_order_relaxed);
         down.store(pressed, std::memory_order_relaxed);
         if (fresh && g_held.load(std::memory_order_relaxed) && g_ready.load(std::memory_order_relaxed) && !playing())

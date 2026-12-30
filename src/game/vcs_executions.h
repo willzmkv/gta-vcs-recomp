@@ -21,7 +21,7 @@ namespace vcs::executions
 
     // The pad's report (any thread): the attack button taken for a strike, and nothing pressed while one plays. `true`: the
     // sticks are to rest too.
-    bool filterPad(uint16_t &buttons, uint16_t attack, uint16_t target, uint16_t kept);
+    bool filterPad(uint16_t &buttons, uint16_t attack, bool aiming, uint16_t kept);
     bool playing(); // any thread
 
     struct Shot
