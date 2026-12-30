@@ -263,8 +263,11 @@ namespace vcs::crouch
                     const float off = std::remainder(to - m.heading, 2 * kPi), turn = 9.0f * dt;
                     m.heading = std::remainder(m.heading + std::clamp(off, -turn, turn), 2 * kPi);
                 }
-                wrf(ram, ped + kHeading, m.heading);
-                wrf(ram, ped + kHeadingWanted, m.heading);
+                if (!m.aiming) // else the game turns him to the one he is locked on to
+                {
+                    wrf(ram, ped + kHeading, m.heading);
+                    wrf(ram, ped + kHeadingWanted, m.heading);
+                }
                 if (m.walk != 0)
                 {
                     if (!walked)
