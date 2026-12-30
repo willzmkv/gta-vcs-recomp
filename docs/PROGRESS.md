@@ -1420,14 +1420,14 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_RADAR_EXACT=0` | the radar's map and blips at whole pixels of 640x448, as the PS2 (default: sixteenths; game-internals.md, the radar) |
 | `VCS_TRACE_RADAR=n` | log n of the radar's map tiles and blips: the whole pixels Im2D was given and the game's floats (`tools/radar_check.py`) |
 | `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; with it on, the destination is taken off on arrival; the command says the ways as last worked out (closed: metres on alleys and yards) |
-| `VCS_GORE=0\|1`, `gore` | Dismemberment (game-internals.md 12k): off (default), on; `gore hit <ped> <weapon> <piece> <direction>` deals a deadly hit, `gore where <ped>` says where its parts lie (`tools/gore_check.py`) |
+| `VCS_GORE=0\|1`, `gore` | Dismemberment (game-internals.md 12k): off, on (default); `gore hit <ped> <weapon> <piece> <direction>` deals a deadly hit, `gore where <ped>` says where its parts lie (`tools/gore_check.py`) |
 | `VCS_PED_KEEP=0` | peds out of view past 20 m are deleted at once, as on the PS2, with the population distance raised too (game-internals.md 9h) |
 | `VCS_CLOSE_SHOT=0` | With a gun and nobody locked on to, close to somebody the player's attack is the game's blow that never comes, instead of a shot (game-internals.md 12h) |
 | `VCS_AIM_HEALTH=0\|1` | The health arrow over whoever free aim points at (game-internals.md 12o): on (default), off |
 | `VCS_CROUCH=0\|1` | Crouching with L3 (game-internals.md 12m): on (default), off = the PS2's |
 | `VCS_CROUCH_CAMERA=0` | The camera stays at the standing height while the player crouches (game-internals.md 12m) |
 | `VCS_CROUCH_LOG=FILE` | a CSV line for every frame the player is shown: crouched, state, walk, roll, hips, feet, how near the legs come, how far the waist is wrung, the back's length, how straight the weapon's arm is, the hand's axes' rise, animations (`tools/crouch_check.py`) |
-| `VCS_EXECUTIONS=0\|1`, `VCS_EXECUTIONS_DIR=<dir>`, `execute` | Executions (game-internals.md 12l): off (default), on; the folder looked through for the mod's `manhunt/` and `manhunt2/` instead of `modloader/`; `execute <ped> <weapon, 0: in hand> <level 1-3>` starts one, `execute` alone says how many started, playing, ready, level (`tools/exec_check.py`) |
+| `VCS_EXECUTIONS=0\|1`, `VCS_EXECUTIONS_DIR=<dir>`, `execute` | Executions (game-internals.md 12l): off, on (default); the folder looked through for the mod's `manhunt/` and `manhunt2/` instead of `modloader/`; `execute <ped> <weapon, 0: in hand> <level 1-3>` starts one, `execute` alone says how many started, playing, ready, level (`tools/exec_check.py`) |
 | `VCS_MENU_MOUSE=0` | the game's pause menu without the mouse (Enter / Escape as Cross / Triangle stay; game/vcs_frontend.h) |
 | `VCS_PROMPTS=0..4` | Enhancements > Button prompts for this run: 0 Original, 1 Automatic, 2 PlayStation, 3 Xbox, 4 Keyboard & mouse (the menu shows it read-only) |
 | `VCS_PROMPTS_HOOKS=0` | none of the button prompts' hooks (the setting then does nothing; game/vcs_prompts.h) |

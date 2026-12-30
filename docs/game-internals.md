@@ -4617,7 +4617,7 @@ measured with `tools/melee_check.py`.
 
 ### 12k. Dismemberment: what the game kept, and Enhancements > Combat > Dismemberment (2026-12-29)
 
-`src/game/vcs_gore.cpp` (`VCS_GORE`, off by default), `tools/gore_check.py`. Read from the recompiled code and checked in the
+`src/game/vcs_gore.cpp` (`VCS_GORE`, on by default), `tools/gore_check.py`. Read from the recompiled code and checked in the
 running game.
 
 - **The game still has GTA III's dismemberment, switched on**: the flag `0x489F80` (nastyGame) is 1 (set by `FUN_0021C980`).
@@ -4643,7 +4643,7 @@ running game.
 
 ### 12l. Playing San Andreas animations on the game's peds: Enhancements > Combat > Executions (2026-12-29)
 
-`src/game/vcs_executions.cpp` (`VCS_EXECUTIONS`, off by default), `tools/exec_check.py`. Checked in the running game.
+`src/game/vcs_executions.cpp` (`VCS_EXECUTIONS`, on by default), `tools/exec_check.py`. Checked in the running game.
 
 - **The skeleton is San Andreas's**: 25 bones with its numbers and parents (0 > 1 > 2 > 3 > 4 > 5 > 6; 4 > 31-35 and 21-25; 2 > 41-43 and 51-53;
   two 255 without a number at the feet; no 7, 8, 26, 36, 44, 54). Vic's idle against `idle_stance` of San Andreas's ped.ifp: most bones within 15

@@ -727,6 +727,8 @@ namespace screens
     void frame(App &app)
     {
         shell.app = &app;
+        if (app.settings.awaitExecutions)
+            ui::wakeAt(ui::state.wall + 1.6); // nothing else says that a download has ended
         const platform::Input &in = platform::input;
         const Rect window{0, 0, float(platform::window.width), float(platform::window.height)};
         // the launcher's own setting decides, both ways (Windows' "Animate controls and elements inside windows" is

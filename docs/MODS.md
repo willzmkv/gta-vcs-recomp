@@ -303,10 +303,12 @@ existing Exposure). The frame's structure (game-internals.md 6a / 6g) has a poin
 Its dismemberment is Enhancements > Combat > **Dismemberment** (`src/game/vcs_gore.cpp`), written anew from the game's own leftovers of
 GTA III's; what was taken over and what was left out: DECISIONS.md, 2026-12-29. None of its files are used.
 
-Its executions are Enhancements > Combat > **Executions** (`src/game/vcs_executions.cpp`), off by default. The code is ours; the
-animations, timings, cameras and sounds are the mod's, read while the game runs: put the mod's folder in `modloader/` (what counts
+Its executions are Enhancements > Combat > **Executions** (`src/game/vcs_executions.cpp`). Both are on by default. The code is ours; the
+animations, timings, cameras and sounds are the mod's, read while the game runs. In the launcher, Mods > Executions >
+Download opens the mod's page on ModDB and, once the zip is in Downloads, installs it (`tools/ultra_violence.py`, only `manhunt/` and
+`manhunt2/`). By hand: put the mod's folder in `modloader/` (what counts
 is that `manhunt/` and `manhunt2/` are in it, up to three folders deep). Nothing of them is in this repository. Without them the
-option does nothing and says so.
+option does nothing, and says so when it is switched on in the menu.
 
 - From behind, close to somebody who has not noticed Vic, hold the target button and attack. Two seconds of aiming give the violent
   one, five the gruesome one (a menu sound tells each step). Without aiming it is an ordinary attack. People of a mission are left alone.

@@ -2162,3 +2162,10 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 
 - The user's report: the attack button near a ped sometimes did nothing. It is the game's own (game-internals.md 12h), in free aim as well, so it is
   fixed for everybody rather than made an option; `VCS_CLOSE_SHOT=0` brings the original back. Locked on, the game's blow stays.
+
+## 2026-12-30 - Dismemberment and executions on by default, and installed from the launcher
+
+- The user's decision, in both ports (here and in LCS). Dismemberment needs nothing. The executions stay silent without their mod: the message that it is
+  missing now only comes when the option is switched on in the menu, not at every start.
+- The mod is somebody else's work, so no package has it. The launcher's Mods page opens its page on ModDB and installs the zip once it is in Downloads,
+  as the LCS launcher does (`tools/ultra_violence.py`, the same tool). Only `manhunt/` and `manhunt2/` leave the zip.

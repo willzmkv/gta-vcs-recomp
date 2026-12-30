@@ -17,7 +17,7 @@
 //       [--theme light|dark]            the palette (dark when not given, whatever launcher.ini or Windows say)
 //       [--clock S]                     Home's moving scene S seconds in (its jets, clouds, windows...), plus the run's time
 //       [--step N]                      the old page numbers: 0-3 the setup steps, 4 Saves, 5 Settings, 6 Help
-//       [--action build --every S] [--iso X] [--wait S] [--pick-build-dir PATH]
+//       [--action build|executions --every S] [--iso X] [--wait S] [--pick-build-dir PATH]
 //   VCSLauncher.exe --stats             the window with a frame-time overlay (also Ctrl+Shift+F11)
 //   VCSLauncher.exe --after-update PID  (the Restart button after an update) wait for the old launcher to end, then
 //                                       the window
@@ -261,6 +261,8 @@ namespace
                 cfg.displayWindow = 0; // Borderless Fullscreen -> writes display.window=1
                 cfg.mouseCarSensitivity = 150;
                 cfg.mouseCarReturn = -1;
+                const bool violenceOn = cfg.enhanceExecutions == 1 && cfg.enhanceDismemberment == 1;
+                cfg.enhanceExecutions = cfg.enhanceDismemberment = 0;
                 const bool saved = cfg.saveIni(tmpIni);
                 GameConfig cfg2;
                 cfg2.loadIni(tmpIni);
@@ -273,6 +275,10 @@ namespace
                           iniContent.find("iso=D:\\Games\\VCS.iso") != std::string::npos &&
                           iniContent.find("custom.keep_me=42") != std::string::npos,
                       "GameConfig: vcs.ini load/save roundtrip preserves unknown keys");
+                check(violenceOn && cfg2.enhanceExecutions == 0 && cfg2.enhanceDismemberment == 0 &&
+                          iniContent.find("enhance.executions=0") != std::string::npos &&
+                          iniContent.find("enhance.dismemberment=0") != std::string::npos,
+                      "GameConfig: executions and dismemberment are on until switched off, and the game's ini says so");
                 GameConfig winDef;
                 check(winDef.displayWindow == 1, "GameConfig: default displayWindow is Windowed (1)");
 #ifdef _WIN32
@@ -362,6 +368,15 @@ namespace
                 scanCfg.scanMods(tmpDir, customBuild);
                 check(!scanCfg.modEnabledByKey(App::kPtBrModKey, true),
                       "GameConfig: PT-BR (VCS.rec) defaults off until chosen by user/launcher");
+                const size_t modsBefore = scanCfg.mods.size();
+                const fs::path sets = tmpDir / "modloader" / "Ultra Violence" / "manhunt";
+                fs::create_directories(sets, ec);
+                scanCfg.scanMods(tmpDir, customBuild);
+                const bool emptyFolder = scanCfg.executionsMod;
+                std::ofstream(sets / "executions.ini", std::ios::binary) << "[general]";
+                scanCfg.scanMods(tmpDir, customBuild);
+                check(!emptyFolder && scanCfg.executionsMod && scanCfg.mods.size() == modsBefore,
+                      "GameConfig: the executions' mod is found, outside the list of mods");
                 scanCfg.gameLanguage = 1;
                 scanCfg.modStates[App::kPtBrModKey] = 1;
                 scanCfg.scanMods(tmpDir, customBuild);
@@ -706,6 +721,11 @@ namespace
                     startedAction = true; // as if the folder dialog had answered
                     app.startBuildDirCheck(pathFrom(shots->pickBuildDir));
                 }
+                if (shots->action == "executions" && !startedAction && app.doctorDone && !app.doctorCached)
+                {
+                    startedAction = true;
+                    app.enableExecutions(); // what Mods > Executions > Download does; the picture waits for the mod
+                }
                 if (shots->action == "build" && !startedAction && app.doctorDone && !app.doctorCached)
                 {
                     startedAction = true;
@@ -728,7 +748,7 @@ namespace
                     continue;
                 }
                 const bool settled = app.doctorDone && !app.doctorRunning && now >= shots->wait && (shots->then.empty() || switched);
-                const bool actionDone = shots->action.empty() ? settled : startedAction && !app.busy() && settled;
+                const bool actionDone = shots->action.empty() ? settled : startedAction && !app.busy() && !app.settings.awaitExecutions && settled;
                 const bool periodic = shots->every > 0 && now - lastShot >= shots->every;
                 if (shots->frames == 0 && (periodic || actionDone))
                 {

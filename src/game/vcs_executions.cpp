@@ -188,6 +188,7 @@ namespace vcs::executions
         };
         std::unique_ptr<Set> g_sets[2];
         bool g_looked = false;
+        std::atomic<bool> g_missing{false}; // looked, and there is no mod
 
         std::unique_ptr<Set> readSet(const fs::path &folder, const std::string &name)
         {
@@ -230,8 +231,7 @@ namespace vcs::executions
                     g_sets[1] = readSet(it->path(), "mh2exec");
             }
             std::fprintf(stderr, "[executions] Manhunt: %s, Manhunt 2: %s\n", g_sets[0] ? "found" : "missing", g_sets[1] ? "found" : "missing");
-            if (!g_sets[0] && !g_sets[1])
-                vcs::trainer::notify("Executions: the mod SA Ultra Violence is not in modloader/");
+            g_missing.store(!g_sets[0] && !g_sets[1], std::memory_order_relaxed);
         }
 
         // 16-bit mono, as all of the mod's are
@@ -480,7 +480,7 @@ namespace vcs::executions
         std::minstd_rand g_random{20031119u};
         Shot g_shot;
 
-        std::atomic<bool> g_on{false}, g_playing{false}, g_ready{false}, g_strike{false}, g_held{false};
+        std::atomic<bool> g_on{true}, g_playing{false}, g_ready{false}, g_strike{false}, g_held{false};
         std::atomic<int> g_count{0}, g_level{0};
         struct Ask
         {
@@ -940,11 +940,15 @@ namespace vcs::executions
         s.label = "Executions";
         s.help = "Aim at somebody from behind who has not noticed you, with a blade, a club or a gun, and attack: one of Manhunt's "
                  "executions. The longer you aim, the crueller: two seconds, five seconds. Without aiming, an ordinary attack. "
-                 "Needs the San Andreas mod SA Ultra Violence in modloader/.";
+                 "Needs the San Andreas mod SA Ultra Violence: the launcher's Mods page installs it.";
         s.type = settings::Type::Toggle;
-        s.defaultValue = 0;
+        s.defaultValue = 1;
         s.env = "VCS_EXECUTIONS";
-        s.onChange = [](int v) { g_on.store(v != 0, std::memory_order_relaxed); };
+        s.onChange = [](int v) {
+            g_on.store(v != 0, std::memory_order_relaxed);
+            if (v && g_missing.load(std::memory_order_relaxed)) // switched on in the menu; not at every start
+                vcs::trainer::notify("Executions: the mod SA Ultra Violence is not in modloader/");
+        };
         settings::add(s);
     }
 

@@ -105,6 +105,9 @@ namespace launcher
         int subtitleColour = 0;
         int subtitleNames = 0;
         int enhanceDrivebyRate = 0;     // 0 = Original PS2, 1 = Normal weapon rate
+        int enhanceExecutions = 1;      // from behind, with the player's own copy of the Ultra Violence mod; nothing without it
+        int enhanceDismemberment = 1;   // heads and limbs come off; needs no mod
+        bool executionsMod = false;     // the Ultra Violence mod is there (scanMods): not in `mods`, it has its own row
 
         // Gamepad & Controls
         int padPreset = 1;              // 0 = Custom, 1 = Original PS2, 2 = Modern GTA IV/V

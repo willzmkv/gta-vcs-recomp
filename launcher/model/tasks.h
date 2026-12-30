@@ -56,6 +56,7 @@ namespace launcher
         std::string theme = "system";         // system (Windows' app mode), light, dark
         std::string language = "pt";          // "pt" (Português do Brasil) or "en" (English)
         bool languageChosen = false;          // true once the user selected a language on first launch
+        bool awaitExecutions = false;         // the Ultra Violence mod's page was opened: its zip is looked for in Downloads
         bool autoPresetDone = false;          // the first install's graphics preset was chosen from the hardware (hardware.h)
     };
 
@@ -155,6 +156,10 @@ namespace launcher
         void saveGameConfig();
         void applyFirstInstallPreset(); // once: the graphics preset from the PC's hardware (hardware.h)
         void refreshMods();
+        // the executions' mod (tools/ultra_violence.py), which the player downloads: turned on, its page opens unless the
+        // zip is already in Downloads, and it is installed once it is there
+        void enableExecutions();
+        bool installingExecutions() const { return m_modInstall != nullptr; }
         std::filesystem::path assetsFolder() const;
         bool addToSteam(std::string &messageOut);
 
@@ -174,6 +179,12 @@ namespace launcher
         void runTool(const std::string &kind, const std::string &title, const std::vector<std::string> &args);
         void handleLine(Task &t, const std::string &line);
         void finishTask(Task &t);
+        std::filesystem::path findExecutionsZip() const;
+        void updateExecutions();
+        std::unique_ptr<Process> m_modInstall;
+        std::filesystem::path m_modZip, m_badZip; // being installed; refused, not tried again
+        std::filesystem::file_time_type m_badZipTime{};
+        double m_nextLook = 0;
         void loadSettings();
         void loadFolder(); // root's scripts, version, settings, disc, the doctor - once root holds the files
         bool writeIsoToIni(const std::filesystem::path &path);

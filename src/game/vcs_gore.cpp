@@ -49,7 +49,7 @@ namespace vcs::gore
         constexpr uint32_t kPedSize = 0xD20u;
         constexpr int kHead = 2, kArmL = 3, kArmR = 4, kLegL = 7, kLegR = 8;
 
-        std::atomic<bool> g_on{false};
+        std::atomic<bool> g_on{true};
         std::atomic<int> g_draws{0};
         Fn g_inflict = nullptr, g_remove = nullptr, g_preRender = nullptr, g_entityRender = nullptr;
         std::minstd_rand g_random{20061031u}; // the game's own random numbers stay as they are without this
@@ -478,7 +478,7 @@ namespace vcs::gore
         s.help = "Heads and limbs come off people killed by a shot there, a blade or an explosion, and lie where they fall. Off: "
                  "as in the original game, where only heads vanish.";
         s.type = settings::Type::Toggle;
-        s.defaultValue = 0;
+        s.defaultValue = 1;
         s.env = "VCS_GORE";
         s.onChange = [](int v) { g_on.store(v != 0, std::memory_order_relaxed); };
         settings::add(s);

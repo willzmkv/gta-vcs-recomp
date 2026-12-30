@@ -171,6 +171,8 @@ namespace launcher
             else if (key == "enhance.subtitle_colour") subtitleColour = std::clamp(parseInt(val, subtitleColour), 0, 1);
             else if (key == "enhance.subtitle_names") subtitleNames = std::clamp(parseInt(val, subtitleNames), 0, 1);
             else if (key == "enhance.driveby_rate") enhanceDrivebyRate = std::clamp(parseInt(val, enhanceDrivebyRate), 0, 1);
+            else if (key == "enhance.executions") enhanceExecutions = std::clamp(parseInt(val, enhanceExecutions), 0, 1);
+            else if (key == "enhance.dismemberment") enhanceDismemberment = std::clamp(parseInt(val, enhanceDismemberment), 0, 1);
             else if (key == "pad.preset") padPreset = std::clamp(parseInt(val, padPreset), 0, 2);
             else if (key == "pad.trigger_drive") padTriggerDrive = std::clamp(parseInt(val, padTriggerDrive), 0, 1);
             else if (key == "pad.trigger_shoot") padTriggerShoot = std::clamp(parseInt(val, padTriggerShoot), 0, 1);
@@ -257,6 +259,8 @@ namespace launcher
             {"enhance.subtitle_colour", std::to_string(subtitleColour)},
             {"enhance.subtitle_names", std::to_string(subtitleNames)},
             {"enhance.driveby_rate", std::to_string(enhanceDrivebyRate)},
+            {"enhance.executions", std::to_string(enhanceExecutions)},
+            {"enhance.dismemberment", std::to_string(enhanceDismemberment)},
             {"pad.preset", std::to_string(padPreset)},
             {"pad.trigger_drive", std::to_string(padTriggerDrive)},
             {"pad.trigger_shoot", std::to_string(padTriggerShoot)},
@@ -703,9 +707,28 @@ namespace launcher
         return dir;
     }
 
+    namespace
+    {
+        // as the game looks for it (src/game/vcs_executions.cpp): manhunt/ or manhunt2/ with an executions.ini
+        bool hasExecutions(const fs::path &modDir)
+        {
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(modDir, ec), end; it != end && !ec; it.increment(ec))
+            {
+                if (it.depth() > 4)
+                    it.disable_recursion_pending();
+                const std::string dir = toLowerAscii(pathText(it->path().parent_path().filename()));
+                if ((dir == "manhunt" || dir == "manhunt2") && pathText(it->path().filename()) == "executions.ini")
+                    return true;
+            }
+            return false;
+        }
+    }
+
     void GameConfig::scanMods(const fs::path &rootDir, const fs::path &buildDir)
     {
         mods.clear();
+        executionsMod = false;
         const fs::path dir = modloaderDir(rootDir, buildDir);
         std::error_code ec;
         if (!fs::is_directory(dir, ec))
@@ -743,6 +766,11 @@ namespace launcher
             const std::string name = pathText(it->path().filename());
             if (name.empty() || name[0] == '.')
                 continue;
+            if (hasExecutions(it->path()))
+            {
+                executionsMod = true;
+                continue;
+            }
             ModEntry entry = classifyModFolder(it->path());
             if (auto pit = priorities.find(toLowerAscii(name)); pit != priorities.end())
                 entry.priority = pit->second;
