@@ -75,6 +75,16 @@ namespace screens
             float streamDeltaMb = 0.0f;
         };
 
+        // while the game runs it owns vcs.ini: the option rows wait (ui::State::settingsLocked), and the page says so
+        void describeLocked(const App &app, VcOptionInspector &inspector)
+        {
+            if (!app.gameRunning)
+                return;
+            inspector.desc = tr("O jogo está aberto: mude as opções no menu dele. Elas voltam para cá quando ele fechar.",
+                                "The game is running: change the options in its own menu. They come back here when it closes.");
+            inspector.badge = tr("JOGO ABERTO", "GAME RUNNING");
+        }
+
         // Dedicated lower Vice City Performance Inspector & Centered GPU / CPU / STREAMING Panel.
         // Occupies the lower rectangular area below the options table.
         void drawVcInspectorPanel(Rect panelR, const VcOptionInspector &info,
@@ -275,6 +285,7 @@ namespace screens
             0,
             float(activeTotal) * 0.8f,
         };
+        describeLocked(app, inspector);
 
         const ui::Id scrollId = ui::id("#vc-mods-scroll", shell.modsSubTab);
         ui::beginScroll(scrollId, tableR);
@@ -349,7 +360,7 @@ namespace screens
                                      busy    ? tr("Instalando", "Installing")
                                      : waits ? tr("Aguardando o download", "Waiting for the download")
                                              : tr("< Baixar >", "< Download >"),
-                                     0, &hov) &&
+                                     0, &hov, !app.gameRunning) &&
                      !busy)
                 app.enableExecutions();
             if (hov)
@@ -545,6 +556,7 @@ namespace screens
             0,
             0.0f,
         };
+        describeLocked(app, inspector);
 
         if (shell.controlsSubTab >= 0 && shell.controlsSubTab <= 5)
         {
@@ -566,7 +578,7 @@ namespace screens
                 // Pill 1: Clássico PS2
                 const Rect p1R{bannerR.x + px(180), pillY, pillW, pillH};
                 const bool p1Active = (cfg.padPreset == 1);
-                const ui::Interaction inP1 = ui::interact(ui::id("#ctrl-preset-ps2"), p1R, true);
+                const ui::Interaction inP1 = ui::interact(ui::id("#ctrl-preset-ps2"), p1R, true, !app.gameRunning);
                 const Color p1Bg = p1Active ? rgb(0xFE7FB4) : core::mix(rgb(0xF4FCFD), rgb(0xDEF2F6), inP1.w->hover);
                 const Color p1Txt = p1Active ? rgb(0xFFFFFF) : rgb(0x00586E);
                 rectEx(p1R, p1Bg, p1Bg, px(1.5f), p1Active ? rgb(0xC91E63) : rgb(0x006A82, 80), px(1.2f));
@@ -582,7 +594,7 @@ namespace screens
                 // Pill 2: Moderno GTA IV / V
                 const Rect p2R{p1R.right() + px(10), pillY, pillW, pillH};
                 const bool p2Active = (cfg.padPreset == 2);
-                const ui::Interaction inP2 = ui::interact(ui::id("#ctrl-preset-modern"), p2R, true);
+                const ui::Interaction inP2 = ui::interact(ui::id("#ctrl-preset-modern"), p2R, true, !app.gameRunning);
                 const Color p2Bg = p2Active ? rgb(0xFE7FB4) : core::mix(rgb(0xF4FCFD), rgb(0xDEF2F6), inP2.w->hover);
                 const Color p2Txt = p2Active ? rgb(0xFFFFFF) : rgb(0x00586E);
                 rectEx(p2R, p2Bg, p2Bg, px(1.5f), p2Active ? rgb(0xC91E63) : rgb(0x006A82, 80), px(1.2f));
@@ -1511,7 +1523,7 @@ namespace screens
                 bool hov = false;
                 if (ui::vcActionRow("#ctrl-restore-defaults", {tableR.x, y, tableR.w, rowH}, rowIdx++,
                                     tr("Restaurar Padrões de Controle", "Restore Control Defaults"),
-                                    tr("< Restaurar Padrões >", "< Restore Defaults >"), 0, &hov))
+                                    tr("< Restaurar Padrões >", "< Restore Defaults >"), 0, &hov, !app.gameRunning))
                 {
                     cfg.applyPadPreset(1);
                     cfg.padDeadzone = 12;
@@ -1589,6 +1601,7 @@ namespace screens
             0,
             0.0f,
         };
+        describeLocked(app, inspector);
 
         const ui::Id scrollId = ui::id("#vc-config-scroll", shell.configSubTab);
         ui::beginScroll(scrollId, tableR);
@@ -1934,7 +1947,7 @@ namespace screens
                 bool hov = false;
                 if (ui::vcActionRow("#vc-gfx-reset", {tableR.x, y, tableR.w, rowH}, rowIdx++,
                                     tr("Restaurar padrões", "Restore Defaults"),
-                                    tr("< Restaurar >", "< Restore >"), 0, &hov))
+                                    tr("< Restaurar >", "< Restore >"), 0, &hov, !app.gameRunning))
                 {
                     cfg.applyPreset(launcher::GraphicsPreset::Medium);
 #ifdef _WIN32

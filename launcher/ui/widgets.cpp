@@ -688,6 +688,7 @@ namespace ui
     bool vcCycleRow(std::string_view idLabel, Rect r, int rowIndex, std::string_view title,
                     const std::vector<std::string> &options, int &selected, bool *hoveredOut, bool enabled)
     {
+        enabled = enabled && !state.settingsLocked;
         pushId(idLabel);
         const Interaction rowIn = interact(id("#row"), r, false, enabled);
         const float rightAreaW = std::min(px(280), r.w * 0.46f);
@@ -746,6 +747,7 @@ namespace ui
     bool vcSliderRow(std::string_view idLabel, Rect r, int rowIndex, std::string_view title, int &value, int minVal,
                      int maxVal, int step, std::string_view suffix, bool *hoveredOut, bool enabled)
     {
+        enabled = enabled && !state.settingsLocked;
         pushId(idLabel);
         const Interaction rowIn = interact(id("#row"), r, false, enabled);
 
@@ -846,6 +848,7 @@ namespace ui
                   int &sliderValue, int minVal, int maxVal, int step, std::string_view suffix,
                   bool *hoveredOut, bool enabled)
     {
+        enabled = enabled && !state.settingsLocked;
         pushId(idLabel);
         const Interaction rowIn = interact(id("#row"), r, false, enabled);
 

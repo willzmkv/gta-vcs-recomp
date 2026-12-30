@@ -518,6 +518,7 @@ namespace launcher
             gameEnded = true;
             gameEnd = now;
             game.reset();
+            refreshMods(); // the options changed in the game's own menu
         }
         updateExecutions();
     }

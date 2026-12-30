@@ -767,6 +767,8 @@ namespace screens
             shell.minimizedForGame = false;
         }
         g_wasPlaying = app.gameRunning;
+        // the game reads vcs.ini once, at its start, and its menu saves the whole file: a change made here meanwhile is lost
+        ui::state.settingsLocked = app.gameRunning;
         if (app.canUpdate() && !g_checkedUpdates && app.settings.checkUpdates && app.doctorDone && !app.doctorCached &&
             !app.busy())
         {

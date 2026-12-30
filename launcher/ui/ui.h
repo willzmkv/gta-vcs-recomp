@@ -61,6 +61,7 @@ namespace ui
         int layer = 0;            // the layer widgets are being drawn in
         int topLayer = 0, topLayerNext = 0; // the highest layer that wants input
         int disabled = 0;         // > 0: drawn without input (a group fading out)
+        bool settingsLocked = false; // the option rows (vcCycleRow, vcSliderRow, vcModRow) wait: the game is running
 
         bool animating = false;
         bool relayout = false;    // [vcs][sa] screen requested an extra layout pass before presenting
