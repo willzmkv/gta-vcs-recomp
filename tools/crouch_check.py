@@ -127,6 +127,8 @@ def moves(job):
         off = max(abs(r["heading_off"]) for r in part("aimwalk") if r["ms"] > marks["aimwalk"] + 200)
         if free and off > 0.35:
             bad.append("aiming, he walks %.2f rad off the camera" % off)
+        if weapon in (19, 20) and max(r["reach"] for r in settled if r["state"] in (16, 22)) > 0.97:
+            bad.append("the pistol on a straight arm")
         aimed = [r["arm_ahead"] for r in part("aim") if r["ms"] > marks["aim"] + 500 and r["state"] == 22]
         if aimed and min(aimed) < 0.5:
             bad.append("the weapon does not point ahead (%.2f)" % min(aimed))

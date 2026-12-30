@@ -486,9 +486,12 @@ namespace vcs::crouch
             }
             const float base = m[std::max(0, s.index(1)) * 16 + 14];
             move.breath = std::sin(static_cast<float>(rd32(ram, kTimeMs) % 3200u) * (2 * kPi / 3200.0f));
+            const bool pistol = move.ducking && move.aimed && move.pistol;
+            if (pistol && move.roll) // before the roll goes over it, else the arms are straight for a moment as he comes up
+                bendArms(at.axes, m, s);
             if (move.moving() || (move.ducking && !move.aimed))
                 writeMotion(move, at.axes, at.origin, m, s);
-            if (move.ducking && move.aimed && move.pistol && !move.roll)
+            if (pistol && !move.roll)
                 bendArms(at.axes, m, s);
             if (known && move.fade > 0)
             {
@@ -538,7 +541,7 @@ namespace vcs::crouch
                 return;
             static std::ofstream out(path);
             if (!out.tellp())
-                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,legs,wring,back,animations\n";
+                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,legs,wring,back,reach,animations\n";
             const auto bone = [&](int tag) { return m + std::max(0, s.index(static_cast<uint8_t>(tag))) * 16; };
             const Place at = placeOf(ram, ped);
             const float ground = at.origin.z - 1.0f;
@@ -547,12 +550,13 @@ namespace vcs::crouch
             const auto turn = [&](int tag) { const Vec side = at.axes.in(basisAt(bone(tag)).at); return std::atan2(side.y, -side.x); };
             const float legs = legsApart({place(41), place(42), place(43), place(54)}, {place(51), place(52), place(53), place(55)});
             const float wring = std::max(std::fabs(std::remainder(turn(2) - turn(1), 2 * kPi)), std::fabs(std::remainder(turn(3) - turn(2), 2 * kPi)));
+            const float reach = length(place(24) - place(22)) / std::max(0.1f, length(place(23) - place(22)) + length(place(24) - place(23)));
             const float back = length(place(2) - place(1)) + length(place(3) - place(2)) + length(place(4) - place(3));
             out << rd32(ram, kTimeMs) << ',' << ducking(ram, ped) << ',' << rd32(ram, ped + kState) << ',' << g_move.walk << ',' << g_move.roll << ','
                 << rd32(ram, weaponOf(ram, ped) + 0xCu) << ',' << base - ground << ',' << bone(1)[14] - ground << ','
                 << std::min({bone(43)[14], bone(53)[14], bone(54)[14], bone(55)[14]}) - ground << ','
                 << length({bone(1)[0], bone(1)[1], bone(1)[2]}) << ',' << dot(arm, at.axes.up) << ','
-                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',' << legs << ',' << wring << ',' << back << ',';
+                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',' << legs << ',' << wring << ',' << back << ',' << reach << ',';
             animations(ram, ped, [&](uint32_t a, uint32_t id) { out << std::hex << id << std::dec << ':' << rdf(ram, a + 0x10u) << ':' << rdf(ram, a + 0x24u) << ' '; });
             out << '\n' << std::flush;
         }
