@@ -346,7 +346,7 @@ def run_pages(out, port, results):
         go("settings:Keyboard")
         w, h = 1280, 720
         unit = min(w / 1920, h / 1080)
-        g.cmd("gmenu mouse %d %d" % ((w - 1920 * unit) / 2 + 644 * unit, (h - 1080 * unit) / 2 + 303 * unit))  # its first key
+        g.cmd("gmenu mouse %d %d" % ((w - 1920 * unit) / 2 + 644 * unit, (h - 1080 * unit) / 2 + 543 * unit))  # Move forward, below the presets
         time.sleep(0.3)
         press("mouseleft", 0.6)
         check("the click that starts it is not the key", value("keys.move_up") == 87)
