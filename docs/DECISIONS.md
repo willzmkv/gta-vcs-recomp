@@ -2124,3 +2124,11 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - One hand carries pistols and small weapons, both carry long guns. Aiming keeps the game's arms, but a pistol's are bent (the user: too stretched).
 - `tools/crouch_check.py` fails when a leg comes within 0.15 m of the other, the waist is wrung or the back changes length. How it looks is judged
   from `tools/crouch_shots.py`, every weapon from eight sides, and by the user.
+
+## 2026-12-30 - The health of whoever free aim points at, as San Andreas shows it
+
+- The user asked for San Andreas's arrow, not the Liberty City Stories port's. Sizes, colours and times are San Andreas's (game-internals.md
+  12o); the code is ours. San Andreas turns it upside down for one gang only, which does not exist here.
+- `enhance.aim_health`, on by default like the other parts of free aim, which is itself an enhancement. The PS2's lock-on triangles stay.
+- More bounded guest calls under `CheckpointDefer` (`ped::Caller`): the line test, the render states and the three immediate-mode calls.
+- `tools/aim_health_check.py` checks who gets the arrow and when; how it looks is judged from its pictures.

@@ -5,6 +5,7 @@
 #include "game/vcs_guest.h"
 #include "game/vcs_hook.h"
 #include "game/vcs_overlaysync.h"
+#include "game/vcs_ped_bones.h"
 #include "game/vcs_rwcheck.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -103,6 +104,17 @@ namespace vcs::aim
         // of his heading
         constexpr float kFootPitchDown = -0.3490659f, kFootPitchUp = 0.6981317f, kFootYawLimit = 1.9198622f;
         constexpr uint32_t kWeaponInfo = 0x00712770u; // *(*(this) + 4) + type * 0x70: the weapon's info, +8 its range
+
+        constexpr uint32_t kRainStreaks = 0x003E52C8u; // CWeather::RenderRainStreaks, of the effects drawn after the world (FUN_0021EFB8)
+        constexpr uint32_t kRenderStateSet = 0x00175198u, kIm3DTransform = 0x002FBFA8u, kIm3DRenderIndexed = 0x002FC2E8u, kIm3DEnd = 0x002FC1F0u;
+        constexpr uint32_t kWideScreenOn = 0x006F4D14u; // the bars of a cutscene
+        constexpr uint32_t kWorldLine = 0x001908C0u;    // CWorld::ProcessLineOfSight
+        constexpr uint32_t kTimeMs = 0x004CD104u, kPedMaxHealth = 0x828u;
+        constexpr uint32_t kArrow = 0x00063000u; // guest scratch: three Im3D vertices of 0x18, their order; +0x80 a line test's colpoint
+        std::atomic<bool> g_arrowOn{true};
+        std::atomic<uint32_t> g_arrows{0};       // drawn so far
+        uint32_t g_arrowPed = 0, g_arrowUntil = 0; // game thread: whose health is shown, the last ms of it
+        PS2Runtime::RecompiledFunction g_origRainStreaks = nullptr;
 
         PS2Runtime::RecompiledFunction g_origGame = nullptr, g_origCamera = nullptr, g_origShotLine = nullptr,
                                        g_origMovesAiming = nullptr;
@@ -359,7 +371,8 @@ namespace vcs::aim
         }
 
         // Find the nearest live, on-foot ped intersected by the free-aim reticle ray in front of `player`.
-        uint32_t findAimedPed(const uint8_t *rdram, uint32_t player, const vcs_guest::ExtendedLayout &layout)
+        uint32_t findAimedPed(const uint8_t *rdram, uint32_t player, const vcs_guest::ExtendedLayout &layout,
+                              float range = kAimReactRange, float *line = nullptr) // line: 6 floats, the ray from beside the player to the ped
         {
             if (!vcs_guest::inRam(player, kPedStride, layout))
                 return 0u;
@@ -415,7 +428,7 @@ namespace vcs::aim
             }
 
             uint32_t best = 0u;
-            float bestT = tMin + kAimReactRange;
+            float bestT = tMin + range;
             for (uint32_t i = 0; i < size; ++i)
             {
                 uint8_t slotFlag = 0x80u;
@@ -454,6 +467,11 @@ namespace vcs::aim
                     continue;
                 best = cand;
                 bestT = t;
+            }
+            for (uint32_t i = 0; best && line && i < 3u; ++i)
+            {
+                line[i] = origin[i] + dir[i] * tMin;
+                line[i + 3u] = origin[i] + dir[i] * bestT;
             }
             return best;
         }
@@ -538,9 +556,95 @@ namespace vcs::aim
             return true;
         }
 
+        bool inPedPool(uint32_t ped)
+        {
+            const uint32_t pool = rd32(kPedPoolPtr), at = ped - rd32(pool), i = at / kPedStride;
+            return pool && at % kPedStride == 0 && i < rd32(pool + 8) && !(g_rdram[(rd32(pool + 4) + i) & kRamMask] & 0x80u);
+        }
+
+        // The health of whoever free aim points at, as San Andreas shows it with the mouse (game-internals.md 12o): a triangle
+        // in the world over the ped, from green to red, black when dead, for a second after the aim has left them.
+        // Nobody is aimed at through a building, a vehicle or an object. False: the thread is being unwound.
+        bool updateArrow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, bool aims)
+        {
+            const uint32_t player = rd32(kPlayerPed), now = rd32(kTimeMs);
+            if (!aims || !player || !g_arrowOn.load(std::memory_order_relaxed) || (g_arrowPed && !inPedPool(g_arrowPed)) ||
+                static_cast<int32_t>(now - g_arrowUntil) > 0)
+                g_arrowPed = 0;
+            if (!aims || !player || !g_arrowOn.load(std::memory_order_relaxed))
+                return true;
+            float line[6];
+            const uint32_t ped = findAimedPed(rdram, player, vcs::rwcheck::activeGuestLayout(), weaponRange(player), line);
+            if (!ped)
+                return true;
+            ped::Caller call(rdram, ctx, runtime);
+            const uint32_t item = call.item(); // from, to, the entity hit; the point hit in the scratch
+            wrVec(item, line);
+            wrVec(item + 0x10u, line + 3);
+            wr32(item + 0x20u, 0u);
+            call(kWorldLine, [&](R5900Context *c) {
+                SET_GPR_U32(c, 4, item);
+                SET_GPR_U32(c, 5, item + 0x10u);
+                SET_GPR_U32(c, 6, kArrow + 0x80u);
+                SET_GPR_U32(c, 7, item + 0x20u);
+                SET_GPR_U32(c, 8, 1);  // buildings
+                SET_GPR_U32(c, 9, 1);  // vehicles
+                SET_GPR_U32(c, 10, 0); // peds
+                SET_GPR_U32(c, 11, 1); // objects
+                for (uint32_t a = 0; a < 0x30u; a += 4u)
+                    wr32(GPR_U32(c, 29) + a, 0u);
+            });
+            if (call.ok() && !(call.result & 0xFFu))
+                g_arrowPed = ped, g_arrowUntil = now + 1000u;
+            return call.ok();
+        }
+
+        // With the effects drawn after the world. (Drawn later in the frame, from CWeaponEffects::Render 0x318F38, it did not show.)
+        PS2_GUEST_CC void rainStreaks(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t who = g_arrowPed, player = rd32(kPlayerPed);
+            if (ctx->pc == kRainStreaks && who && player && !rd32(kWideScreenOn) && inPedPool(who))
+            {
+                using ped::Vec;
+                const auto vec = [](uint32_t at) { return Vec{rdf(at), rdf(at + 4), rdf(at + 8)}; };
+                const Vec at = vec(who + kPedPos), camera = vec(kTheCamera + 0x30u), right = vec(kTheCamera);
+                const float most = rdf(who + kPedMaxHealth), health = std::min(1.0f, rdf(who + kPedHealth) / std::max(1.0f, most));
+                const float far = std::clamp((ped::length(at - vec(player + kPedPos)) - 10.0f) * 0.02f, 0.0f, 1.0f), size = 0.175f + 0.825f * far;
+                const Vec base = at + Vec{0, 0, 1};
+                const uint32_t colour = health > 0 ? static_cast<uint32_t>((1 - health) * 255.0f) | static_cast<uint32_t>(health * 255.0f) << 8 : 0u;
+                const Vec corners[] = {base + Vec{0, 0, size}, base + right * size, base - right * size};
+                std::memset(rdram + kArrow, 0, 0x60);
+                for (uint32_t i = 0; i < 3; ++i)
+                {
+                    const Vec corner = corners[i] + ped::unit(camera - corners[i], {}); // a metre nearer: the head does not cut it
+                    const float xyz[3] = {corner.x, corner.y, corner.z};
+                    wrVec(kArrow + i * 0x18u, xyz);
+                    wr32(kArrow + i * 0x18u + 0x14u, colour | (i ? 0u : 0xFF000000u)); // solid at the tip, gone at the base
+                }
+                wr32(kArrow + 0x50u, 0x00010000u); // the corners' order, u16
+                wr32(kArrow + 0x54u, 0x00000002u);
+                ped::Caller call(rdram, ctx, runtime);
+                const auto state = [&](uint32_t which, uint32_t value) {
+                    return call(kRenderStateSet, [&](R5900Context *c) { SET_GPR_U32(c, 4, which); SET_GPR_U32(c, 5, value); });
+                };
+                // no texture; hidden by what is before it, hiding nothing; blended by its alpha
+                if (state(1, 0) && state(4, 1) && state(6, 0) && state(8, 5) && state(9, 6) && state(10, 1) &&
+                    call(kIm3DTransform, [](R5900Context *c) { SET_GPR_U32(c, 4, kArrow); SET_GPR_U32(c, 5, 3); SET_GPR_U32(c, 6, 0); SET_GPR_U32(c, 7, 0x18); }) && call.result)
+                {
+                    if (call(kIm3DRenderIndexed, [](R5900Context *c) { SET_GPR_U32(c, 4, 3); SET_GPR_U32(c, 5, kArrow + 0x50u); SET_GPR_U32(c, 6, 3); }) && call(kIm3DEnd, [](R5900Context *) {}))
+                        g_arrows.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!call.ok() || !state(10, 0) || !state(6, 1))
+                    return;
+            }
+            g_origRainStreaks(rdram, ctx, runtime);
+        }
+
         PS2_GUEST_CC void gameProcess(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             updateReticle();
+            if (!updateArrow(rdram, ctx, runtime, g_state == State::Active || g_state == State::Script))
+                return;
             if (g_state == State::Active || g_state == State::Script)
             {
                 if (!reactAimedPed(rdram, ctx, runtime))
@@ -651,12 +755,13 @@ namespace vcs::aim
         runtime.replaceFunction(kCameraProcess, &cameraProcess);
         runtime.replaceFunction(kShotLine, &shotLine);
         runtime.replaceFunction(kMovesAiming, &movesAiming);
-        // aimstate -> ok active=<0|1> shots=<u32> reacts=<u32> sees=<0|1> reactped=0x<hex> (tools/controls_check.py)
+        vcs_hook::replace(runtime, kRainStreaks, &rainStreaks, g_origRainStreaks, "aim");
+        // aimstate -> ok active=<0|1> shots=<u32> reacts=<u32> sees=<0|1> reactped=0x<hex> arrowped=0x<hex> arrows=<u32> (tools/controls_check.py)
         ps2control::addCommand("aimstate", [](const std::string &, ps2control::Reply reply) {
-            char text[128];
-            std::snprintf(text, sizeof(text), "ok active=%d shots=%u reacts=%u sees=%d reactped=0x%x",
+            char text[160];
+            std::snprintf(text, sizeof(text), "ok active=%d shots=%u reacts=%u sees=%d reactped=0x%x arrowped=0x%x arrows=%u",
                           g_active.load() ? 1 : 0, g_shots.load(), g_reacts.load(), g_reactSees.load(),
-                          g_reactPed.load());
+                          g_reactPed.load(), g_arrowPed, g_arrows.load());
             reply(text);
         });
     }
@@ -676,6 +781,18 @@ namespace vcs::aim
         s.env = "VCS_RETICLE";
         s.onChange = [](int v) { g_reticle.store(v, std::memory_order_relaxed); };
         settings::add(s);
+
+        settings::Spec arrow;
+        arrow.key = "enhance.aim_health";
+        arrow.page = "Enhancements";
+        arrow.section = "Combat";
+        arrow.label = "Health of whoever you aim at";
+        arrow.help = "In free aim, an arrow over the person under the reticle shows their health, from green to red, as in San Andreas.";
+        arrow.type = settings::Type::Toggle;
+        arrow.defaultValue = 1;
+        arrow.env = "VCS_AIM_HEALTH";
+        arrow.onChange = [](int v) { g_arrowOn.store(v != 0, std::memory_order_relaxed); };
+        settings::add(arrow);
     }
 
     bool gunInHand()

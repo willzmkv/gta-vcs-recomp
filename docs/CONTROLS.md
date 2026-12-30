@@ -88,6 +88,8 @@ game-internals.md 12c):
   rim instead of the game's circle with a dot (made narrower in the texture by the picture's widening, so it stays
   round in widescreen - the game stretches the circle sprite sideways) - the game's own texture (`sitem16`, game-internals.md 12c) rewritten
   in memory while it is on, put back when it goes back to Circle. `VCS_RETICLE=0|1`.
+- **Health of whoever you aim at** (Enhancements > Combat; on by default): a small arrow over the person under the reticle, from green to red
+  with their health, for a second after the aim has left them, as in San Andreas. `VCS_AIM_HEALTH=0|1`.
 - It is the game's own free aim (R1 then L3 on the PS2: the left stick moves an aiming point while Vic stands still),
   driven so that Vic can move and the mouse aims; `VCS_FREEAIM=0` leaves it out entirely.
 - **Shooting from a car** (Jive Drive: Vic in the passenger seat while Lance drives - the game's own free aim, which the

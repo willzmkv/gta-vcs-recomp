@@ -1422,6 +1422,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `VCS_GPS=0\|1\|2`, `gps` | the GPS route: off, on the radar in a vehicle, always; with it on, the destination is taken off on arrival; the command says the ways as last worked out (closed: metres on alleys and yards) |
 | `VCS_GORE=0\|1`, `gore` | Dismemberment (game-internals.md 12k): off (default), on; `gore hit <ped> <weapon> <piece> <direction>` deals a deadly hit, `gore where <ped>` says where its parts lie (`tools/gore_check.py`) |
 | `VCS_PED_KEEP=0` | peds out of view past 20 m are deleted at once, as on the PS2, with the population distance raised too (game-internals.md 9h) |
+| `VCS_AIM_HEALTH=0\|1` | The health arrow over whoever free aim points at (game-internals.md 12o): on (default), off |
 | `VCS_CROUCH=0\|1` | Crouching with L3 (game-internals.md 12m): on (default), off = the PS2's |
 | `VCS_CROUCH_LOG=FILE` | a CSV line for every frame the player is shown: crouched, state, walk, roll, hips, feet, how near the legs come, how far the waist is wrung, the back's length, how straight the weapon's arm is, animations (`tools/crouch_check.py`) |
 | `VCS_EXECUTIONS=0\|1`, `VCS_EXECUTIONS_DIR=<dir>`, `execute` | Executions (game-internals.md 12l): off (default), on; the folder looked through for the mod's `manhunt/` and `manhunt2/` instead of `modloader/`; `execute <ped> <weapon, 0: in hand> <level 1-3>` starts one, `execute` alone says how many started, playing, ready, level (`tools/exec_check.py`) |

@@ -4694,6 +4694,22 @@ checked in the running game.
 - CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
   R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.
 
+### 12o. The arrow over whoever free aim points at (2026-12-30)
+
+- San Andreas (read in the PC executable, `FUN_00628900`, called for the player after the world): a triangle in the world over the ped
+  the mouse aims at, for 1000 ms after the aim has left them. No texture, depth tested, not written, alpha blended. Colour: red
+  `(1 - h) * 255`, green `h * 255` with h = health / most health; black when dead. Size: 0.175 m up to 10 m away, growing evenly to 1 m at 60 m.
+  The tip is solid, both base corners are transparent, every corner is moved a metre towards the camera. It points up over everybody except
+  one gang's members (ped type 7, the Ballas), over whom it points down; here it always points up.
+- The ped's most health is +0x828 (`FUN_00318DE8`, `FUN_00319058`, the lock-on's own triangles, divide +0x4E4 by it).
+- Immediate 3D: `RwIm3DTransform` `FUN_002FBFA8` (vertices, count, matrix or 0, flags 0x18), `RwIm3DRenderIndexedPrimitive` `FUN_002FC2E8`
+  (3 = triangle list, u16 indices, count), end `FUN_002FC1F0`. A vertex is 0x18 bytes: x, y, z floats, u, v floats, r, g, b, a bytes at +0x14.
+- `RwRenderStateSet` `FUN_00175198` (state, value): 1 texture, 4 depth **test**, 6 depth **write**, 8 / 9 source / destination blend
+  (5 / 6 alpha, inverse alpha), 10 vertex alpha.
+- It is drawn before the rain streaks (`FUN_003E52C8`, called every frame with the effects after the world, `FUN_0021EFB8`). From
+  `CWeaponEffects::Render` `FUN_00318F38`, a little later in the same function, nothing showed; why was not looked into.
+- Who is aimed at: `findAimedPed` up to the weapon's range, then `CWorld::ProcessLineOfSight` (buildings, vehicles, objects) up to them.
+
 ### 12i. The road graph, and the GPS route over it (2026-12-24)
 
 `src/game/vcs_gps.cpp`, the setting Enhancements > Radar > **GPS route** (`VCS_GPS`). The graph's place, its node format and the

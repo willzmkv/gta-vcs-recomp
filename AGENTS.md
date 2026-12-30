@@ -153,6 +153,7 @@ python tools/gps_check.py [OUT] [--rhi vulkan]                # the GPS route: t
 python tools/exec_check.py [OUT] [--mod DIR]                 # executions: every weapon's, by the gamepad, broken off, off (needs the mod)
 python tools/crouch_check.py [OUT]                           # crouching: down, shots, up, sprint, jump, a car, off = original
 python tools/crouch_shots.py [OUT] [--weapons 19,28] [--moves walk,roll]   # pictures of the crouch: every weapon, movement and side
+python tools/aim_health_check.py [OUT]                       # the health arrow in free aim: whose, how long, behind a car, off
 python tools/pedkeep_check.py                                # the street's peds stay while the camera looks away (population raised)
 python tools/gore_check.py [OUT]                             # dismemberment: which hits take a part off, where it lies, off = original
 python tools/subnames_check.py [OUT] [--rhi vulkan]             # the speaker's name in the subtitles: named and unnamed lines, colours, the intro's own
