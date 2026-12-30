@@ -4679,7 +4679,25 @@ checked in the running game.
   17 cm into the ground; the hook does the passage at once and fades over 0.16 s from the pose shown last.
 - +0x6E0 = 0xFFFFFFFF: the crouch never ends by itself (else after a minute). Ped states here: 1 on foot, 0x16 aiming, 0x10 shooting, 0x11 fists up.
 - Stick: `FUN_00285690` / `FUN_002857E8` (left-right, up-down, -127 - 127), `FUN_002864A8` target, `FUN_00286148` attack; the camera's angle `0x6F4CB8`.
-- Crouched, a shotgun fires once a press, standing again and again (1 and 6 shots in 4 s held): the game's own, with or without the walk.
+- **The shotguns' crouched times do not fit their animation** (weapon info +0x50 / +0x54, never seen on the PS2). Aiming holds the shot's
+  animation 0xD7 at the loop's start, 0.3 s: the barrel is still 45 degrees up on its way down (the others hold at 0.367 s and later). For 22
+  and 23 the loop ends at 1.0 s, after the animation (0.97 s): no second shot in it, he lowered the gun and brought it up for each one, 1.06 s
+  apart; now 0.62 s. The hook writes 0.367 while he aims and 0.92 for the end while he is crouched with one, and puts the game's back.
+- The crouched reload 0xD9 is an animation of its own: `keepCrouched` had pushed it out after a frame. The revolver's crouched shot throws it
+  straight up (standing, 45 degrees); half of that is shown.
+- **The camera, as San Andreas does it** (read in the PC executable: `FUN_005198A0`, called by the aim's camera at 0x530417, and
+  `FUN_005197B0`, by the follow camera's at 0x532038 / 0x52E514): the camera and the point it looks at both go down, by 0.35 m aiming; else
+  0.7 m standing still and 0.2 m on the move. The way there: 0.13 / 0.1 of what is left each 1/50 s. The aim's point
+  is 0.5 m over the player and 0.2 m to their right (so the camera is behind the back, the head just left of the reticle), 1.0 + 1.6 cos(pitch) m
+  behind. The weapon skill does not enter into the camera: poor uses other animations (`riflebad`, `uzibad`...: the gun low), and firing on
+  the move comes with the skill (`data/weapon.dat`); the assault rifles narrow the view to 50 degrees, as here.
+- **Vice City Stories' own is the same code with other numbers**: `FUN_0029C280` (the aim) takes its point from `FUN_002962D8` - the place + 0.6 +
+  row +0x10 of the table 0x487AD8 (rows of 0x1C: distance, its cosine's share, ..., the pitch's limits; 0 on foot, 1 in a car, 2 melee), and
+  0.55 m, a constant in the code, to the right - and never lowers it: 0.73 m over Vic while he aimed, standing or crouched. For the crouched
+  player `aimPoint` stands in for `FUN_002962D8` (the shots ask it too, so they agree): 0.6 - 0.45 m up (San Andreas' 0.5 - 0.35), 0.2 m to the
+  right. The game lets the point trail the player (CCam +0x30, by a fifth of the distance squared): moved along, else the way down took over a
+  second. `crouch::lowerCamera` lowers the follow camera's point (`FUN_0029DAB0`, a1) with its source points, else it only looks down.
+  Free aim's dummy turns about a point as much lower. `VCS_CROUCH_CAMERA=0`: as before.
 - Aiming, the game leaves the body where it was (up to 74 degrees off in free aim) and twists the chest to the target (+0x820). Crouched, the hook
   turns him to it: forward would lead aside.
 - **What made the first version look wrong** (2026-12-30, measured bone by bone): aiming a long gun the game turns the spine 60 - 64 degrees to the right;

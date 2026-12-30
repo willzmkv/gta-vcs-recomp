@@ -41,6 +41,7 @@ def moves(job):
         g.invincible()
         g.cmd("trainer toggle police 1")
         g.cmd("setting pad.free_aim %d" % free)
+        g.scm(rig.Scm.op(0x0264, rig.Scm.f(0.0)))  # SET_PED_DENSITY_MULTIPLIER: no passer-by to hit him with a bat
         g.cmd("gamepad on")
         ped = g.u32(0x4E4910)
 
@@ -78,7 +79,7 @@ def moves(job):
         g.quit()
 
     with open(table, newline="") as f:
-        rows = [{k: (v if k == "animations" else float(v)) for k, v in r.items()} for r in csv.DictReader(f)]
+        rows = [{k: (v if k in ("animations", "gun") else float(v)) for k, v in r.items()} for r in csv.DictReader(f)]
     names = list(marks)
 
     def part(first, last=None):
@@ -133,6 +134,87 @@ def moves(job):
         if aimed and min(aimed) < 0.5:
             bad.append("the weapon does not point ahead (%.2f)" % min(aimed))
     print("%-4s %s: %d frames%s" % ("FAIL" if bad else "ok", name, len(rs), "".join("; " + b for b in bad)), flush=True)
+    return ["%s: %s" % (name, b) for b in bad]
+
+
+def aims(job):
+    """One weapon's crouched aim: the camera comes down with him, the barrel is level, a shotgun stays up between shots, he reloads."""
+    n, weapon, out = job
+    name = "aims_%d" % weapon
+    table = os.path.join(out, name + ".csv")
+    bad = []
+    g = rig.Game.start(save=rig.default_save(), name=name, port=47975 + n, seconds=110,
+                       env={"VCS_PERF_OVERLAY": "0", "PS2X_HIDDEN_WINDOW": "960x720", "VCS_CROUCH_LOG": table, "VCS_FPS": "60"})
+    try:
+        g.wait_ingame()
+        g.prime()
+        spots.put(g, "havana")
+        g.cmd("campose off")
+        g.invincible()
+        for c in ("trainer toggle police 1", "setting pad.free_aim 1", "setting pad.aim_assist 0", "trainer weapon %d" % weapon, "gamepad on"):
+            g.cmd(c)
+        time.sleep(1.2)
+        ped = g.u32(0x4E4910)
+        info = g.u32(g.u32(0x712770) + 4) + weapon * 0x70
+        times = g.peek(info + 0x44, 24)
+
+        def height():  # the camera's over his place
+            return g.peekf(0x6F4500, 3)[2] - g.peekf(ped + 0x30, 3)[2]
+
+        def camera(what, wanted):
+            if abs(height() - wanted) > 0.06:
+                bad.append("%s the camera is %.2f m over him, not %.2f" % (what, height(), wanted))
+
+        stands = height()
+        g.cmd("gamepad rb 1")
+        time.sleep(1.2)
+        aiming = height()
+        g.cmd("gamepad rb 0")
+        time.sleep(0.8)
+        g.cmd("gamepad ls 1")
+        time.sleep(0.1)
+        g.cmd("gamepad ls 0")
+        time.sleep(1.5)
+        camera("crouched", stands - 0.7)
+        g.cmd("gamepad rb 1")
+        time.sleep(1.4)
+        camera("aiming crouched", aiming - 0.45)
+        start = g.u32(0x4CD104)
+        time.sleep(0.3)
+        g.cmd("screenshot " + os.path.join(out, name + ".png"))
+        shoot = g.u32(0x4CD104)
+        g.cmd("gamepad b 1")
+        time.sleep(4.5 if weapon == 28 else 2.5)
+        end = g.u32(0x4CD104)
+        g.cmd("gamepad b 0")
+        g.cmd("gamepad rb 0")
+        time.sleep(2.0 if weapon == 28 else 0.5)
+        g.cmd("gamepad ls 1")
+        time.sleep(0.1)
+        g.cmd("gamepad ls 0")
+        time.sleep(1.5)
+        camera("up again", stands)
+        if g.peek(info + 0x44, 24) != times:
+            bad.append("the weapon's times are not the game's again")
+    finally:
+        g.quit()
+    with open(table, newline="") as f:
+        rows = [(int(r["ms"]), float(r["gun"].split(";")[0]), float(r["rounds"]), r["animations"]) for r in csv.DictReader(f)]
+    held, shot = [r for r in rows if start <= r[0] < shoot], [r for r in rows if shoot <= r[0] < end]
+    if max(abs(r[1]) for r in held) > 0.3:  # the hand's axis, along the barrel: its rise
+        bad.append("the barrel is not level (%.2f)" % max((r[1] for r in held), key=abs))
+    if max(r[1] for r in shot) > 0.9 and weapon == 20:
+        bad.append("the revolver is thrown straight up")
+    if weapon in (21, 22, 23):
+        if min(r[1] for r in shot) < -0.5:
+            bad.append("he lowers the shotgun between shots")
+        if weapon != 21 and shot[0][2] - shot[-1][2] < 3:  # 21: one a press, standing too
+            bad.append("%d shots in 2.5 s" % (shot[0][2] - shot[-1][2]))
+    if weapon == 28:
+        reload = [r[0] for r in rows if shoot <= r[0] and " d9:1:" in " " + r[3]]
+        if not reload or reload[-1] - reload[0] < 500:
+            bad.append("no crouched reload")
+    print("%-4s %s%s" % ("FAIL" if bad else "ok", name, "".join("; " + b for b in bad)), flush=True)
     return ["%s: %s" % (name, b) for b in bad]
 
 
@@ -225,8 +307,9 @@ def main():
         g.quit()
     jobs = [(n, m, out) for n, m in enumerate(MOVES)]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for found in pool.map(moves, jobs):
-            failed += found
+        work = [pool.submit(aims, (n, weapon, out)) for n, weapon in enumerate((20, 21, 22, 23, 28))] + [pool.submit(moves, job) for job in jobs]
+        for one in work:
+            failed += one.result()
     print("[crouch] %d failed; %s" % (len(failed), out))
     return 1 if failed else 0
 

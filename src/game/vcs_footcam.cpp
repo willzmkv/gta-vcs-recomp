@@ -1,5 +1,6 @@
 // See vcs_footcam.h and game-internals.md 12b ("On foot: the stick, the camera on its string, walls").
 #include "game/vcs_footcam.h"
+#include "game/vcs_crouch.h"
 
 #include "game/vcs_freecam.h"
 #include "ps2_runtime.h"
@@ -89,13 +90,14 @@ namespace vcs::footcam
             g_swingOff = off;
         }
 
-        void prepare(uint32_t cam, uint32_t target)
+        // True: the camera's points went along with the target.
+        bool prepare(uint32_t cam, uint32_t target)
         {
             const bool stick = g_stick.exchange(false, std::memory_order_relaxed);
             if (freecam::flying())
             {
                 swingOff(false);
-                return;
+                return false;
             }
 
             const uint32_t frame = rd32(kFrameCounter);
@@ -124,7 +126,7 @@ namespace vcs::footcam
                 g_rdram[kCodePause] || rd16(kPad0 + 0xAu) != 0 || stick || gap)
             {
                 swingOff(false);
-                return;
+                return false;
             }
 
             // Translate the camera's source points alongside Vic and suppress PS2 auto-swing so
@@ -155,11 +157,16 @@ namespace vcs::footcam
             wrf(cam + kCamHeadingSpeed, 0.0f);
             wrf(cam + kCamPitchSpeed, 0.0f);
             wr32(kCentring, 0);
+            return true;
         }
 
         PS2_GUEST_CC void followPed(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            prepare(GPR_U32(ctx, 4), GPR_U32(ctx, 5));
+            const uint32_t cam = GPR_U32(ctx, 4);
+            const float lower = crouch::lowerCamera(rdram, GPR_U32(ctx, 5), false);
+            if (!prepare(cam, GPR_U32(ctx, 5)) && lower != 0) // where it stands goes down too, else it only looks down
+                for (uint32_t off : kCamPoints)
+                    wrf(cam + off + 8, rdf(cam + off + 8) + lower);
             g_origCamera(rdram, ctx, runtime);
         }
     }

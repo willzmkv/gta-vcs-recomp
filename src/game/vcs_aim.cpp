@@ -2,6 +2,7 @@
 #include "game/vcs_aim.h"
 
 #include "game/vcs_carcam.h"
+#include "game/vcs_crouch.h"
 #include "game/vcs_guest.h"
 #include "game/vcs_hook.h"
 #include "game/vcs_overlaysync.h"
@@ -238,12 +239,14 @@ namespace vcs::aim
             return range >= 5.0f && range <= 200.0f ? range : 30.0f;
         }
 
+        float pivotHeight() { return kPivotHeight + crouch::cameraDrop(); } // crouched they are lower, as the camera is
+
         void dummyPlace(uint32_t ped)
         {
             const float cp = std::cos(g_pitch);
             const float at[3] = {rdf(ped + kPedPos) + kDummyDistance * cp * std::cos(g_yaw),
                                  rdf(ped + kPedPos + 4) + kDummyDistance * cp * std::sin(g_yaw),
-                                 rdf(ped + kPedPos + 8) + kPivotHeight + kDummyDistance * std::sin(g_pitch)};
+                                 rdf(ped + kPedPos + 8) + pivotHeight() + kDummyDistance * std::sin(g_pitch)};
             wrVec(g_dummy + kPedPos, at);
             wrVec(ped + kPedAimPoint, at);
         }
@@ -398,7 +401,7 @@ namespace vcs::aim
             if (!std::isfinite(pp[0]) || !std::isfinite(pp[1]) || !std::isfinite(pp[2]))
                 return 0u;
 
-            float origin[3] = {pp[0], pp[1], pp[2] + kPivotHeight};
+            float origin[3] = {pp[0], pp[1], pp[2] + pivotHeight()};
             const float cp = std::cos(g_pitch);
             float dir[3] = {cp * std::cos(g_yaw), cp * std::sin(g_yaw), std::sin(g_pitch)};
             float tMin = 0.5f;
@@ -894,7 +897,7 @@ namespace vcs::aim
             const float range = weaponRange(ped), cp = std::cos(g_pitch);
             const float at[3] = {rdf(ped + kPedPos) + range * cp * std::cos(g_yaw),
                                  rdf(ped + kPedPos + 4) + range * cp * std::sin(g_yaw),
-                                 rdf(ped + kPedPos + 8) + (car ? 0.0f : kPivotHeight) + range * std::sin(g_pitch)};
+                                 rdf(ped + kPedPos + 8) + (car ? 0.0f : pivotHeight()) + range * std::sin(g_pitch)};
             wrVec(g_dummy + kPedPos, at);
             wrVec(ped + kPedAimPoint, at);
             return out;

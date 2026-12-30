@@ -2132,3 +2132,14 @@ pages in a side list, sections as cards, the launcher's controls - while staying
 - `enhance.aim_health`, on by default like the other parts of free aim, which is itself an enhancement. The PS2's lock-on triangles stay.
 - More bounded guest calls under `CheckpointDefer` (`ped::Caller`): the line test, the render states and the three immediate-mode calls.
 - `tools/aim_health_check.py` checks who gets the arrow and when; how it looks is judged from its pictures.
+
+## 2026-12-30 - The crouched camera is San Andreas's, and the shotguns' crouched times are corrected
+
+- The user asked how San Andreas moves the camera when aiming crouched, so that it does not feel odd. The heights and speeds are its
+  (game-internals.md 12m), for the follow camera too: only the aim's going down would make a dip of every aim. It belongs to Crouch, no setting
+  of its own. How long the view takes into and out of the aim is unchanged.
+- Aiming crouched, the camera is San Andreas's to the side as well (0.2 m, the game's is 0.55): the user missed the view from behind the
+  shoulder. Standing keeps the game's.
+- One more bounded guest call under `CheckpointDefer` (`ped::Caller`): the line test in the aim's point, for the crouched player, as the game's own does.
+- The game's crouched times of the three shotguns are wrong for its own animation. They are changed only while the player is crouched with
+  one. 22 and 23 so fire faster crouched than before (0.62 s a shot, was 1.06): the pace the game's table asks for is 0.7 s.

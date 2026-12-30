@@ -80,6 +80,7 @@ namespace vcs::crouch
         constexpr uint32_t kState = 0x8C4u, kMoved = 0x794u, kHeading = 0x8E0u, kHeadingWanted = 0x8E4u, kTarget = 0x820u, kDuckTimer = 0x6E0u;
         constexpr float kFade = 0.16f;
 
+        using Bones = std::array<float, kMaxBones * 16>;
         struct Motion
         {
             uint32_t ped = 0;             // the player
@@ -98,12 +99,18 @@ namespace vcs::crouch
             float breath = 0;             // -1..1
             float gap = 0;                // seconds since it was all there
             uint32_t count = 0;
-            std::array<float, kMaxBones * 16> own{}, from{}; // as last shown, in the ped's space; the fade's start
+            bool levelled = false;        // level: the revolver held still
+            Bones own{}, from{}, level{}; // as last shown, in the ped's space; the fade's start
             void change(float time = kFade) { from = own, fade = fadeTime = time; }
             bool moving() const { return walk != 0 || roll != 0; }
         };
         Motion g_move;
         std::atomic<bool> g_rolling{false};
+        constexpr uint32_t kAimCamera = 0x0029C280u, kAimPoint = 0x002962D8u, kWorldLine = 0x001908C0u;
+        constexpr float kSide = 0.55f; // the game's: how far right of the player the aim's camera looks
+        float g_drop = 0, g_side = kSide; // game thread: the camera's, metres
+        uint32_t g_dropFrame = 0;
+        Fn g_aimCamera = nullptr, g_aimPoint = nullptr;
         Fn g_updatePosition = nullptr, g_preRender = nullptr, g_entityRender = nullptr;
 
         bool ducking(const uint8_t *ram, uint32_t ped) { return (rd32(ram, ped + kPedFlags) & kDucking) != 0; }
@@ -118,12 +125,36 @@ namespace vcs::crouch
                 each(a, rd16(ram, a + 0x30u) & 0xFFFFu);
         }
 
+        // The shotguns' crouched times (weapon info +0x50 the loop's start, where he holds it aiming, +0x54 its end) do not fit their
+        // animation. It is held at 0.3 s, the barrel still 45 degrees up on its way down (the others at 0.37 s and later, level); and
+        // for 22 and 23 the loop ends at 1 s, after the animation does, so he lowered the gun after every shot. While he is crouched
+        // with one; the shots keep the game's start.
+        void fixShotgun(uint8_t *ram, uint32_t ped)
+        {
+            static uint32_t s_at = 0;
+            static float s_start = 0, s_end = 0;
+            const uint32_t weapon = rd32(ram, weaponOf(ram, ped));
+            const uint32_t at = weapon >= 21u && weapon <= 23u && ducking(ram, ped) ? rd32(ram, rd32(ram, kWeaponInfo) + 4u) + weapon * 0x70u + 0x50u : 0u;
+            if (at != s_at)
+            {
+                if (s_at)
+                    wrf(ram, s_at, s_start), wrf(ram, s_at + 4u, s_end);
+                if (at)
+                    s_start = rdf(ram, at), s_end = rdf(ram, at + 4u);
+                s_at = at;
+            }
+            if (!at)
+                return;
+            wrf(ram, at, rd32(ram, ped + kState) == 0x16u ? std::max(s_start, 0.367f) : s_start);
+            wrf(ram, at + 4u, std::min(s_end, 0.92f));
+        }
+
         // Lowering a weapon, the game goes through the standing animations before the crouched one comes back, or forgets it.
         // Never while he aims or shoots (states 0x16 and 0x10): that is an animation of its own, which this one would push out, and with it the shot.
         void keepCrouched(uint8_t *ram, uint32_t ped, Caller &call)
         {
             bool there = false;
-            animations(ram, ped, [&](uint32_t a, uint32_t id) { there |= id >= 0x99u && id <= kDuckWeapon && rdf(ram, a + 0x24u) >= 0; });
+            animations(ram, ped, [&](uint32_t a, uint32_t id) { there |= ((id >= 0x99u && id <= kDuckWeapon) || id == 0xD9u) && rdf(ram, a + 0x24u) >= 0; }); // or he reloads
             const uint32_t clump = rd32(ram, ped + 0x50u);
             if (there || !clump || !call(kBlendAnimation, [&](R5900Context *c) {
                     c->f[12] = 1000.0f; // at once
@@ -189,6 +220,7 @@ namespace vcs::crouch
             const float steps = std::clamp(rdf(ram, kTimeStep), 0.0f, 3.0f), dt = steps / 50.0f;
             m.moved = rd32(ram, kFrameCounter);
             m.fade = std::max(0.0f, m.fade - dt);
+            fixShotgun(ram, ped);
             const bool was = m.moving(), walked = m.walk != 0;
             const auto stand = [&] {
                 m.walk = 0, m.roll = 0;
@@ -468,6 +500,55 @@ namespace vcs::crouch
         void log(uint8_t *ram, uint32_t ped, const float *m, const Skeleton &s, float base);
 
         // At CEntity::Render the bones are the game's, worked out anew by PreRender: the pose goes over them once a frame.
+        // From another pose (in the ped's space) into the one there, by k. The bones turn; each hangs from its parent, as long as it is.
+        void mix(const Bones &from, float k, const Place &at, float *m, const Skeleton &s)
+        {
+            Bones to;
+            std::memcpy(to.data(), m, static_cast<size_t>(s.count) * 16 * sizeof(float));
+            const int pelvis = s.index(1);
+            for (int i = 0; i < static_cast<int>(s.count); ++i)
+            {
+                const Basis was = basisAt(from.data() + i * 16), b = basisAt(to.data() + i * 16);
+                Vec p = placeAt(to.data() + i * 16);
+                if (i == 0 || i == pelvis)
+                    p = p * k + (at.origin + at.axes.out(placeAt(from.data() + i * 16))) * (1.0f - k);
+                else
+                {
+                    const float *up = to.data() + s.parent[i] * 16;
+                    p = placeAt(m + s.parent[i] * 16) + basisAt(m + s.parent[i] * 16).out(basisAt(up).in(p - placeAt(up)));
+                }
+                putBone(m + i * 16, between({at.axes.out(was.right), at.axes.out(was.up), at.axes.out(was.at)}, b, k), p);
+            }
+        }
+
+        void keep(Bones &out, const Place &at, const float *m, size_t size)
+        {
+            for (size_t i = 0; i < size; i += 4)
+            {
+                const Vec v{m[i], m[i + 1], m[i + 2]}, in = at.axes.in(i % 16 == 12 ? v - at.origin : v);
+                out[i] = in.x, out[i + 1] = in.y, out[i + 2] = in.z;
+            }
+        }
+
+        // The revolver's crouched shot throws it straight up, both arms before his face (standing, half as far): half of it.
+        void calmRevolver(uint8_t *ram, uint32_t ped, const Place &at, float *m, const Skeleton &s)
+        {
+            Motion &move = g_move;
+            const uint32_t weapon = rd32(ram, weaponOf(ram, ped));
+            if (weapon != 20u || !move.ducking || !move.aimed)
+            {
+                move.levelled = false;
+                return;
+            }
+            const float hold = rdf(ram, rd32(ram, rd32(ram, kWeaponInfo) + 4u) + weapon * 0x70u + 0x50u);
+            float time = -1;
+            animations(ram, ped, [&](uint32_t a, uint32_t id) { if (id == 0xD7u && rdf(ram, a + 0x10u) > 0.99f) time = rdf(ram, a + 0x28u); });
+            if (std::fabs(time - hold) < 0.001f)
+                keep(move.level, at, m, static_cast<size_t>(s.count) * 16), move.levelled = true;
+            else if (move.levelled && time > hold)
+                mix(move.level, 0.5f, at, m, s);
+        }
+
         void show(uint8_t *ram, uint32_t ped)
         {
             Motion &move = g_move;
@@ -486,6 +567,7 @@ namespace vcs::crouch
             }
             const float base = m[std::max(0, s.index(1)) * 16 + 14];
             move.breath = std::sin(static_cast<float>(rd32(ram, kTimeMs) % 3200u) * (2 * kPi / 3200.0f));
+            calmRevolver(ram, ped, at, m, s);
             const bool pistol = move.ducking && move.aimed && move.pistol;
             if (pistol && move.roll) // before the roll goes over it, else the arms are straight for a moment as he comes up
                 bendArms(at.axes, m, s);
@@ -494,25 +576,7 @@ namespace vcs::crouch
             if (pistol && !move.roll)
                 bendArms(at.axes, m, s);
             if (known && move.fade > 0)
-            {
-                const float k = smooth(1.0f - move.fade / move.fadeTime);
-                std::array<float, kMaxBones * 16> to;
-                std::memcpy(to.data(), m, size * sizeof(float));
-                const int pelvis = s.index(1);
-                for (int i = 0; i < static_cast<int>(s.count); ++i)
-                {
-                    const Basis was = basisAt(move.from.data() + i * 16), b = basisAt(to.data() + i * 16);
-                    Vec p = placeAt(to.data() + i * 16);
-                    if (i == 0 || i == pelvis)
-                        p = p * k + (at.origin + at.axes.out(placeAt(move.from.data() + i * 16))) * (1.0f - k);
-                    else // it hangs from its parent, as long as it is
-                    {
-                        const float *up = to.data() + s.parent[i] * 16;
-                        p = placeAt(m + s.parent[i] * 16) + basisAt(m + s.parent[i] * 16).out(basisAt(up).in(p - placeAt(up)));
-                    }
-                    putBone(m + i * 16, between({at.axes.out(was.right), at.axes.out(was.up), at.axes.out(was.at)}, b, k), p);
-                }
-            }
+                mix(move.from, smooth(1.0f - move.fade / move.fadeTime), at, m, s);
             const bool crouched = allCrouched(ram, ped);
             if (!move.ducking)
                 move.down = false;
@@ -523,11 +587,7 @@ namespace vcs::crouch
                 for (uint32_t i = 0; i < s.count; ++i)
                     if (move.walk == 0 || s.under(i, static_cast<uint32_t>(std::max(0, s.index(3)))))
                         putOwn(move, at, m, i * 16u, i * 16u + 16u);
-            for (size_t i = 0; i < size; i += 4)
-            {
-                const Vec v{m[i], m[i + 1], m[i + 2]}, in = at.axes.in(i % 16 == 12 ? v - at.origin : v);
-                move.own[i] = in.x, move.own[i + 1] = in.y, move.own[i + 2] = in.z;
-            }
+            keep(move.own, at, m, size);
             move.count = s.count;
             move.shown = frame;
             log(ram, ped, m, s, base);
@@ -541,7 +601,7 @@ namespace vcs::crouch
                 return;
             static std::ofstream out(path);
             if (!out.tellp())
-                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,legs,wring,back,reach,animations\n";
+                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,legs,wring,back,reach,gun,animations\n";
             const auto bone = [&](int tag) { return m + std::max(0, s.index(static_cast<uint8_t>(tag))) * 16; };
             const Place at = placeOf(ram, ped);
             const float ground = at.origin.z - 1.0f;
@@ -556,9 +616,59 @@ namespace vcs::crouch
                 << rd32(ram, weaponOf(ram, ped) + 0xCu) << ',' << base - ground << ',' << bone(1)[14] - ground << ','
                 << std::min({bone(43)[14], bone(53)[14], bone(54)[14], bone(55)[14]}) - ground << ','
                 << length({bone(1)[0], bone(1)[1], bone(1)[2]}) << ',' << dot(arm, at.axes.up) << ','
-                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',' << legs << ',' << wring << ',' << back << ',' << reach << ',';
-            animations(ram, ped, [&](uint32_t a, uint32_t id) { out << std::hex << id << std::dec << ':' << rdf(ram, a + 0x10u) << ':' << rdf(ram, a + 0x24u) << ' '; });
+                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',' << legs << ',' << wring << ',' << back << ',' << reach << ',' << bone(24)[2] << ';' << bone(24)[6] << ';' << bone(24)[10] << ',';
+            animations(ram, ped, [&](uint32_t a, uint32_t id) { out << std::hex << id << std::dec << ':' << rdf(ram, a + 0x10u) << ':' << rdf(ram, a + 0x24u) << ':' << rdf(ram, a + 0x28u) << ' '; });
             out << '\n' << std::flush;
+        }
+
+        // The aim's camera (CCam's mode 11: locked on, and free aim): a1 the point it looks at, over the player.
+        void PS2_GUEST_CC aimCamera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (ctx->pc == kAimCamera)
+            {
+                const uint32_t cam = GPR_U32(ctx, 4), ped = rd32(ram, kPlayerPed);
+                const float side = g_side, down = lowerCamera(ram, GPR_U32(ctx, 5), true);
+                // The game lets the point (CCam +0x30, unless +0x40 starts it anew) trail the player: not behind this too.
+                if (ped && !rd32(ram, cam + 0x40u) && (down != 0 || side != g_side))
+                    putVec(ram, cam + 0x30u, vecAt(ram, cam + 0x30u) + vecAt(ram, ped) * (g_side - side) + Vec{0, 0, down});
+            }
+            g_aimCamera(ram, ctx, runtime);
+        }
+
+        // The point itself (a0, for the camera a1 over the ped a2; the shots ask for it too), the game's but for where the crouched
+        // player's is: 0.6 m over him and 0.55 m to his right, each a little more with a rifle's narrower view, and this side of a wall.
+        void PS2_GUEST_CC aimPoint(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t out = GPR_U32(ctx, 4), cam = GPR_U32(ctx, 5), ped = GPR_U32(ctx, 6);
+            const bool ours = ctx->pc == kAimPoint && ped && ped == rd32(ram, kPlayerPed) && (g_drop < -0.001f || g_side < kSide - 0.001f) &&
+                              !rd32(ram, ped + 0x480u) && rd32(ram, rd32(ram, rd32(ram, kWeaponInfo) + 4u) + rd32(ram, weaponOf(ram, ped)) * 0x70u + 4u);
+            if (!ours)
+                return g_aimPoint(ram, ctx, runtime);
+            const float narrow = std::max(0.0f, 70.0f - rdf(ram, cam + 0x134u));
+            const Vec from = vecAt(ram, ped + 0x30u);
+            Vec to = from + vecAt(ram, ped) * (g_side + std::min(1.0f, narrow / 35.0f) * 0.1f);
+            to.z += 0.6f + g_drop + std::min(1.0f, narrow / 20.0f) * 0.1f;
+            Caller call(ram, ctx, runtime);
+            const uint32_t item = call.item(), hit = item + 0x40u;
+            putVec(ram, item, from);
+            putVec(ram, item + 0x10u, to);
+            vcs_guest::wr32(ram, item + 0x20u, 0u);
+            call(kWorldLine, [&](R5900Context *c) {
+                SET_GPR_U32(c, 4, item);
+                SET_GPR_U32(c, 5, item + 0x10u);
+                SET_GPR_U32(c, 6, hit);
+                SET_GPR_U32(c, 7, item + 0x20u);
+                SET_GPR_U32(c, 8, 1); // buildings
+                for (int r = 9; r <= 11; ++r)
+                    SET_GPR_U32(c, r, 0);
+            });
+            if (!call.ok())
+                return;
+            if (call.result)
+                to = vecAt(ram, hit) + vecAt(ram, hit + 0x20u) * 0.1f;
+            putVec(ram, out, to);
+            SET_GPR_U32(ctx, 2, out);
+            ctx->pc = GPR_U32(ctx, 31);
         }
 
         // PreRender reads the bones (the weapon in the hand, the shadow) before it works them out anew: the pose shown last.
@@ -581,6 +691,28 @@ namespace vcs::crouch
 
     bool rolling() { return g_rolling.load(std::memory_order_relaxed); }
 
+    // As San Andreas does it (game-internals.md 12m). The game places its camera, and keeps it out of walls, from this point.
+    float lowerCamera(uint8_t *ram, uint32_t point, bool aims)
+    {
+        static const bool s_on = vcs_env::defaultOn("VCS_CROUCH_CAMERA");
+        const uint32_t ped = rd32(ram, kPlayerPed), frame = rd32(ram, kFrameCounter);
+        const bool down = s_on && ped && g_on.load(std::memory_order_relaxed) && ducking(ram, ped);
+        const Vec speed = ped ? vecAt(ram, ped + 0x140u) : Vec{};
+        const float goal = !down ? 0.0f : aims ? -0.45f : dot(speed, speed) > 1e-6f ? -0.2f : -0.7f;
+        const float side = down ? 0.2f : kSide;
+        const float was = g_drop;
+        const float part = 1.0f - std::exp((aims ? -0.13f : -0.1f) * std::clamp(rdf(ram, kTimeStep), 0.0f, 3.0f));
+        if (frame - g_dropFrame > 2u) // another camera until now
+            g_drop = goal, g_side = side;
+        else if (frame != g_dropFrame)
+            g_drop += (goal - g_drop) * part, g_side = aims ? g_side + (side - g_side) * part : side;
+        g_dropFrame = frame;
+        wrf(ram, point + 8u, rdf(ram, point + 8u) + g_drop);
+        return g_drop - was;
+    }
+
+    float cameraDrop() { return g_drop; }
+
     void registerSettings()
     {
         settings::Spec s;
@@ -602,6 +734,8 @@ namespace vcs::crouch
         vcs_hook::replace(runtime, kDuckJustDown, &duckJustDown, g_orig, "crouch");
         vcs_hook::replace(runtime, kSetCurrentTime, &setCurrentTime, g_setCurrentTime, "crouch");
         vcs_hook::replace(runtime, kUpdatePosition, &updatePosition, g_updatePosition, "crouch");
+        vcs_hook::replace(runtime, kAimCamera, &aimCamera, g_aimCamera, "crouch");
+        vcs_hook::replace(runtime, kAimPoint, &aimPoint, g_aimPoint, "crouch");
         vcs_hook::replace(runtime, kPreRender, &posed<kPreRender, &g_preRender>, g_preRender, "crouch");
         vcs_hook::replace(runtime, kEntityRender, &posed<kEntityRender, &g_entityRender>, g_entityRender, "crouch");
     }

@@ -27,7 +27,7 @@ def sheet(files, out, zoom):
     with open(lines, "w") as f:
         f.writelines("file '%s'\n" % os.path.abspath(p) for p in files)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lines, "-vf",
-                    "crop=ih*%g:ih*%g,scale=%d:-1,tile=%dx%d" % (0.8 / zoom, 0.8 / zoom, 240 * zoom, len(SIDES), len(files) // len(SIDES)), "-frames:v", "1", out], check=True)
+                    "crop=ih*0.8:ih*0.8,scale=%d:-1,tile=%dx%d" % (240 * zoom, len(SIDES), len(files) // len(SIDES)), "-frames:v", "1", out], check=True)
     os.remove(lines)
     for p in files:
         os.remove(p)
@@ -49,6 +49,7 @@ def shoot(job):
         g.invincible()
         g.cmd("trainer toggle police 1")
         g.cmd("setting pad.free_aim 1")  # else he aims only with somebody to lock on to
+        g.cmd("setting pad.aim_assist 0")  # else at whoever walks by
         g.cmd("gamepad on")
         ped = g.u32(PED)
         for weapon in weapons:
