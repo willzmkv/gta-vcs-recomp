@@ -4668,8 +4668,8 @@ checked in the running game.
 - **A bug nobody met on the PS2**: after a crouched shot the game puts 0x9B straight at its end (`FUN_0018EB70`, SetCurrentTime). The keys' times
   are half floats and add up to less than the animation's length, so `FUN_00280F98` runs past the last key and leaves every bone at the first
   one: Vic half stands while the game has him crouched. The hook asks for 2 ms before the end.
-- **Walking and rolling crouched** (2026-12-29) are not the game's: `src/game/vcs_crouch_motion.h`, from the Liberty City Stories port, worked out from
-  where the feet stand; no animation file. `FUN_001F25F0` = CPed::UpdatePosition (found by its store to the speed +0x140; called at
+- **Walking and rolling crouched** (2026-12-29) are not the game's: `src/game/vcs_crouch_motion.h`, first from the Liberty City Stories port, the
+  poses since 2026-12-30 re-created after San Andreas's; the legs worked out from where the feet stand; no animation file. `FUN_001F25F0` = CPed::UpdatePosition (found by its store to the speed +0x140; called at
   0x1F87E0 in CPed::ProcessControl `FUN_001F4BF0`): +0x794 / +0x798, metres in 1/50 s, become the speed, so walls and slopes stay the game's.
   `FUN_001F1D38` before it fills them from the animation. The hook writes them, and the heading (+0x8E0, +0x8E4), before it runs.
 - The pose goes in at CEntity::Render, where the bones are the game's own, worked out anew (the pelvis's height there never was the one written
@@ -4682,6 +4682,14 @@ checked in the running game.
 - Crouched, a shotgun fires once a press, standing again and again (1 and 6 shots in 4 s held): the game's own, with or without the walk.
 - Aiming, the game leaves the body where it was (up to 74 degrees off in free aim) and twists the chest to the target (+0x820). Crouched, the hook
   turns him to it: forward would lead aside.
+- **What made the first version look wrong** (2026-12-30, measured bone by bone): aiming a long gun the game turns the spine 60 - 64 degrees to the right;
+  with the hips held straight the waist was wrung flat. The hips, spine and chest now take a part of the turn each (22, 30, 46 degrees at most).
+  The hips turned far with the knees straight ahead put one leg through the other: the leg on the side they turn to opens more. Fades between two
+  poses turn the bones; blending their matrices shrank the limbs.
+- Vic's thighs hang from the spine (2), not the pelvis (1), and his clavicles from the neck (4). Along the bones, in metres: spine 0.1, 0.181, neck 0.24,
+  head 0.139; upper arm 0.171 from the clavicle, forearm 0.278, hand 0.265; shin 0.44, foot 0.48.
+- San Andreas's crouched walk: 2.74 m in 0.733 s forwards, 1.85 m in 1 s backwards, the roll 2.8 m in 0.933 s.
+- Crouched the game holds a pistol (19, 20) out on straight arms: both hands come back 13 cm, the elbows down and out; the hands keep their turn, so the aim.
 - `VCS_CROUCH_LOG=FILE`: a line for every frame shown.
 - CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
   R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.

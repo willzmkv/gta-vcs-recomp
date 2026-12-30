@@ -90,11 +90,16 @@ namespace vcs::crouch
             float rollTime = 0;
             float fade = 0;               // seconds left from the pose last drawn into the new one
             bool ducking = false, aiming = false;
+            bool aimed = false;           // shown with the game's own aimed or reloading upper body
+            bool both = false;            // a weapon for both hands
+            bool pistol = false;
+            float fadeTime = kFade;
             bool down = false;            // the crouched pose has been reached
+            float breath = 0;             // -1..1
             float gap = 0;                // seconds since it was all there
             uint32_t count = 0;
             std::array<float, kMaxBones * 16> own{}, from{}; // as last shown, in the ped's space; the fade's start
-            void change() { from = own, fade = kFade; }
+            void change(float time = kFade) { from = own, fade = fadeTime = time; }
             bool moving() const { return walk != 0 || roll != 0; }
         };
         Motion g_move;
@@ -191,7 +196,7 @@ namespace vcs::crouch
             };
             if (!ducking(ram, ped) || executions::playing())
             {
-                if (was)
+                if (was || m.ducking)
                     m.change();
                 stand();
                 return true;
@@ -199,7 +204,7 @@ namespace vcs::crouch
             const float current = rdf(ram, ped + kHeading);
             const bool began = !m.ducking;
             if (began)
-                m.heading = current;
+                m.heading = current, m.change(0.25f);
             m.ducking = true;
             vcs_guest::wr32(ram, ped + kDuckTimer, 0xFFFFFFFFu); // the game's crouch ends by itself after a minute
 
@@ -225,6 +230,13 @@ namespace vcs::crouch
                 return call.ok();
             }
             m.aiming = aiming || firing;
+            // Only then the arms and the back are the game's; its crouch is one squat for every weapon, the eyes on the knee.
+            bool aimed = rd32(ram, ped + kState) != 1u;
+            animations(ram, ped, [&](uint32_t a, uint32_t id) { aimed |= (id == 0xD7u || id == 0xD9u) && rdf(ram, a + 0x10u) > 0.02f; });
+            if (aimed != m.aimed)
+                m.aimed = aimed, m.change();
+            m.pistol = weapon == 19u || weapon == 20u;
+            m.both = (weapon >= 21u && weapon <= 23u) || weapon >= 27u;
             if (rd32(ram, ped + kState) == 1u)
                 keepCrouched(ram, ped, call);
             if (!call.ok())
@@ -333,22 +345,33 @@ namespace vcs::crouch
             const auto was = [&](int i) { return basisAt(old.data() + i * 16); };
             const auto offset = [&](int i) { return was(s.parent[i]).in(placeAt(old.data() + i * 16) - placeAt(old.data() + s.parent[i] * 16)); };
 
-            const Roll roll = move.roll ? rollAt(move.rollTime) : Roll{};
-            const float part = move.roll ? roll.tuck : 1.0f; // of the pose; the rest is the game's crouch
-            Pose pose = move.roll ? tucked() : poseOf(move.walk, move.phase, move.aiming);
+            const float part = move.roll ? rollAt(move.rollTime).part : 1.0f; // of the roll; the rest is the pose before and after it
+            const Pose roll = move.roll ? rollPose(move.rollTime, move.roll) : Pose{};
+            Pose pose = move.walk == 0 ? rest(move.breath) : poseOf(move.walk, move.phase, move.both ? Carry::BothHands : Carry::OneHand);
+            const bool aimed = move.aimed;
+            // The hips' turn. Aiming, the game turns them up to 65 degrees to the right with the back; walking that would put one leg
+            // through the other, and hips straight ahead under such a back wring the waist flat: each bone takes a part of it.
+            const Vec hipsAt = own.in(was(pelvis).at);
+            const float turn = aimed ? std::clamp(std::atan2(hipsAt.y, -hipsAt.x), -0.4f, 0.4f) : 0.4f;
+            // Walking he leans forward under the weapon, which keeps its aim: only the back turns, not the arms.
+            const auto most = [&](int tag) { return tag == 1 ? 0.38f : tag == 2 ? 0.52f : tag == 3 ? 0.8f : 4.0f; };
+            const auto lean = [&](int tag) { return tag == 1 ? 10.0f : tag == 2 ? 14.0f : tag == 3 ? 22.0f : tag == 4 ? 14.0f : 0.0f; };
             const Vec hips = placeAt(old.data() + pelvis * 16);
-            const Vec to = hips + (ground + own.out(pose.hips) - hips) * part;
+            Vec to = aimed && move.walk == 0 ? hips : ground + own.out(pose.hips);
+            if (move.roll)
+                to = to + (ground + own.out(roll.hips) - to) * part;
+            std::array<Basis, kMaxBones> base; // without the roll
 
             for (int i = 0; i < static_cast<int>(s.count); ++i) {
                 const int up = s.parent[i], tag = s.id[i];
                 const Basis parent = i ? basisAt(m + up * 16) : own, before = i ? was(up) : own;
                 const Vec p = i == pelvis ? to : i ? placeAt(m + up * 16) + parent.out(offset(i)) : to + placeAt(old.data()) - hips;
-                if (!move.roll && (tag == 41 || tag == 51)) { // the leg, down to where its foot stands
+                if (move.walk != 0 && (tag == 41 || tag == 51)) { // the leg, down to where its foot stands
                     const int side = tag == 51, shin = s.index(tag + 1), foot = s.index(tag + 2), toe = s.index(side ? 55 : 54);
                     if (shin > i && foot > shin && toe > foot) {
-                        const Step step = stepOf(move.walk, move.phase, side, offset(toe));
+                        const Step step = stepOf(move.walk, move.phase, side, offset(toe), turn);
                         const Vec ankle = ground + own.out(step.ankle);
-                        const Leg leg = bend(p, ankle, own.out({side ? 0.2f : -0.12f, 1, 0}), length(offset(shin)), length(offset(foot)));
+                        const Leg leg = bend(p, ankle, own.out({std::sin(kneeTurn(turn, side)), std::cos(kneeTurn(turn, side)), 0}), length(offset(shin)), length(offset(foot)));
                         const Vec hinge = own.in(cross(leg.ankle - leg.knee, leg.knee - p));
                         pose.set(tag, along(own.in(leg.knee - p), hinge));
                         pose.set(tag + 1, along(own.in(leg.ankle - leg.knee), hinge));
@@ -356,33 +379,60 @@ namespace vcs::crouch
                         pose.set(side ? 55 : 54, step.toes);
                     }
                 }
-                const Basis turn{before.in(was(i).right), before.in(was(i).up), before.in(was(i).at)};
-                Basis b{parent.out(turn.right), parent.out(turn.up), parent.out(turn.at)};
-                const bool games = !move.roll && move.aiming && upper(i); // aims with the game's own arms and back
-                if (games && i == spine) b = was(i);
-                else if (const Basis* want = games ? nullptr : pose.of(tag)) {
-                    const Basis w{own.out(want->right), own.out(want->up), own.out(want->at)};
-                    const Vec along = unit(b.right + (w.right - b.right) * part, w.right), across = b.at + (w.at - b.at) * part;
-                    const Vec z = unit(across - along * dot(across, along), w.at);
-                    b = part >= 1.0f ? w : Basis{along, cross(z, along), z};
+                const Basis within{before.in(was(i).right), before.in(was(i).up), before.in(was(i).at)};
+                Basis b{parent.out(within.right), parent.out(within.up), parent.out(within.at)};
+                const bool games = aimed && (i == pelvis || upper(i)); // aims with the game's own arms and back
+                if (games) {
+                    b = was(i);
+                    if (const float part = std::min(1.0f, std::fabs(move.walk) * 2.0f); part > 0 && tag >= 1 && tag <= 4) {
+                        const Vec at = own.in(b.at);
+                        const float yaw = std::atan2(at.y, -at.x), by = -lean(tag) * kPi / 180.0f * part, back = (yaw - std::clamp(yaw, -most(tag), most(tag))) * part;
+                        const auto round = [&](Vec v) { return turned(turned(v, own.at, back), own.right, by); };
+                        b = {round(b.right), round(b.up), round(b.at)};
+                    }
+                }
+                else if (aimed && move.walk == 0) b = was(i);
+                else if (const Basis* want = pose.of(tag)) b = {own.out(want->right), own.out(want->up), own.out(want->at)};
+                if (move.roll) {
+                    const Basis& up = i ? base[s.parent[i]] : own;
+                    if (i && !pose.of(tag) && !aimed) b = {up.out(within.right), up.out(within.up), up.out(within.at)};
+                    base[i] = b;
+                    if (const Basis* want = roll.of(tag)) b = between(b, {own.out(want->right), own.out(want->up), own.out(want->at)}, part);
+                    else if (i) b = {parent.out(up.in(b.right)), parent.out(up.in(b.up)), parent.out(up.in(b.at))};
                 }
                 putBone(m + i * 16, b, p);
             }
             if (!move.roll) return;
-            // Down along the ground, the head forward, and round the length of the body; the chest goes first, the hips follow.
-            const float down = -1.15f * roll.tuck, side = static_cast<float>(move.roll);
-            const Vec middle = placeAt(m + pelvis * 16) + own.out({0, 0.0f, 0.02f});
-            float low = 1e9f;
-            for (int i = 0; i < static_cast<int>(s.count); ++i) {
-                const float angle = 2 * kPi * side * (upper(i) ? roll.chest : roll.hips);
-                const auto round = [&](Vec v) { return turned(turned(v, own.right, down), own.up, angle); };
-                const Basis b = basisAt(m + i * 16);
-                const Vec p = middle + round(placeAt(m + i * 16) - middle);
-                putBone(m + i * 16, {round(b.right), round(b.up), round(b.at)}, p);
-                low = std::min(low, p.z);
+            float low = 0; // nothing goes into the ground
+            for (int i = 0; i < static_cast<int>(s.count); ++i) low = std::max(low, ground.z + 0.05f - m[i * 16 + 14]);
+            for (int i = 0; i < static_cast<int>(s.count); ++i) m[i * 16 + 14] += low * part;
+        }
+
+        // Crouched the game holds a pistol out on straight arms. Both hands come back towards the shoulder, the elbows down and out;
+        // the hands keep their turn, and with it the aim, and the shot's kick.
+        void bendArms(const Basis &own, float *m, const Skeleton &s)
+        {
+            constexpr float kBack = 0.13f;
+            const auto at = [&](int i) { return placeAt(m + i * 16); };
+            const int gun = s.index(24), shoulder = s.index(22), fore = s.index(23);
+            if (gun < 0 || shoulder < 0 || fore < 0)
+                return;
+            const float reach = length(at(gun) - at(shoulder)), arm = length(at(fore) - at(shoulder)) + length(at(gun) - at(fore));
+            const Vec back = unit(at(shoulder) - at(gun), own.up) * (kBack * smooth((reach / arm - 0.8f) / 0.15f)); // reloading they are bent already
+            for (const int tag : {22, 32})
+            {
+                const int upper = s.index(tag), lower = s.index(tag + 1), hand = s.index(tag + 2);
+                if (upper < 0 || lower <= upper || hand <= lower)
+                    return;
+                const Vec from = at(upper), to = at(hand) + back, elbow = at(lower);
+                const Leg bent = bend(from, to, own.out({tag == 22 ? 0.75f : -0.75f, 0, -0.65f}), length(elbow - from), length(at(hand) - elbow));
+                const Vec hinge = cross(bent.ankle - bent.knee, bent.knee - from), moved = bent.ankle - at(hand);
+                for (int i = hand; i < static_cast<int>(s.count); ++i)
+                    if (s.under(static_cast<uint32_t>(i), static_cast<uint32_t>(hand)))
+                        putBone(m + i * 16, basisAt(m + i * 16), at(i) + moved);
+                putBone(m + upper * 16, along(bent.knee - from, hinge), from);
+                putBone(m + lower * 16, along(bent.ankle - bent.knee, hinge), bent.knee);
             }
-            const float lift = (ground.z + 0.09f - low) * roll.tuck + std::max(0.0f, ground.z + 0.04f - low) * (1.0f - roll.tuck); // it lies on the ground, whatever is lowest
-            for (int i = 0; i < static_cast<int>(s.count); ++i) m[i * 16 + 14] += lift;
         }
 
         // The toes have no number of their own in this game (both 255): Liberty City Stories' 54 and 55, by the foot they hang from.
@@ -435,15 +485,29 @@ namespace vcs::crouch
                 return;
             }
             const float base = m[std::max(0, s.index(1)) * 16 + 14];
-            if (move.moving())
+            move.breath = std::sin(static_cast<float>(rd32(ram, kTimeMs) % 3200u) * (2 * kPi / 3200.0f));
+            if (move.moving() || (move.ducking && !move.aimed))
                 writeMotion(move, at.axes, at.origin, m, s);
+            if (move.ducking && move.aimed && move.pistol && !move.roll)
+                bendArms(at.axes, m, s);
             if (known && move.fade > 0)
             {
-                const float k = smooth(1.0f - move.fade / kFade);
-                for (size_t i = 0; i < size; i += 4)
+                const float k = smooth(1.0f - move.fade / move.fadeTime);
+                std::array<float, kMaxBones * 16> to;
+                std::memcpy(to.data(), m, size * sizeof(float));
+                const int pelvis = s.index(1);
+                for (int i = 0; i < static_cast<int>(s.count); ++i)
                 {
-                    const Vec v{move.from[i], move.from[i + 1], move.from[i + 2]}, old = i % 16 == 12 ? at.origin + at.axes.out(v) : at.axes.out(v);
-                    m[i] = old.x + (m[i] - old.x) * k, m[i + 1] = old.y + (m[i + 1] - old.y) * k, m[i + 2] = old.z + (m[i + 2] - old.z) * k;
+                    const Basis was = basisAt(move.from.data() + i * 16), b = basisAt(to.data() + i * 16);
+                    Vec p = placeAt(to.data() + i * 16);
+                    if (i == 0 || i == pelvis)
+                        p = p * k + (at.origin + at.axes.out(placeAt(move.from.data() + i * 16))) * (1.0f - k);
+                    else // it hangs from its parent, as long as it is
+                    {
+                        const float *up = to.data() + s.parent[i] * 16;
+                        p = placeAt(m + s.parent[i] * 16) + basisAt(m + s.parent[i] * 16).out(basisAt(up).in(p - placeAt(up)));
+                    }
+                    putBone(m + i * 16, between({at.axes.out(was.right), at.axes.out(was.up), at.axes.out(was.at)}, b, k), p);
                 }
             }
             const bool crouched = allCrouched(ram, ped);
@@ -474,16 +538,21 @@ namespace vcs::crouch
                 return;
             static std::ofstream out(path);
             if (!out.tellp())
-                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,animations\n";
+                out << "ms,ducking,state,walk,roll,rounds,base,pelvis,foot,size,arm_ahead,heading_off,x,y,z,legs,wring,back,animations\n";
             const auto bone = [&](int tag) { return m + std::max(0, s.index(static_cast<uint8_t>(tag))) * 16; };
             const Place at = placeOf(ram, ped);
             const float ground = at.origin.z - 1.0f;
             const Vec arm = unit(placeAt(bone(24)) - placeAt(bone(22)), {});
+            const auto place = [&](int tag) { return placeAt(bone(tag)); };
+            const auto turn = [&](int tag) { const Vec side = at.axes.in(basisAt(bone(tag)).at); return std::atan2(side.y, -side.x); };
+            const float legs = legsApart({place(41), place(42), place(43), place(54)}, {place(51), place(52), place(53), place(55)});
+            const float wring = std::max(std::fabs(std::remainder(turn(2) - turn(1), 2 * kPi)), std::fabs(std::remainder(turn(3) - turn(2), 2 * kPi)));
+            const float back = length(place(2) - place(1)) + length(place(3) - place(2)) + length(place(4) - place(3));
             out << rd32(ram, kTimeMs) << ',' << ducking(ram, ped) << ',' << rd32(ram, ped + kState) << ',' << g_move.walk << ',' << g_move.roll << ','
                 << rd32(ram, weaponOf(ram, ped) + 0xCu) << ',' << base - ground << ',' << bone(1)[14] - ground << ','
                 << std::min({bone(43)[14], bone(53)[14], bone(54)[14], bone(55)[14]}) - ground << ','
                 << length({bone(1)[0], bone(1)[1], bone(1)[2]}) << ',' << dot(arm, at.axes.up) << ','
-                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',';
+                << std::remainder(rdf(ram, ped + kHeading) + rdf(ram, kCameraAngle), 2 * kPi) << ',' << at.origin.x << ',' << at.origin.y << ',' << at.origin.z << ',' << legs << ',' << wring << ',' << back << ',';
             animations(ram, ped, [&](uint32_t a, uint32_t id) { out << std::hex << id << std::dec << ':' << rdf(ram, a + 0x10u) << ':' << rdf(ram, a + 0x24u) << ' '; });
             out << '\n' << std::flush;
         }

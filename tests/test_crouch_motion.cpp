@@ -49,7 +49,7 @@ int main() {
     };
     for (int i = 0; i < 100; ++i)
         for (const float walk : {1.0f, 0.3f, -1.0f})
-            for (const Pose& p : {poseOf(walk, i / 100.0f, walk < 0), tucked()})
+            for (const Pose& p : {poseOf(walk, i / 100.0f, Carry::OneHand), poseOf(walk, i / 100.0f, Carry::BothHands), rest(walk), rollPose(kRollTime * i / 100.0f, i % 2 ? 1 : -1)})
                 for (int tag = 0; tag < 56; ++tag) CHECK(!p.of(tag) || square(*p.of(tag)));
 
     // On the ground the foot stays: it turns over its toes, and those do not move against the ground.
@@ -59,15 +59,37 @@ int main() {
         Vec first;
         for (int i = 0; i < 50; ++i) {
             const float phase = stance * (0.5f + 0.49f * i / 50.0f);
-            const Step step = stepOf(walk, phase, 0, toes);
+            const Step step = stepOf(walk, phase, 0, toes, 0.4f);
             const Vec tip = step.ankle + step.foot.out(toes) + Vec{0, speed * cycle * phase, 0};
             if (!i) first = tip;
             CHECK(ped::length(tip - first) < 2e-3f && square(step.foot) && square(step.toes));
         }
     }
 
-    // A roll starts and ends as the crouched pose.
-    CHECK(rollAt(0).chest == 0 && rollAt(0).hips == 0 && rollAt(0).tuck == 0 && rollAt(kRollTime).chest == 1 && rollAt(kRollTime).hips == 1 && rollAt(kRollTime).tuck == 0);
-    CHECK(rollAt(kRollTime / 2).tuck == 1 && std::fabs(rollAt(kRollTime).way - 1) < 1e-5f);
+    // One leg never goes through the other, however far the hips are turned; the player's own sizes.
+    for (const float walk : {1.0f, 0.6f, 0.3f, -0.3f, -1.0f})
+        for (const float turn : {-0.4f, 0.0f, 0.4f, 0.5f})
+            for (int i = 0; i < 64; ++i) {
+                const Vec toe{0.076f, 0.126f, 0};
+                const Pose p = poseOf(walk, i / 64.0f, Carry::OneHand);
+                const Vec spine = p.hips + back(15, turn * 46).right * 0.1f;
+                std::array<Vec, 4> leg[2];
+                for (const int side : {0, 1}) {
+                    const Vec hip = spine + back(21, turn * 57).out({-0.1f, 0, side ? -0.1f : 0.1f});
+                    const Step step = stepOf(walk, i / 64.0f, side, toe, turn);
+                    const Leg l = bend(hip, step.ankle, {std::sin(kneeTurn(turn, side)), std::cos(kneeTurn(turn, side)), 0}, 0.44f, 0.48f);
+                    leg[side] = {hip, l.knee, l.ankle, l.ankle + step.foot.out(toe)};
+                    CHECK(ped::length(l.ankle - step.ankle) < 0.02f); // near enough: the leg does not stretch
+                }
+                CHECK(legsApart(leg[0], leg[1]) > 0.15f);
+            }
+
+    // Halfway between two turns the axes are still square, at the ends it is one or the other.
+    const Basis a = back(10, 20), b = back(80, -50, 30), half = between(a, b, 0.5f);
+    CHECK(square(half) && ped::length(between(a, b, 1).right - b.right) < 1e-3f && ped::length(between(a, b, 0).at - a.at) < 1e-3f);
+
+    // A roll starts and ends as the pose around it, and goes one way all the time.
+    CHECK(rollAt(0).part == 0 && rollAt(kRollTime).part == 0 && rollAt(kRollTime / 2).part == 1 && rollAt(0).way == 0 && std::fabs(rollAt(kRollTime).way - 1) < 1e-5f);
+    for (int i = 0; i < 100; ++i) CHECK(rollAt(kRollTime * (i + 1) / 100).way > rollAt(kRollTime * i / 100).way);
     return g_failed ? 1 : 0;
 }

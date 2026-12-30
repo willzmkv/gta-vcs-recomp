@@ -104,6 +104,11 @@ def moves(job):
         hit = next((r for r in settled if test(r)), None)
         if hit:
             fail(hit, text)
+    for test, text in ((lambda r: r["legs"] < 0.15, "one leg goes through the other"), (lambda r: abs(r["back"] - rows[0]["back"]) > 0.02, "the back is squashed"),
+                       (lambda r: r["wring"] > 0.6 and not any(q["roll"] and 0 <= r["ms"] - q["ms"] < 250 for q in rs), "the waist is wrung")):
+        hit = next((r for r in settled if test(r)), None)
+        if hit:
+            fail(hit, text)
     for a, b in zip(settled, settled[1:]):  # a kerb is a step of the ground, not of the pose
         if abs(b["pelvis"] - a["pelvis"]) > 0.03 + 4.2 * (b["ms"] - a["ms"]) / 1000 and abs(b["z"] - a["z"]) < 0.02:
             fail(b, "the hips jump %.2f m" % abs(b["pelvis"] - a["pelvis"]))
