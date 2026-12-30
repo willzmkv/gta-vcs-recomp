@@ -47,7 +47,7 @@ namespace launcher
     {
         // Display & Timing
         int displayWindow = 1;       // 0 = Borderless Fullscreen, 1 = Windowed
-        int displayAspect = 169;     // 43, 1610, 169, 219, 329, 0 (Window)
+        int displayAspect = 0;       // 43, 1610, 169, 219, 329, 0 = the window's shape
         int displayHud = 2;          // 0 = Stretched, 2 = Widescreen, 1 = Centered 4:3
         int displayCutsceneBars = 1; // 0 = Off, 1 = On
         int displayTiming = 1;       // 0 = PAL (25/50), 1 = NTSC (30/60)

@@ -281,6 +281,7 @@ namespace
                       "GameConfig: executions and dismemberment are on until switched off, and the game's ini says so");
                 GameConfig winDef;
                 check(winDef.displayWindow == 1, "GameConfig: default displayWindow is Windowed (1)");
+                check(winDef.displayAspect == 0, "GameConfig: the default aspect ratio follows the window");
 #ifdef _WIN32
                 check(iniContent.find("display.renderer=3") != std::string::npos,
                       "GameConfig: Windows D3D12 writes rhi::Backend::D3D12 (3) to vcs.ini");

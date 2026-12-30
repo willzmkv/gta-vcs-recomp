@@ -372,7 +372,7 @@ namespace
         std::fprintf(stderr, "[settings] preset %s\n", name);
     }
 
-    const Preset kAuthenticTiming[] = {{"display.timing", 0}, {"display.fps", 30}};
+    const Preset kAuthenticValues[] = {{"display.aspect", 43}, {"display.timing", 0}, {"display.fps", 30}};
 
     void applyAuthentic()
     {
@@ -380,7 +380,7 @@ namespace
             for (const settings::Spec &s : settings::all())
                 if (s.key == key)
                     settings::set(s.key, s.defaultValue);
-        for (const Preset &p : kAuthenticTiming)
+        for (const Preset &p : kAuthenticValues)
             settings::set(p.key, p.value);
         std::fprintf(stderr, "[settings] preset Authentic\n");
     }
@@ -517,7 +517,7 @@ namespace
                  "exactly 21:9.";
         s.type = Type::Choice;
         s.choices = {{"4:3 (original)", 43}, {"16:10", 1610}, {"16:9", 169}, {"21:9", 219}, {"32:9", 329}, {"Match window", 0}};
-        s.defaultValue = 43;
+        s.defaultValue = 0;
         s.env = "VCS_ASPECT";
         s.onChange = [](int) { applyAspect(); };
         settings::add(s);

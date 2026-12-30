@@ -1618,7 +1618,7 @@ namespace screens
             }
             {
                 static const int kAspects[] = {0, 43, 1610, 169, 219, 329};
-                int idx = indexInList(cfg.displayAspect, kAspects, 6, 3);
+                int idx = indexInList(cfg.displayAspect, kAspects, 6, 0);
                 bool hov = false;
                 if (ui::vcCycleRow("#vc-disp-aspect", {tableR.x, y, tableR.w, rowH}, rowIdx++,
                                    tr("Proporção da Tela", "Aspect Ratio"),

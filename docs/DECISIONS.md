@@ -2169,3 +2169,8 @@ pages in a side list, sections as cards, the launcher's controls - while staying
   missing now only comes when the option is switched on in the menu, not at every start.
 - The mod is somebody else's work, so no package has it. The launcher's Mods page opens its page on ModDB and installs the zip once it is in Downloads,
   as the LCS launcher does (`tools/ultra_violence.py`, the same tool). Only `manhunt/` and `manhunt2/` leave the zip.
+
+## 2026-12-30 - The picture follows the window's shape by default
+
+- The user's decision, as in LCS. The launcher wrote 16:9 on every first install, so an ultrawide monitor got bars at the sides; the game alone
+  started at 4:3. Both now default to "Match window" (0). The Authentic preset still sets 4:3. A `vcs.ini` that already names a ratio keeps it.
