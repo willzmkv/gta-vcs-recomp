@@ -4680,6 +4680,8 @@ checked in the running game.
 - +0x6E0 = 0xFFFFFFFF: the crouch never ends by itself (else after a minute). Ped states here: 1 on foot, 0x16 aiming, 0x10 shooting, 0x11 fists up.
 - Stick: `FUN_00285690` / `FUN_002857E8` (left-right, up-down, -127 - 127), `FUN_002864A8` target, `FUN_00286148` attack; the camera's angle `0x6F4CB8`.
 - Crouched, a shotgun fires once a press, standing again and again (1 and 6 shots in 4 s held): the game's own, with or without the walk.
+- Aiming, the game leaves the body where it was (up to 74 degrees off in free aim) and twists the chest to the target (+0x820). Crouched, the hook
+  turns him to it: forward would lead aside.
 - `VCS_CROUCH_LOG=FILE`: a line for every frame shown.
 - CPad (0x5147A8, u16 each): L1 +0xA, L2 +0xC, R1 +0xE, Select +0x24, Square +0x26, Triangle +0x28, Cross +0x2A, Circle +0x2C, L3 +0x2E,
   R3 +0x30; the frame before at +0x30 from each; +0x92 the layout, +0x96 controls disabled.

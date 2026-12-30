@@ -21,12 +21,12 @@ import toolchain as tc
 DUCKING, STATE, FLAGS, HEAD = 0x2000, 0x8C4, 0x1CC, 5
 
 
-MOVES = [(0, "30"), (19, "30"), (19, "60"), (21, "30"), (28, "30"), (28, "60"), (10, "30"), (34, "30")]  # weapon, fps
+MOVES = [(0, "30", 0), (19, "30", 0), (19, "60", 1), (21, "30", 1), (28, "30", 0), (28, "60", 1), (10, "30", 0), (34, "30", 0)]  # weapon, fps, free aim
 
 
 def moves(job):
     """One weapon's walk, roll, aim and shots; the defects found."""
-    n, (weapon, fps), out = job
+    n, (weapon, fps, free), out = job
     name = "moves_%d_%s" % (weapon, fps)
     table = os.path.join(out, name + ".csv")
     marks, bad = {}, []
@@ -40,6 +40,7 @@ def moves(job):
         g.cmd("campose off")
         g.invincible()
         g.cmd("trainer toggle police 1")
+        g.cmd("setting pad.free_aim %d" % free)
         g.cmd("gamepad on")
         ped = g.u32(0x4E4910)
 
@@ -118,6 +119,9 @@ def moves(job):
         for p, last in (("rolling", "shoot"), ("shoot2", "after")):  # crouched, a shotgun fires once a press: the game's
             if part(p)[0]["rounds"] <= part(p, last)[-1]["rounds"]:
                 bad.append("no shot (%s)" % p)
+        off = max(abs(r["heading_off"]) for r in part("aimwalk") if r["ms"] > marks["aimwalk"] + 200)
+        if free and off > 0.35:
+            bad.append("aiming, he walks %.2f rad off the camera" % off)
         aimed = [r["arm_ahead"] for r in part("aim") if r["ms"] > marks["aim"] + 500 and r["state"] == 22]
         if aimed and min(aimed) < 0.5:
             bad.append("the weapon does not point ahead (%.2f)" % min(aimed))

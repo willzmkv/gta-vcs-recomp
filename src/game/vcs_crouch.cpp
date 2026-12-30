@@ -77,7 +77,7 @@ namespace vcs::crouch
         constexpr uint32_t kPad = 0x005147A8u, kTimeStep = 0x004CD110u, kTimeMs = 0x004CD104u;
         constexpr uint32_t kCameraAngle = 0x006F4CB8u; // the stick's forward is its negative
         constexpr uint32_t kWeaponInfo = 0x00712770u, kCrouchedFire = 0x20000u;
-        constexpr uint32_t kState = 0x8C4u, kMoved = 0x794u, kHeading = 0x8E0u, kHeadingWanted = 0x8E4u, kDuckTimer = 0x6E0u;
+        constexpr uint32_t kState = 0x8C4u, kMoved = 0x794u, kHeading = 0x8E0u, kHeadingWanted = 0x8E4u, kTarget = 0x820u, kDuckTimer = 0x6E0u;
         constexpr float kFade = 0.16f;
 
         struct Motion
@@ -257,13 +257,16 @@ namespace vcs::crouch
                 m.walk += std::clamp(want.walk - m.walk, -most, most);
                 if (std::fabs(m.walk) < 0.01f && want.walk == 0)
                     m.walk = 0;
-                if (!aiming && want.walk > 0)
+                const uint32_t target = aiming ? rd32(ram, ped + kTarget) : 0u;
+                if (target || (!aiming && want.walk > 0))
                 {
-                    const float to = std::atan2(-right, forward) - rdf(ram, kCameraAngle);
+                    // Aiming, to who or what he aims at: the game only twists his chest there, and forward would lead aside.
+                    const Vec way = target ? vecAt(ram, target + 0x30u) - vecAt(ram, ped + 0x30u) : Vec{};
+                    const float to = target ? std::atan2(-way.x, way.y) : std::atan2(-right, forward) - rdf(ram, kCameraAngle);
                     const float off = std::remainder(to - m.heading, 2 * kPi), turn = 9.0f * dt;
                     m.heading = std::remainder(m.heading + std::clamp(off, -turn, turn), 2 * kPi);
                 }
-                if (!m.aiming) // else the game turns him to the one he is locked on to
+                if (target || !m.aiming)
                 {
                     wrf(ram, ped + kHeading, m.heading);
                     wrf(ram, ped + kHeadingWanted, m.heading);
